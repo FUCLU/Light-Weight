@@ -459,6 +459,21 @@ def render_output_tree():
     # 5. Results & Artifacts Tree
     res_files = [f for f in glob.glob(os.path.join(RESULTS_DIR, "*")) if os.path.isfile(f)] if os.path.exists(RESULTS_DIR) else []
     r_node = root_tree.add(f"[bold green]📁 results/ (Sản Phẩm & Kết Quả Thực Nghiệm)[/] [dim]({len(res_files)} artifacts)[/]")
+
+    # 5.1 Deobfuscated Tree subfolder
+    deob_dir = os.path.join(RESULTS_DIR, "deobfuscated")
+    if os.path.isdir(deob_dir):
+        sub_samples = [d for d in os.listdir(deob_dir) if os.path.isdir(os.path.join(deob_dir, d))]
+        if sub_samples:
+            d_node = r_node.add(f"[bold cyan]📁 deobfuscated/ (Cây Kết Quả Giải Mã Từng Mẫu)[/] [dim]({len(sub_samples)} mẫu)[/]")
+            for sname in sorted(sub_samples):
+                s_path = os.path.join(deob_dir, sname)
+                s_leaf = d_node.add(f"[bold white]📂 {sname}/[/]")
+                for sf in sorted(os.listdir(s_path)):
+                    s_file_path = os.path.join(s_path, sf)
+                    if os.path.isfile(s_file_path):
+                        s_leaf.add(f"[dim]{sf}[/] [dim magenta]({os.path.getsize(s_file_path)} B)[/]")
+
     res_labels = {
         "vm_pilot_package.zip": "📦 Gói 200 script pilot + tool cho VMware",
         "lr_weights.json": "📊 Trọng số 76 đặc trưng AST (Table 4)",
@@ -1448,12 +1463,38 @@ def cmd_inspect(target: Optional[str] = None):
             parts_sec4 = raw_output.split(s4_marker, 1)[1]
             clean_code = parts_sec4.split("╝", 1)[1].strip() if "╝" in parts_sec4 else parts_sec4.strip()
 
-    if clean_code:
-        try:
+    # Save results in Hierarchical Tree Directory structure
+    sample_stem = os.path.splitext(os.path.basename(file_to_run))[0]
+    sample_tree_dir = os.path.join(RESULTS_DIR, "deobfuscated", sample_stem)
+    try:
+        os.makedirs(sample_tree_dir, exist_ok=True)
+        if clean_code:
+            # 1. Save clean script into tree directory
+            with open(os.path.join(sample_tree_dir, "clean.ps1"), "w", encoding="utf-8") as f:
+                f.write(clean_code)
+            # 2. Save AST trees into tree directory
+            if has_markers:
+                with open(os.path.join(sample_tree_dir, "ast_initial.txt"), "w", encoding="utf-8") as f:
+                    f.write(sec1_text.strip())
+                with open(os.path.join(sample_tree_dir, "ast_deobfuscated.txt"), "w", encoding="utf-8") as f:
+                    f.write(sec3_text.strip())
+            # 3. Save JSON execution metadata
+            report_data = {
+                "sample": sample_stem,
+                "input_file": file_to_run,
+                "technique": meta.get("technique") if meta else "Custom",
+                "original_chars": len(orig_code),
+                "deobfuscated_chars": len(clean_code),
+                "timestamp": time.strftime("%Y-%m-%d %H:%M:%S"),
+                "status": "SUCCESS"
+            }
+            with open(os.path.join(sample_tree_dir, "report.json"), "w", encoding="utf-8") as f:
+                json.dump(report_data, f, indent=2)
+            # 4. Save latest script pointer
             with open(tmp_out, "w", encoding="utf-8") as f:
                 f.write(clean_code)
-        except Exception:
-            pass
+    except Exception:
+        pass
 
     # Render Final Comparison Table
     comp_table = Table(title="[bold green]BẢNG TỔNG KẾT SO SÁNH TRƯỚC VÀ SAU KHI GIẢI MÃ AST[/]", box=box.ROUNDED)
@@ -1472,7 +1513,7 @@ def cmd_inspect(target: Optional[str] = None):
     if clean_code:
         clean_preview = clean_code.strip()
         if len(clean_preview) > 600:
-            clean_preview_disp = clean_preview[:600] + "\n... [xem toàn bộ kết quả tại results/last_deobfuscated.ps1] ..."
+            clean_preview_disp = clean_preview[:600] + f"\n... [xem toàn bộ kết quả tại {sample_tree_dir}/clean.ps1] ..."
         else:
             clean_preview_disp = clean_preview
         console.print(Panel(
@@ -1482,7 +1523,12 @@ def cmd_inspect(target: Optional[str] = None):
             border_style="green"
         ))
 
-    console.print(f"[bold green]✔ Quá trình phân tích AST hoàn tất![/] Kết quả lưu tại: [cyan]{tmp_out}[/]\n")
+    console.print(f"[bold green]✔ Quá trình phân tích AST hoàn tất![/]")
+    console.print(f"[bold yellow]➔ Cây kết quả phân cấp được lưu tại:[/] [cyan]{sample_tree_dir}/[/]")
+    console.print(f"   ├── [green]clean.ps1[/] (mã sạch đã giải mã)")
+    console.print(f"   ├── [magenta]ast_initial.txt[/] (cây AST ban đầu)")
+    console.print(f"   ├── [green]ast_deobfuscated.txt[/] (cây AST sạch sau thay thế)")
+    console.print(f"   └── [yellow]report.json[/] (báo cáo thông số & chỉ số giải mã)\n")
 
 
 
