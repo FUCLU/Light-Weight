@@ -64,6 +64,7 @@ CS_DEOB_EXE = "D:\\Project\\Effective-and-Light-Weight-Deobfuscation-and-Semanti
 def load_config() -> dict:
     """Load configuration from config.json with robust defaults."""
     default_cfg = {
+        "github_token": "",
         "kaggle": {
             "username": "luhngfuc",
             "key": "KGAT_fba0a790c58ac51933b3bc512f1efb2a"
@@ -75,6 +76,8 @@ def load_config() -> dict:
             "powershell_version": "5.1"
         },
         "dataset": {
+            "max_repos": 500,
+            "min_stars": 10,
             "seed": 42,
             "pilot_size": 200,
             "group_by": "repo"
@@ -123,17 +126,13 @@ def get_kaggle_env(cfg: dict = None) -> dict:
 
 
 def render_header():
-    """Render authentic Claude Code / AGY ANSI Shadow banner centered."""
+    """Render perfectly-centered, non-wrapping compact block banner matching Next-Gen aesthetic."""
     banner = """
-██╗     ██╗ ██████╗ ██╗  ██╗████████╗   ██╗    ██╗███████╗██╗ ██████╗ ██╗  ██╗████████╗
-██║     ██║██╔════╝ ██║  ██║╚══██╔══╝   ██║    ██║██╔════╝██║██╔════╝ ██║  ██║╚══██╔══╝
-██║     ██║██║  ███╗███████║   ██║█████╗██║ █╗ ██║█████╗  ██║██║  ███╗███████║   ██║   
-██║     ██║██║   ██║██╔══██║   ██║╚════╝██║███╗██║██╔══╝  ██║██║   ██║██╔══██║   ██║   
-███████╗██║╚██████╔╝██║  ██║   ██║      ╚███╔███╔╝███████╗██║╚██████╔╝██║  ██║   ██║   
-╚══════╝╚═╝ ╚═════╝ ╚═╝  ╚═╝   ╚═╝       ╚══╝╚══╝ ╚══════╝╚═╝ ╚═════╝ ╚═╝  ╚═╝   ╚═╝   
+█░░ █ █▀▀ █░█ ▀█▀ ▄▄ █░█░█ █▀▀ █ █▀▀ █░█ ▀█▀
+█▄▄ █ █▄█ █▀█ ░█░ ░░ ▀▄▀▄▀ ██▄ █ █▄█ █▀█ ░█░
 
-█▀█ █▀█ █░█░█ █▀▀ █▀█ █▀ █░█ █▀▀ █░░ █░░   █▀▄ █▀▀ █▀█ █▄▄ █▀▀ █░█ █▀ █▀▀ ▄▀█ ▀█▀ █ █▀█ █▄░█
-█▀▀ █▄█ ▀▄▀▄▀ ██▄ █▀▄ ▄█ █▀█ ██▄ █▄▄ █▄▄   █▄▀ ██▄ █▄█ █▄█ █▀░ █▄█ ▄█ █▄▄ █▀█ ░█░ █ █▄█ █░▀█
+█▀▄ █▀▀ █▀█ █▄▄ █▀▀ █░█ █▀ █▀▀ ▄▀█ ▀█▀ █ █▀█ █▄░█
+█▄▀ ██▄ █▄█ █▄█ █▀░ █▄█ ▄█ █▄▄ █▀█ ░█░ █ █▄█ █░▀█
 """.strip("\n")
 
     rendered_banner = Text(banner, justify="center", style="bold cyan")
@@ -207,18 +206,21 @@ def cmd_status():
     k_user = cfg.get("kaggle", {}).get("username", "luhngfuc")
     has_k_key = bool(cfg.get("kaggle", {}).get("key"))
     info_table.add_row("Kaggle Account", f"[cyan]{k_user}[/] ({'[green]Key Configured (Protected)[/]' if has_k_key else '[red]Missing Key[/]'})")
+    gh_has_token = bool(cfg.get("github_token") or os.environ.get("GITHUB_TOKEN"))
+    info_table.add_row("GitHub API Token", f"{'[green]Configured[/]' if gh_has_token else '[dim yellow]Not set (Rate-limit: 60 req/h)[/]'}")
     info_table.add_row("C# Engine", f"{'[green]PowershellDeobfuscation.exe (.NET 4.8 x86)[/]' if os.path.exists(CS_DEOB_EXE) else '[red]Missing C# Binary[/]'}")
     info_table.add_row("Host Python", f"[dim]{sys.version.split()[0]} ({sys.executable})[/]")
 
     console.print(Panel(info_table, title="[bold]Active Environment & Research Infrastructure[/]", box=box.ROUNDED, border_style="blue"))
 
     # Section 2: 4 Core Research Phases (Li et al., CCS '19)
+    n_raw = count_files(RAW_DIR)
+    raw_zip = os.path.exists(os.path.join(DATA_DIR, "benign_raw.zip"))
     n_clean = count_files(CLEAN_DIR)
     n_train = count_files(os.path.join(SPLITS_DIR, "train"))
     n_val = count_files(os.path.join(SPLITS_DIR, "val"))
     n_test = count_files(os.path.join(SPLITS_DIR, "test"))
     n_pilot = count_files(PILOT_DIR)
-    raw_zip = os.path.exists(os.path.join(DATA_DIR, "benign_raw.zip"))
 
     vm_pack = os.path.join(RESULTS_DIR, "vm_pilot_package.zip")
     has_vm_pack = os.path.exists(vm_pack)
@@ -235,11 +237,16 @@ def cmd_status():
     pipe_table.add_column("Execution Status", justify="center", width=20)
 
     # Phase 1
-    st1 = f"[bold green]COMPLETED ({n_clean:,} scripts)[/]" if n_clean > 0 else "[bold yellow]WAITING RUN[/]"
+    if n_clean > 0:
+        st1 = f"[bold green]COMPLETED ({n_clean:,} scripts)[/]"
+    elif n_raw > 0 or raw_zip:
+        st1 = f"[bold yellow]RAW READY ({n_raw:,} scripts)[/]"
+    else:
+        st1 = "[bold red]EMPTY (Need Collect)[/]"
     pipe_table.add_row(
         "Stage 1: Benign Data",
         "GitHub Crawler, 6-Stage Clean, GroupKFold",
-        f"splits/{n_train:,}tr+{n_val:,}v+{n_test:,}te",
+        f"raw:{n_raw:,} | clean:{n_clean:,} | splits",
         st1
     )
 
@@ -280,11 +287,12 @@ def cmd_status():
 
 
 def cmd_config():
-    """Unified configuration for Kaggle credentials, VMware target, and dataset seeds."""
+    """Unified configuration for GitHub Token, Kaggle credentials, and VMware target."""
     render_header()
     cfg = load_config()
     console.print("[bold cyan]Cấu Hình Môi Trường & Xác Thực (Environment & Credentials Setup)[/]\n")
 
+    cur_gh = cfg.get("github_token", "")
     cur_user = cfg.get("kaggle", {}).get("username", "luhngfuc")
     has_k_key = bool(cfg.get("kaggle", {}).get("key"))
     cur_vm = cfg.get("vmware", {}).get("vm_name", "Win10-Lab")
@@ -293,10 +301,15 @@ def cmd_config():
     summary_tbl = Table(box=box.SIMPLE, show_header=False)
     summary_tbl.add_column("Key", style="dim cyan", width=22)
     summary_tbl.add_column("Value", style="bold white")
+    summary_tbl.add_row("GitHub Token", f"{'[green]Configured[/]' if cur_gh else '[dim yellow]Not set (Rate-limit: 60 req/h)[/]'}")
     summary_tbl.add_row("Kaggle User", f"{cur_user} ({'[green]Key Configured[/]' if has_k_key else '[red]Key Missing[/]'})")
     summary_tbl.add_row("VMware Target VM", f"{cur_vm} (Snapshot: [yellow]{cur_snap}[/])")
     summary_tbl.add_row("C# Tool Path", f"{CS_DEOB_EXE}")
     console.print(Panel(summary_tbl, title="[bold]Hiện trạng cấu hình[/]", box=box.ROUNDED, border_style="dim"))
+
+    gh_token = Prompt.ask("GitHub Personal Access Token (Enter để giữ nguyên hoặc 'none' để bỏ)", default=cur_gh or "none")
+    if gh_token.lower() not in ["back", "b"]:
+        cfg["github_token"] = "" if gh_token.lower() == "none" else gh_token.strip()
 
     k_user = Prompt.ask("Kaggle Username ([dim]'back' để hủy[/])", default=cur_user)
     if k_user.lower() in ["back", "b"]:
@@ -313,10 +326,201 @@ def cmd_config():
         if k_key and k_key.lower() not in ["back", "b"]:
             cfg["kaggle"]["key"] = k_key.strip()
 
-    # Save and sync ~/.kaggle/kaggle.json
+    # Save and sync
     save_config(cfg)
     get_kaggle_env(cfg)
     console.print("\n[bold green]✔ Cập nhật cấu hình thành công![/]\n")
+
+
+def cmd_reset_data(target: str = "interactive"):
+    """Safely reset or delete data subsets (raw, clean, splits, or all)."""
+    render_header()
+    console.print(Panel(
+        "[bold red]── QUẢN LÝ & RESET DỮ LIỆU (DATA CLEANUP & RESET) ───────────[/]\n"
+        "Xóa dữ liệu để chuẩn bị thu thập lại repos mới hoặc chạy lại pipeline làm sạch.",
+        border_style="red"
+    ))
+
+    if target == "interactive":
+        console.print("[yellow]Chọn phạm vi dữ liệu muốn xóa:[/]")
+        console.print("  [bold white]1[/] : [bold red]Reset toàn bộ data (Xóa raw, clean, splits, vm package)[/]")
+        console.print("  [bold white]2[/] : [bold yellow]Xóa dữ liệu thô (Chỉ xóa data/benign_raw)[/]")
+        console.print("  [bold white]3[/] : [bold yellow]Xóa dữ liệu sạch (Chỉ xóa data/benign_clean để lọc lại)[/]")
+        console.print("  [bold white]4[/] : [bold yellow]Xóa tập chia (Chỉ xóa data/splits để chia lại)[/]")
+        console.print("  [bold white]0[/] : [dim]Hủy / Quay lại[/]")
+
+        opt = Prompt.ask("\n[bold cyan]Lựa chọn (0-4)[/]", default="0")
+        if opt == "1":
+            target = "all"
+        elif opt == "2":
+            target = "raw"
+        elif opt == "3":
+            target = "clean"
+        elif opt == "4":
+            target = "splits"
+        else:
+            console.print("[dim]Đã hủy thao tác xóa dữ liệu.[/]")
+            return
+
+    def safe_delete(path: str, desc: str):
+        if os.path.exists(path):
+            try:
+                if os.path.isdir(path):
+                    shutil.rmtree(path, ignore_errors=True)
+                else:
+                    os.remove(path)
+                console.print(f"[bold green]✔ Đã xóa:[/] {desc} ({path})")
+            except Exception as e:
+                console.print(f"[bold red]✘ Lỗi khi xóa {desc}:[/] {e}")
+
+    if target == "all":
+        if Confirm.ask("[bold red]CẢNH BÁO: Bạn có chắc chắn muốn xóa TOÀN BỘ dữ liệu data/ không?[/]"):
+            safe_delete(RAW_DIR, "Tập thô benign_raw")
+            safe_delete(os.path.join(DATA_DIR, "benign_raw.zip"), "File nén benign_raw.zip")
+            safe_delete(CLEAN_DIR, "Tập sạch benign_clean")
+            safe_delete(SPLITS_DIR, "Tập chia splits")
+            safe_delete(os.path.join(RESULTS_DIR, "vm_pilot_package.zip"), "Gói vm_pilot_package.zip")
+            console.print("[bold green]✔ Đã reset toàn bộ dữ liệu sạch sẽ![/]\n")
+
+    elif target == "raw":
+        if Confirm.ask("Xác nhận xóa thư mục thô data/benign_raw?"):
+            safe_delete(RAW_DIR, "Tập thô benign_raw")
+            safe_delete(os.path.join(DATA_DIR, "benign_raw.zip"), "File nén benign_raw.zip")
+
+    elif target == "clean":
+        if Confirm.ask("Xác nhận xóa thư mục sạch data/benign_clean?"):
+            safe_delete(CLEAN_DIR, "Tập sạch benign_clean")
+
+    elif target == "splits":
+        if Confirm.ask("Xác nhận xóa thư mục data/splits?"):
+            safe_delete(SPLITS_DIR, "Tập chia splits")
+
+
+def cmd_collect(max_repos: Optional[int] = None, token: Optional[str] = None):
+    """Run GitHub crawler scripts/collect_benign.py to fetch fresh repositories."""
+    render_header()
+    cfg = load_config()
+    console.print(Panel(
+        "[bold cyan]── STAGE 1.1: THU THẬP SCRIPT TỪ GITHUB (COLLECT BENIGN) ────[/]\n"
+        "Tải zipball từ các repo PowerShell có nhiều star nhất, trích xuất file .ps1 thô.",
+        border_style="cyan"
+    ))
+
+    num_repos = max_repos or cfg.get("dataset", {}).get("max_repos", 500)
+    num_str = Prompt.ask("Số lượng repository GitHub muốn cào ([dim]'back' để hủy[/])", default=str(num_repos))
+    if num_str.lower() in ["back", "b"]:
+        return
+    try:
+        num_repos = int(num_str)
+    except ValueError:
+        num_repos = 500
+
+    gh_token = token or cfg.get("github_token") or os.environ.get("GITHUB_TOKEN", "")
+    if not gh_token:
+        console.print("[yellow]Gợi ý: Nhập GitHub Token để không bị giới hạn 60 requests/giờ.[/]")
+        in_tok = Prompt.ask("Nhập GitHub Token (hoặc nhấn Enter để bỏ qua)", default="")
+        if in_tok.strip():
+            gh_token = in_tok.strip()
+            cfg["github_token"] = gh_token
+            save_config(cfg)
+
+    collect_script = os.path.join(SCRIPTS_DIR, "collect_benign.py")
+    cmd = [
+        sys.executable, collect_script,
+        "--max-repos", str(num_repos),
+        "--out-dir", RAW_DIR
+    ]
+
+    env = os.environ.copy()
+    if gh_token:
+        env["GITHUB_TOKEN"] = gh_token
+
+    console.print(f"\n[bold green]Bắt đầu thu thập từ {num_repos} repos GitHub...[/]\n")
+    p = subprocess.run(cmd, env=env)
+    if p.returncode == 0:
+        n_collected = count_files(RAW_DIR)
+        console.print(Panel(
+            f"[bold green]✔ Thu thập dữ liệu thô hoàn tất![/]\n"
+            f"• Số file hiện có trong {RAW_DIR}: [bold yellow]{n_collected:,}[/] scripts\n"
+            f"• Bước tiếp theo: Chạy [bold cyan]clean[/] để lọc 6 tầng tĩnh.",
+            border_style="green"
+        ))
+    else:
+        console.print(f"[bold red]✘ Lỗi khi thực thi script thu thập (Mã lỗi: {p.returncode})[/]")
+
+
+def cmd_clean(skip_parse: bool = False):
+    """Run 6-stage filtering and AST static clean on collected scripts."""
+    render_header()
+    console.print(Panel(
+        "[bold cyan]── STAGE 1.2: LỌC SẠCH & KHỬ TRÙNG LẶP (CLEAN BENIGN) ───────[/]\n"
+        "Thực hiện parse AST tĩnh thuần túy (PowerShell), lọc kích thước, từ khóa độc hại, hash SHA-256 và AST hash.",
+        border_style="cyan"
+    ))
+
+    manifest_file = os.path.join(RAW_DIR, "manifest.jsonl")
+    if not os.path.exists(manifest_file):
+        console.print(f"[bold red]✘ Chưa tìm thấy {manifest_file}. Hãy chạy lệnh 'collect' để thu thập script thô trước![/]")
+        return
+
+    clean_script = os.path.join(SCRIPTS_DIR, "clean_benign.py")
+    cmd = [
+        sys.executable, clean_script,
+        "--raw-dir", RAW_DIR,
+        "--clean-dir", CLEAN_DIR
+    ]
+    if skip_parse:
+        cmd.append("--skip-parse")
+
+    console.print("\n[bold green]Đang bắt đầu tiến trình lọc 6 tầng...[/]\n")
+    p = subprocess.run(cmd)
+    if p.returncode == 0:
+        n_clean = count_files(CLEAN_DIR)
+        console.print(Panel(
+            f"[bold green]✔ Lọc và khử trùng lặp hoàn tất![/]\n"
+            f"• Số file sạch thu được trong {CLEAN_DIR}: [bold yellow]{n_clean:,}[/] scripts\n"
+            f"• Bước tiếp theo: Chạy [bold cyan]split[/] để chia tập train/val/test/pilot GroupKFold theo Repo.",
+            border_style="green"
+        ))
+    else:
+        console.print(f"[bold red]✘ Lỗi khi lọc dữ liệu (Mã lỗi: {p.returncode})[/]")
+
+
+def cmd_split(seed: int = 42, pilot_size: int = 200):
+    """Split cleaned scripts into repo-grouped train/val/test/pilot splits."""
+    render_header()
+    console.print(Panel(
+        "[bold cyan]── STAGE 1.3: PHÂN CHIA TẬP DỮ LIỆU (SPLIT DATASET) ─────────[/]\n"
+        "Chia nhóm theo Repo (GroupKFold): Train 70%, Val 15%, Test 15% (Chống rò rỉ 100%) và tạo Pilot 200 mẫu.",
+        border_style="cyan"
+    ))
+
+    if not os.path.exists(CLEAN_DIR) or count_files(CLEAN_DIR) == 0:
+        console.print(f"[bold red]✘ Chưa có dữ liệu sạch trong {CLEAN_DIR}. Hãy chạy lệnh 'clean' trước![/]")
+        return
+
+    split_script = os.path.join(SCRIPTS_DIR, "split_dataset.py")
+    cmd = [
+        sys.executable, split_script,
+        "--clean-dir", CLEAN_DIR,
+        "--splits-dir", SPLITS_DIR,
+        "--seed", str(seed),
+        "--pilot-size", str(pilot_size)
+    ]
+
+    console.print("\n[bold green]Bắt đầu phân chia tập dữ liệu...[/]\n")
+    p = subprocess.run(cmd)
+    if p.returncode == 0:
+        n_tr = count_files(os.path.join(SPLITS_DIR, "train"))
+        n_v = count_files(os.path.join(SPLITS_DIR, "val"))
+        n_te = count_files(os.path.join(SPLITS_DIR, "test"))
+        n_p = count_files(PILOT_DIR)
+        console.print(Panel(
+            f"[bold green]✔ Phân chia tập dữ liệu hoàn tất![/]\n"
+            f"• Train: [bold yellow]{n_tr:,}[/] | Val: [bold yellow]{n_v:,}[/] | Test: [bold yellow]{n_te:,}[/] | Pilot: [bold cyan]{n_p}[/]\n"
+            f"• Bước tiếp theo: Chạy [bold cyan]pack-vm[/] để đóng gói pilot gửi sang VMware.",
+            border_style="green"
+        ))
 
 
 def cmd_push(commit_msg: Optional[str] = None):
@@ -375,7 +579,6 @@ def ensure_vm_scripts():
     except Exception:
         pass
 
-    # 1. obfuscate.ps1
     obf_ps1 = os.path.join(VM_SCRIPTS_DIR, "obfuscate.ps1")
     if not os.path.exists(obf_ps1):
         content = """# PowerShell 5.1 automation for Invoke-Obfuscation inside VM
@@ -400,22 +603,18 @@ foreach ($f in $files) {
     $outSub = Join-Path $OutputDir ($f.BaseName)
     if (-not (Test-Path $outSub)) { New-Item -ItemType Directory -Path $outSub -Force | Out-Null }
     
-    # Sao chép bản gốc
     Copy-Item $f.FullName -Destination (Join-Path $outSub "original.ps1") -Force
     
-    # S1: Token All
     try {
         $s1 = Out-ObfuscatedStringCommand -ScriptPath $f.FullName -TokenAll -NoNewLines
         Set-Content -Path (Join-Path $outSub "S1_token.ps1") -Value $s1 -Encoding UTF8
     } catch { }
 
-    # S2: AST Encoding
     try {
         $s2 = Out-ObfuscatedStringCommand -ScriptPath $f.FullName -Ascii -NoNewLines
         Set-Content -Path (Join-Path $outSub "S2_encoding.ps1") -Value $s2 -Encoding UTF8
     } catch { }
 
-    # S3: Launcher Rnd
     try {
         $s3 = Out-ObfuscatedStringCommand -ScriptPath $f.FullName -Launcher Rnd -NoNewLines
         Set-Content -Path (Join-Path $outSub "S3_launcher.ps1") -Value $s3 -Encoding UTF8
@@ -430,7 +629,6 @@ Write-Host "Hoàn tất làm rối tập Pilot!" -ForegroundColor Green
         except Exception:
             pass
 
-    # 2. deob_batch.ps1
     deob_ps1 = os.path.join(VM_SCRIPTS_DIR, "deob_batch.ps1")
     if not os.path.exists(deob_ps1):
         content = """# Batch deobfuscation using PowershellDeobfuscation.exe inside VM
@@ -459,7 +657,6 @@ Write-Host "Hoàn tất giải rối!" -ForegroundColor Green
         except Exception:
             pass
 
-    # 3. README_VM.txt
     readme_vm = os.path.join(VM_SCRIPTS_DIR, "README_VM.txt")
     if not os.path.exists(readme_vm):
         content = """=== HƯỚNG DẪN THỰC THI TRONG MÁY ẢO VMWARE (Win10-Lab) ===
@@ -507,7 +704,7 @@ def cmd_pack_vm():
     ))
 
     if not os.path.exists(PILOT_DIR) or count_files(PILOT_DIR) == 0:
-        console.print(f"[bold red]✘ Lỗi: Thư mục pilot chưa có dữ liệu tại {PILOT_DIR}. Hãy chạy split_dataset.py trước.[/]")
+        console.print(f"[bold red]✘ Lỗi: Thư mục pilot chưa có dữ liệu tại {PILOT_DIR}. Hãy chạy split trước.[/]")
         return
 
     pilot_files = glob.glob(os.path.join(PILOT_DIR, "*.ps1"))
@@ -593,7 +790,7 @@ def cmd_cleanup():
 
     if Confirm.ask("[bold red]Bạn có muốn xóa thư mục raw rời rạc để giải phóng ổ cứng không?[/] (Dữ liệu đã nằm an toàn trong zip)"):
         with console.status("[red]Đang dọn dẹp file thô...", spinner="dots"):
-            shutil.rmtree(RAW_DIR)
+            shutil.rmtree(RAW_DIR, ignore_errors=True)
         console.print("[bold green]✔ Đã dọn dẹp xong! Ổ đĩa của bạn đã được giải phóng hoàn toàn.[/]")
 
 
@@ -633,24 +830,60 @@ def cmd_detect():
     console.print("[dim yellow]Giai đoạn 4 sẽ tự động chạy sau khi có dữ liệu giải rối từ Stage 2 và mô hình phân loại từ Stage 3.[/]\n")
 
 
+def cmd_data():
+    """Interactive Data Management Submenu (Reset, Collect, Clean, Split, Cleanup)."""
+    render_header()
+    menu_data = (
+        "[bold cyan]QUẢN LÝ & TIỀN XỬ LÝ DỮ LIỆU BENIGN (STAGE 1)[/]\n"
+        "  [bold yellow]1[/] hoặc [bold white]collect[/]  : Thu thập script mới từ GitHub API ([italic]collect_benign.py[/italic])\n"
+        "  [bold yellow]2[/] hoặc [bold white]clean[/]    : Lọc 6 tầng AST tĩnh, từ khóa, khử trùng lặp ([italic]clean_benign.py[/italic])\n"
+        "  [bold yellow]3[/] hoặc [bold white]split[/]    : Chia tập train/val/test/pilot GroupKFold theo Repo ([italic]split_dataset.py[/italic])\n"
+        "  [bold yellow]4[/] hoặc [bold white]cleanup[/]  : Nén lưu trữ benign_raw thành file zip để giảm nhẹ ổ cứng\n"
+        "  [bold yellow]5[/] hoặc [bold white]reset[/]    : [bold red]Xóa / Reset dữ liệu (Toàn bộ / Raw / Clean / Splits)[/]\n\n"
+        "[dim]TIỆN ÍCH:[/] [cyan]back[/] (quay lại menu chính)"
+    )
+    console.print(Panel(menu_data, title="[bold cyan]Data Management Center[/]", box=box.ROUNDED, border_style="cyan"))
+
+    sub = Prompt.ask("\n[bold cyan]data[/] [bold bright_white]❯[/]").strip().lower()
+    if sub in ["back", "b", "0"]:
+        return
+    elif sub in ["1", "collect"]:
+        cmd_collect()
+    elif sub in ["2", "clean"]:
+        skip = Confirm.ask("Tái sử dụng file parse_index.jsonl cũ nếu có (bỏ qua bước parse PowerShell)?", default=False)
+        cmd_clean(skip_parse=skip)
+    elif sub in ["3", "split"]:
+        cmd_split()
+    elif sub in ["4", "cleanup"]:
+        cmd_cleanup()
+    elif sub in ["5", "reset"]:
+        cmd_reset_data()
+    else:
+        console.print(f"[yellow]Lệnh không hợp lệ: {sub}[/]")
+
+
 def cmd_interactive():
     """Launch interactive REPL session (Antigravity / Claude Code style matching Next-Gen)."""
     render_header()
     menu_text = (
         "[bold cyan]BƯỚC 1: THIẾT LẬP MÔI TRƯỜNG & KIỂM TRA[/]\n"
-        "  [bold yellow]1[/] hoặc [bold white]config[/]     : Cấu hình Kaggle Credentials & Tham số VMware\n"
+        "  [bold yellow]1[/] hoặc [bold white]config[/]     : Cấu hình Kaggle Credentials, GitHub Token & Tham số VMware\n"
         "  [bold yellow]2[/] hoặc [bold white]status[/]     : Xem Dashboard toàn cảnh 4 giai đoạn & Git\n"
         "  [bold yellow]3[/] hoặc [bold white]git-sync[/]   : Đồng bộ an toàn mã nguồn lên GitHub (loại trừ .md & data)\n\n"
-        "[bold cyan]BƯỚC 2: CHẠY THỰC NGHIỆM THEO THỨ TỰ (GIAI ĐOẠN 1 ➔ 4)[/]\n"
-        "  [bold yellow]4[/] hoặc [bold white]pack-vm[/]    : [Stage 2] Đóng gói Pilot (200 script) & Script tự động cho VM\n"
-        "  [bold yellow]5[/] hoặc [bold white]cleanup[/]    : [Data] Nén zip dữ liệu thô benign_raw, dọn nhẹ ổ đĩa\n"
-        "  [bold yellow]6[/] hoặc [bold white]train[/]      : [Stage 3] Huấn luyện Logistic Regression (Table 4)\n"
-        "  [bold yellow]7[/] hoặc [bold white]detect[/]     : [Stage 4] Algorithm 1 AST Similarity & FP-Growth (Table 5 & 6)\n\n"
+        "[bold cyan]BƯỚC 2: QUẢN LÝ DỮ LIỆU & TIỀN XỬ LÝ (STAGE 1)[/]\n"
+        "  [bold yellow]4[/] hoặc [bold white]data[/]       : Trung tâm Quản lý & Reset Dữ liệu (Xóa data, Cào lại, Lọc, Chia tập)\n"
+        "  [bold yellow]5[/] hoặc [bold white]collect[/]    : Cào tập script PowerShell mới từ GitHub (collect_benign.py)\n"
+        "  [bold yellow]6[/] hoặc [bold white]clean[/]      : Chạy lọc sạch 6 tầng AST & loại trùng lặp (clean_benign.py)\n"
+        "  [bold yellow]7[/] hoặc [bold white]split[/]      : Chia tập train/val/test/pilot GroupKFold theo Repo (split_dataset.py)\n\n"
+        "[bold cyan]BƯỚC 3: CHẠY THỰC NGHIỆM TIẾP THEO (STAGE 2 ➔ 4)[/]\n"
+        "  [bold yellow]8[/] hoặc [bold white]pack-vm[/]    : [Stage 2] Đóng gói Pilot (200 script) & Script tự động cho VM\n"
+        "  [bold yellow]9[/] hoặc [bold white]train[/]      : [Stage 3] Huấn luyện Logistic Regression (Table 4)\n"
+        " [bold yellow]10[/] hoặc [bold white]detect[/]     : [Stage 4] Algorithm 1 AST Similarity & FP-Growth (Table 5 & 6)\n\n"
         "[dim]TIỆN ÍCH:[/] [cyan]menu[/] (hiện lại menu)  |  [cyan]clear[/] (xóa màn hình)  |  [cyan]exit[/] (thoát)"
     )
     console.print(Panel(
         menu_text,
-        title="[bold cyan]Interactive Shell (REPL) - Chọn số 1-7 hoặc gõ tên lệnh[/]",
+        title="[bold cyan]Interactive Shell (REPL) - Chọn số 1-10 hoặc gõ tên lệnh[/]",
         box=box.ROUNDED,
         border_style="cyan"
     ))
@@ -672,7 +905,7 @@ def cmd_interactive():
             elif base_cmd in ["menu", "help", "h"]:
                 console.print(Panel(
                     menu_text,
-                    title="[bold cyan]Interactive Shell (REPL) - Chọn số 1-7 hoặc gõ tên lệnh[/]",
+                    title="[bold cyan]Interactive Shell (REPL) - Chọn số 1-10 hoặc gõ tên lệnh[/]",
                     box=box.ROUNDED,
                     border_style="cyan"
                 ))
@@ -686,14 +919,24 @@ def cmd_interactive():
             elif base_cmd in ["3", "git-sync", "sync", "push"]:
                 msg = " ".join(parts[1:]) if len(parts) > 1 else None
                 cmd_push(msg)
-            elif base_cmd in ["4", "pack-vm", "pack_vm", "pilot-vm", "pilot"]:
+            elif base_cmd in ["4", "data", "dataset"]:
+                cmd_data()
+            elif base_cmd in ["5", "collect", "crawl"]:
+                cmd_collect()
+            elif base_cmd in ["6", "clean", "filter"]:
+                cmd_clean()
+            elif base_cmd in ["7", "split"]:
+                cmd_split()
+            elif base_cmd in ["8", "pack-vm", "pack_vm", "pilot-vm", "pilot"]:
                 cmd_pack_vm()
-            elif base_cmd in ["5", "cleanup", "clean"]:
-                cmd_cleanup()
-            elif base_cmd in ["6", "train"]:
+            elif base_cmd in ["9", "train"]:
                 cmd_train()
-            elif base_cmd in ["7", "detect", "eval"]:
+            elif base_cmd in ["10", "detect", "eval"]:
                 cmd_detect()
+            elif base_cmd in ["reset"]:
+                cmd_reset_data()
+            elif base_cmd in ["cleanup"]:
+                cmd_cleanup()
             else:
                 console.print(f"[bold red]✘ Lệnh không hợp lệ:[/] '{base_cmd}'. Gõ [bold yellow]menu[/] để xem danh sách lệnh.")
         except (KeyboardInterrupt, EOFError):
@@ -721,6 +964,27 @@ def main():
     push_p = subparsers.add_parser("push", help="Commit và push các thay đổi code lên GitHub")
     push_p.add_argument("-m", "--message", help="Commit message")
 
+    # data
+    subparsers.add_parser("data", help="Mở Menu Quản lý & Tiền xử lý dữ liệu")
+
+    # collect
+    col_p = subparsers.add_parser("collect", help="Thu thập script mới từ GitHub API")
+    col_p.add_argument("--repos", type=int, help="Số lượng repo cần cào")
+    col_p.add_argument("--token", help="GitHub Personal Access Token")
+
+    # clean
+    clean_p = subparsers.add_parser("clean", help="Lọc 6 tầng AST tĩnh, từ khóa, khử trùng lặp")
+    clean_p.add_argument("--skip-parse", action="store_true", help="Bỏ qua parse PowerShell nếu đã có index")
+
+    # split
+    split_p = subparsers.add_parser("split", help="Chia tập train/val/test/pilot GroupKFold theo Repo")
+    split_p.add_argument("--seed", type=int, default=42, help="Random seed")
+    split_p.add_argument("--pilot", type=int, default=200, help="Số lượng script pilot")
+
+    # reset
+    reset_p = subparsers.add_parser("reset", help="Xóa / Reset dữ liệu")
+    reset_p.add_argument("--target", choices=["all", "raw", "clean", "splits"], default="all")
+
     # pack-vm
     subparsers.add_parser("pack-vm", help="Đóng gói pilot 200 script và script tự động cho VMware")
 
@@ -743,6 +1007,16 @@ def main():
         cmd_config()
     elif args.subcommand == "push":
         cmd_push(args.message)
+    elif args.subcommand == "data":
+        cmd_data()
+    elif args.subcommand == "collect":
+        cmd_collect(args.repos, args.token)
+    elif args.subcommand == "clean":
+        cmd_clean(args.skip_parse)
+    elif args.subcommand == "split":
+        cmd_split(args.seed, args.pilot)
+    elif args.subcommand == "reset":
+        cmd_reset_data(args.target)
     elif args.subcommand == "pack-vm":
         cmd_pack_vm()
     elif args.subcommand == "cleanup":
