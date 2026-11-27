@@ -1,0 +1,33 @@
+# Documentation & Markdown files (Keep private/offline)
+*.md
+
+# Data directory (88k scripts and raw dataset)
+data/
+**/data/
+
+# Python Virtual Environment
+.venv/
+__pycache__/
+*.py[cod]
+
+# Output & Result archives
+results/
+*.zip
+*.tar.gz
+*.7z
+*.rar
+
+# Logs & Environment
+*.log
+.env
+kaggle_env.ps1
+
+# Visual Studio & .NET build artifacts
+[Bb]in/
+[Oo]bj/
+*.user
+*.suo
+
+# OS specific
+.DS_Store
+Thumbs.db
