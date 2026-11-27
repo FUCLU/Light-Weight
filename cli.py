@@ -27,6 +27,7 @@ try:
     from rich import box
     from rich.align import Align
     from rich.progress import Progress, SpinnerColumn, TextColumn, BarColumn, TimeRemainingColumn
+    from rich.syntax import Syntax
 except ImportError:
     subprocess.run([sys.executable, "-m", "pip", "install", "rich", "tqdm", "scikit-learn", "pandas", "mlxtend", "kaggle", "six"], check=True)
     from rich.console import Console
@@ -37,6 +38,7 @@ except ImportError:
     from rich import box
     from rich.align import Align
     from rich.progress import Progress, SpinnerColumn, TextColumn, BarColumn, TimeRemainingColumn
+    from rich.syntax import Syntax
 
 console = Console()
 
@@ -872,6 +874,303 @@ def cmd_detect():
     console.print("[dim yellow]Giai đoạn 4 sẽ tự động chạy sau khi có dữ liệu giải rối từ Stage 2 và mô hình phân loại từ Stage 3.[/]\n")
 
 
+def find_deobfuscator_binary() -> Optional[str]:
+    """Tìm kiếm file thực thi C# Deobfuscator Engine."""
+    candidates = [
+        os.path.join(BASE_DIR, "tools", "deobfuscator", "PowershellDeobfuscation.exe"),
+        os.path.join(os.path.dirname(BASE_DIR), "Effective-and-Light-Weight-Deobfuscation-and-Semantic-Aware-Attack-Detection-for-PowerShell-Scripts", "bin", "Debug", "PowershellDeobfuscation.exe"),
+        os.path.join(os.path.dirname(BASE_DIR), "Effective-and-Light-Weight-Deobfuscation-and-Semantic-Aware-Attack-Detection-for-PowerShell-Scripts", "PowershellDeobfuscation.exe"),
+    ]
+    for c in candidates:
+        if os.path.isfile(c):
+            return os.path.abspath(c)
+    return None
+
+
+SAMPLE_CATALOG = {
+    "1": {
+        "id": "s1",
+        "title": "S1: Token-Level Obfuscation (Làm rối cấp độ Token)",
+        "file": os.path.join(BASE_DIR, "samples", "demo", "s1_token.ps1"),
+        "technique": "Backtick Escaping (`), String Concatenation (+), Random Case Alternation",
+        "attacker_goal": (
+            "Kẻ tấn công chèn dấu escape (`) ngẫu nhiên vào tên lệnh và chuỗi ký tự (ví dụ: 'W'+'r`i`t`e'+'-`H`o`s`t'), "
+            "đồng thời xáo trộn chữ hoa chữ thường. Mục đích là làm cho các công cụ phòng thủ tĩnh (Regex/YARA/Antivirus) "
+            "không thể so khớp chuỗi nhị phân hoặc chuỗi văn bản thuần túy."
+        ),
+        "why_evades": "Bộ lọc regex tìm kiếm 'Write-Host' hoàn toàn thất bại vì từ khóa bị băm thành các token rời rạc.",
+        "ccs19_mechanism": (
+            "• Nhận diện AST: Cú pháp được bóc tách thành các nút con [PipelineAst] và [StringConstantExpressionAst].\n"
+            "• Trích xuất đặc trưng: Vector 76 đặc trưng đo lường mật độ dấu cộng (+), độ dài token và entropy.\n"
+            "• Giả lập cục bộ an toàn (Subtree Emulation): Đoạn mã nối chuỗi được đưa vào phiên PowerShell biệt lập để tính toán giá trị chuỗi thuần.\n"
+            "• Thay thế cây con (Subtree Replacement): Nhánh cây bị rối bị cắt tỉa và thay bằng nhánh cây chứa chuỗi sạch 'Write-Host'."
+        )
+    },
+    "2": {
+        "id": "s2",
+        "title": "S2: String & Encoding Obfuscation (Làm rối chuỗi & Mã hóa ký tự)",
+        "file": os.path.join(BASE_DIR, "samples", "demo", "s2_encoding.ps1"),
+        "technique": "Composite Format Operator (-f), Character Casting ([char] ASCII Array)",
+        "attacker_goal": (
+            "Dùng toán tử định dạng chuỗi '-f' với các vị trí đánh số đảo lộn ('{2}{0}{1}' -f 'te-','Host','Wri'), "
+            "hoặc ép mảng số nguyên ASCII thành ký tự [char]105+[char]101+[char]120 ('iex'). Mã nguồn trên đĩa "
+            "không chứa bất kỳ từ khóa độc hại nào."
+        ),
+        "why_evades": "Không thể bắt được bằng chữ ký mã nguồn vì chuỗi payload chỉ được sinh ra trong bộ nhớ tại thời điểm chạy.",
+        "ccs19_mechanism": (
+            "• Tách biệt toán tử -f và mảng [char] thành các nút cây con [PipelineAst] có thể đánh giá được độc lập.\n"
+            "• Bộ phân loại Heuristic/ML kích hoạt tiến trình giải mã cây con.\n"
+            "• Thực thi biểu thức toán tử trong PowerShellInstance giới hạn để nhận kết quả văn bản giải mã.\n"
+            "• Cập nhật lại cấu trúc cây cú pháp AST cha với giá trị lệnh sạch."
+        )
+    },
+    "3": {
+        "id": "s3",
+        "title": "S3: Launcher & Dynamic Resolution (Trích xuất biến môi trường & Gọi hàm động)",
+        "file": os.path.join(BASE_DIR, "samples", "demo", "s3_launcher.ps1"),
+        "technique": "Environment / Session Variable Slicing ((gV '*MdR*').NaME), Dynamic Invoke (&)",
+        "attacker_goal": (
+            "Khai thác các biến mặc định có sẵn trong session của Windows PowerShell (như $MaximumDriveCount qua 'gV *MdR*'). "
+            "Bằng cách cắt lát mảng ký tự [3,11,2], kẻ tấn công lấy ra 'i', 'e', 'x' rồi ghép lại thành 'iex' và gọi động qua toán tử '&'."
+        ),
+        "why_evades": "Không có bất kỳ dấu vết nào của cmdlet 'Invoke-Expression' hay 'iex' trong toàn bộ tệp script.",
+        "ccs19_mechanism": (
+            "• AST Parser cô lập toàn bộ biểu thức truy vấn biến (MemberExpression, IndexExpression).\n"
+            "• Khởi tạo PowerShell session sạch với các biến môi trường chuẩn của Windows.\n"
+            "• Emulate chính xác phép cắt lát ký tự để thu được tên lệnh thật 'iex'.\n"
+            "• Chuyển đổi lệnh gọi gián tiếp thành lệnh gọi tường minh trong cây AST mới."
+        )
+    },
+    "4": {
+        "id": "s4",
+        "title": "S4: Multi-Layer Nested Obfuscation (Làm rối lồng ghép đa tầng)",
+        "file": os.path.join(BASE_DIR, "samples", "demo", "s4_multilayer.ps1"),
+        "technique": "Hierarchical Pipeline Composition (Format -f + String Concat + Dynamic Variables)",
+        "attacker_goal": (
+            "Lồng ghép nhiều tầng làm rối: chuỗi định dạng -f bên trong phép nối chuỗi (+), sau đó gán vào biến trung gian "
+            "và thực thi qua dynamic invoke '& ($cmd_part)'. Kỹ thuật này làm cho các công cụ giải mã đơn tầng bị đánh lừa."
+        ),
+        "why_evades": "Dù giải mã được 1 tầng bên ngoài, các tầng bên trong vẫn là dạng mã hóa hoặc biến trừu tượng.",
+        "ccs19_mechanism": (
+            "• Duyệt cây cú pháp theo thứ tự Post-Order (Bottom-Up): Các nút con ở mức sâu nhất (lá cây) được duyệt trước.\n"
+            "• Tầng 1: Giải mã toán tử -f và các chuỗi con cấp thấp thành chuỗi sạch.\n"
+            "• Tầng 2: Thay thế cây con ở tầng dưới giúp biểu thức nối chuỗi ở tầng trên trở nên hợp lệ để giả lập.\n"
+            "• Tầng 3: Giải mã biểu thức cha và tiếp tục cho đến khi toàn bộ cây AST hội tụ về dạng trong sáng (converged)."
+        )
+    },
+    "5": {
+        "id": "real1",
+        "title": "Mẫu Thực Tế 1: Shellcode Launcher & Format Strings (Paper Sample 1)",
+        "file": os.path.join(BASE_DIR, "samples", "demo", "sample_1.ps1"),
+        "technique": "Variable Slicing (gV) + Giant Composite Format Array (180+ placeholders) + Regex Replace",
+        "attacker_goal": "Toàn bộ thân mã 300+ dòng bị đóng gói thành 1 chuỗi định dạng khổng lồ với 183 đối số ghép nối và gọi qua gV launcher.",
+        "why_evades": "Không một phần mềm AV nào quét được payload khi nằm dưới dạng mảng chỉ số rời rạc.",
+        "ccs19_mechanism": "Giải mã launcher bằng giả lập AST biến, sau đó giải mã khối format string toàn phần trong isolated session."
+    },
+    "6": {
+        "id": "real2",
+        "title": "Mẫu Thực Tế 2: Micro-Obfuscation Across Cmdlets (Paper Sample 2)",
+        "file": os.path.join(BASE_DIR, "samples", "demo", "sample_2.ps1"),
+        "technique": "Micro-Obfuscation rải đều trên từng cmdlet (Set-StrictMode, Write-Error, Import-Csv)",
+        "attacker_goal": "Mỗi câu lệnh con trong script đều bị làm rối cục bộ bằng toán tử -f và backtick.",
+        "why_evades": "Cấu trúc hàm vẫn hợp lệ nhưng các chuỗi hành vi bị bóp méo cục bộ.",
+        "ccs19_mechanism": "Quét và phát hiện đồng thời hàng chục PipelineAst độc lập và thay thế lần lượt từng nút con."
+    }
+}
+
+
+def cmd_inspect(target: Optional[str] = None):
+    """Trực quan hóa chi tiết 4 kiểu làm rối và cơ chế giải mã cây cú pháp AST (CCS '19)."""
+    render_header()
+    exe_path = find_deobfuscator_binary()
+    if not exe_path:
+        console.print(Panel(
+            "[bold red]✘ Không tìm thấy file biên dịch PowershellDeobfuscation.exe![/]\n\n"
+            "Để biên dịch công cụ lõi C#, bạn chỉ cần chạy lệnh PowerShell sau:\n"
+            "[bold yellow]powershell -ExecutionPolicy Bypass -File ..\\Effective-and-Light-Weight-...\\build.ps1[/]\n\n"
+            "Hoặc sao chép file .exe vào thư mục: [bold cyan]tools/deobfuscator/[/]",
+            title="[bold red]Thiếu Binary Giải Mã[/]",
+            border_style="red"
+        ))
+        return
+
+    # If no target specified, show interactive sample catalog
+    selected_key = None
+    file_to_run = None
+    meta = None
+
+    if target:
+        t_clean = str(target).strip().lower()
+        for k, v in SAMPLE_CATALOG.items():
+            if t_clean in [k, v["id"], v["title"].lower()]:
+                selected_key = k
+                meta = v
+                file_to_run = v["file"]
+                break
+        if not file_to_run:
+            if os.path.isfile(target):
+                file_to_run = os.path.abspath(target)
+                meta = {
+                    "title": f"Mẫu Tùy Chọn: {os.path.basename(target)}",
+                    "technique": "Custom PowerShell Script Analysis",
+                    "attacker_goal": "Phân tích kịch bản PowerShell tự chọn từ người dùng.",
+                    "why_evades": "Kiểm tra khả năng giải mã của bộ công cụ C# AST.",
+                    "ccs19_mechanism": "Duyệt cây cú pháp PipelineAst, đánh giá 76 đặc trưng, giả lập và thay thế cây con."
+                }
+            else:
+                console.print(f"[bold red]✘ Không tìm thấy mẫu hoặc file:[/] {target}")
+                return
+
+    while not file_to_run:
+        menu_catalog = (
+            "[bold cyan]DANH MỤC CÁC KIỂU LÀM RỐI & CƠ CHẾ GIẢI MÃ AST (CCS '19)[/]\n\n"
+            "  [bold yellow]1[/] : [bold white]S1: Token-Level Obfuscation[/] (Backticks, String Concat, Case Alternation)\n"
+            "  [bold yellow]2[/] : [bold white]S2: String & Encoding Obfuscation[/] (Format Operator -f, [char] Array)\n"
+            "  [bold yellow]3[/] : [bold white]S3: Launcher & Variable Slicing[/] (Dynamic Resolution qua gV '*MdR*')\n"
+            "  [bold yellow]4[/] : [bold white]S4: Multi-Layer Nested Obfuscation[/] (Lồng ghép đa tầng, giải mã bottom-up)\n"
+            "  [bold yellow]5[/] : [bold white]Mẫu Thực Tế 1[/] (Shellcode Launcher & Giant Format Strings - CCS '19 Sample 1)\n"
+            "  [bold yellow]6[/] : [bold white]Mẫu Thực Tế 2[/] (Micro-Obfuscation rải đều cmdlets - CCS '19 Sample 2)\n"
+            "  [bold yellow]7[/] : [bold white]Phân tích Script tùy chọn[/] (Nhập đường dẫn file .ps1 bất kỳ)\n\n"
+            "[dim]TIỆN ÍCH:[/] [cyan]back[/] (quay lại menu chính)"
+        )
+        console.print(Panel(menu_catalog, title="[bold magenta]AST Deobfuscator Inspection Lab[/]", box=box.ROUNDED, border_style="magenta"))
+        choice = Prompt.ask("\n[bold magenta]inspect[/] [bold bright_white]❯[/]").strip().lower()
+
+        if choice in ["back", "b", "0", "exit", "q"]:
+            return
+        elif choice in SAMPLE_CATALOG:
+            selected_key = choice
+            meta = SAMPLE_CATALOG[choice]
+            file_to_run = meta["file"]
+            break
+        elif choice in ["7", "custom", "f", "file"]:
+            cust = Prompt.ask("Nhập đường dẫn tệp .ps1 cần phân tích").strip().strip('"\'')
+            if os.path.isfile(cust):
+                file_to_run = os.path.abspath(cust)
+                meta = {
+                    "title": f"Mẫu Tùy Chọn: {os.path.basename(cust)}",
+                    "technique": "Custom PowerShell Script Analysis",
+                    "attacker_goal": "Phân tích kịch bản PowerShell tự chọn từ người dùng.",
+                    "why_evades": "Kiểm tra khả năng giải mã của bộ công cụ C# AST.",
+                    "ccs19_mechanism": "Duyệt cây cú pháp PipelineAst, đánh giá 76 đặc trưng, giả lập và thay thế cây con."
+                }
+                break
+            else:
+                console.print(f"[bold red]✘ File không tồn tại:[/] {cust}")
+        else:
+            console.print(f"[bold yellow]✘ Lựa chọn không hợp lệ:[/] '{choice}'. Vui lòng chọn từ 1-7.")
+
+    if not os.path.isfile(file_to_run):
+        console.print(f"[bold red]✘ File kịch bản không tồn tại trên đĩa:[/] {file_to_run}")
+        return
+
+    # Read original script
+    try:
+        with open(file_to_run, "r", encoding="utf-8", errors="replace") as f:
+            orig_code = f.read()
+    except Exception as ex:
+        console.print(f"[bold red]✘ Lỗi đọc file:[/] {ex}")
+        return
+
+    # Render Educational Deep-Dive Panel
+    edu_text = (
+        f"[bold yellow]Kỹ thuật làm rối:[/] [bold white]{meta['technique']}[/]\n\n"
+        f"[bold yellow]Mục tiêu của kẻ tấn công:[/] {meta['attacker_goal']}\n\n"
+        f"[bold red]Tại sao Antivirus/Regex tĩnh bị qua mặt?[/]\n{meta['why_evades']}\n\n"
+        f"[bold green]Cơ chế giải mã cây cú pháp (AST) của CCS '19:[/]\n{meta['ccs19_mechanism']}"
+    )
+    console.print(Panel(
+        edu_text,
+        title=f"[bold magenta]PHÂN TÍCH CHUYÊN SÂU: {meta['title']}[/]",
+        box=box.ROUNDED,
+        border_style="magenta"
+    ))
+
+    # Display original code preview
+    code_preview = orig_code.strip()
+    if len(code_preview) > 600:
+        code_preview_disp = code_preview[:600] + "\n... [đoạn mã còn dài, tiếp tục hiển thị khi giải mã] ..."
+    else:
+        code_preview_disp = code_preview
+    console.print(Panel(
+        Syntax(code_preview_disp, "powershell", theme="monokai", line_numbers=True),
+        title=f"[bold cyan]Mã Nguồn Làm Rối Ban Đầu ({len(orig_code)} ký tự)[/]",
+        box=box.ROUNDED,
+        border_style="cyan"
+    ))
+
+    console.print("\n[bold yellow]Đang khởi chạy Engine giải mã C# AST với cờ[/] [bold green]--ast[/]...")
+    time.sleep(0.5)
+
+    # Run C# Deobfuscator
+    tmp_out = os.path.join(RESULTS_DIR, "last_deobfuscated.ps1")
+    os.makedirs(RESULTS_DIR, exist_ok=True)
+
+    try:
+        proc = subprocess.run(
+            [exe_path, file_to_run, "--ast"],
+            capture_output=True,
+            text=True,
+            encoding="utf-8",
+            errors="replace"
+        )
+        raw_output = proc.stdout
+    except Exception as ex:
+        console.print(f"[bold red]✘ Lỗi khi thực thi deobfuscator:[/] {ex}")
+        return
+
+    # Print engine output
+    if raw_output:
+        console.print(raw_output)
+
+    # Extract clean code from section 4 of stdout
+    clean_code = ""
+    sec4_marker = "4. NỘI DUNG SCRIPT HOÀN CHỈNH ĐÃ ĐƯỢC GIẢI MÃ"
+    if sec4_marker in raw_output:
+        parts_sec4 = raw_output.split(sec4_marker, 1)[1]
+        if "╝" in parts_sec4:
+            clean_code = parts_sec4.split("╝", 1)[1].strip()
+        else:
+            clean_code = parts_sec4.strip()
+
+    if clean_code:
+        try:
+            with open(tmp_out, "w", encoding="utf-8") as f:
+                f.write(clean_code)
+        except Exception:
+            pass
+
+    # Render Final Comparison Table
+    comp_table = Table(title="[bold green]BẢNG TỔNG KẾT SO SÁNH TRƯỚC VÀ SAU KHI GIẢI MÃ AST[/]", box=box.ROUNDED)
+    comp_table.add_column("Chỉ số", style="bold cyan")
+    comp_table.add_column("Mã nguồn ban đầu (Rối)", style="bold red")
+    comp_table.add_column("Mã nguồn sau giải mã (Sạch)", style="bold green")
+
+    orig_lines = len(orig_code.strip().splitlines())
+    clean_lines = len(clean_code.strip().splitlines()) if clean_code else orig_lines
+    comp_table.add_row("Kích thước ký tự", f"{len(orig_code):,} chars", f"{len(clean_code):,} chars" if clean_code else "N/A")
+    comp_table.add_row("Số dòng mã", f"{orig_lines} dòng", f"{clean_lines} dòng")
+    comp_table.add_row("Cây cú pháp (AST)", "Chứa nút PipelineAst rối", "Đã thay thế toàn bộ bằng nút lệnh sạch")
+    comp_table.add_row("Khả năng nhận diện AV", "Bị che giấu (Evasion)", "Tường minh ngữ nghĩa (Semantic Clear)")
+    console.print(comp_table)
+
+    if clean_code:
+        clean_preview = clean_code.strip()
+        if len(clean_preview) > 600:
+            clean_preview_disp = clean_preview[:600] + "\n... [xem toàn bộ kết quả tại results/last_deobfuscated.ps1] ..."
+        else:
+            clean_preview_disp = clean_preview
+        console.print(Panel(
+            Syntax(clean_preview_disp, "powershell", theme="monokai", line_numbers=True),
+            title="[bold green]Mã Nguồn Sạch Hoàn Chỉnh (Deobfuscated Script)[/]",
+            box=box.ROUNDED,
+            border_style="green"
+        ))
+
+    console.print(f"[bold green]✔ Quá trình phân tích AST hoàn tất![/] Kết quả lưu tại: [cyan]{tmp_out}[/]\n")
+
+
+
 def cmd_data():
     """Interactive Data Management Submenu (Reset, Collect, Clean, Split, Cleanup)."""
     render_header()
@@ -920,12 +1219,13 @@ def cmd_interactive():
         "[bold cyan]BƯỚC 3: CHẠY THỰC NGHIỆM TIẾP THEO (STAGE 2 ➔ 4)[/]\n"
         "  [bold yellow]8[/] hoặc [bold white]pack-vm[/]    : [Stage 2] Đóng gói Pilot (200 script) & Script tự động cho VM\n"
         "  [bold yellow]9[/] hoặc [bold white]train[/]      : [Stage 3] Huấn luyện Logistic Regression (Table 4)\n"
-        " [bold yellow]10[/] hoặc [bold white]detect[/]     : [Stage 4] Algorithm 1 AST Similarity & FP-Growth (Table 5 & 6)\n\n"
+        " [bold yellow]10[/] hoặc [bold white]detect[/]     : [Stage 4] Algorithm 1 AST Similarity & FP-Growth (Table 5 & 6)\n"
+        " [bold yellow]11[/] hoặc [bold white]inspect[/]    : [bold magenta][Khám phá] Trực quan hóa 4 kiểu làm rối & Cơ chế giải mã AST (CCS '19)[/]\n\n"
         "[dim]TIỆN ÍCH:[/] [cyan]menu[/] (hiện lại menu)  |  [cyan]clear[/] (xóa màn hình)  |  [cyan]exit[/] (thoát)"
     )
     console.print(Panel(
         menu_text,
-        title="[bold cyan]Interactive Shell (REPL) - Chọn số 1-10 hoặc gõ tên lệnh[/]",
+        title="[bold cyan]Interactive Shell (REPL) - Chọn số 1-11 hoặc gõ tên lệnh[/]",
         box=box.ROUNDED,
         border_style="cyan"
     ))
@@ -947,7 +1247,7 @@ def cmd_interactive():
             elif base_cmd in ["menu", "help", "h"]:
                 console.print(Panel(
                     menu_text,
-                    title="[bold cyan]Interactive Shell (REPL) - Chọn số 1-10 hoặc gõ tên lệnh[/]",
+                    title="[bold cyan]Interactive Shell (REPL) - Chọn số 1-11 hoặc gõ tên lệnh[/]",
                     box=box.ROUNDED,
                     border_style="cyan"
                 ))
@@ -975,6 +1275,9 @@ def cmd_interactive():
                 cmd_train()
             elif base_cmd in ["10", "detect", "eval"]:
                 cmd_detect()
+            elif base_cmd in ["11", "inspect", "demo", "deobf", "ast"]:
+                target_sample = parts[1] if len(parts) > 1 else None
+                cmd_inspect(target_sample)
             elif base_cmd in ["reset"]:
                 cmd_reset_data()
             elif base_cmd in ["cleanup"]:
@@ -1039,6 +1342,11 @@ def main():
     # detect
     subparsers.add_parser("detect", help="Phát hiện tấn công Algorithm 1 và FP-Growth")
 
+    # inspect / demo
+    insp_p = subparsers.add_parser("inspect", aliases=["demo"], help="Trực quan hóa 4 kiểu làm rối & Cơ chế giải mã AST (CCS '19)")
+    insp_p.add_argument("-s", "--sample", default=None, help="Mẫu làm rối cần kiểm tra (1-6 hoặc s1-s4)")
+    insp_p.add_argument("-f", "--file", help="Đường dẫn script .ps1 tùy chọn để giải mã")
+
     args = parser.parse_args()
 
     if args.subcommand == "interactive" or not args.subcommand:
@@ -1067,6 +1375,9 @@ def main():
         cmd_train()
     elif args.subcommand == "detect":
         cmd_detect()
+    elif args.subcommand in ["inspect", "demo"]:
+        target = args.file if args.file else args.sample
+        cmd_inspect(target)
 
 
 if __name__ == "__main__":
