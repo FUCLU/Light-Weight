@@ -13,6 +13,7 @@ import zipfile
 import shutil
 import argparse
 import subprocess
+import re
 from typing import Optional, List, Dict
 
 BASE_DIR = os.path.dirname(os.path.abspath(__file__))
@@ -28,6 +29,7 @@ try:
     from rich.align import Align
     from rich.progress import Progress, SpinnerColumn, TextColumn, BarColumn, TimeRemainingColumn
     from rich.syntax import Syntax
+    from rich.tree import Tree
 except ImportError:
     subprocess.run([sys.executable, "-m", "pip", "install", "rich", "tqdm", "scikit-learn", "pandas", "mlxtend", "kaggle", "six"], check=True)
     from rich.console import Console
@@ -39,6 +41,7 @@ except ImportError:
     from rich.align import Align
     from rich.progress import Progress, SpinnerColumn, TextColumn, BarColumn, TimeRemainingColumn
     from rich.syntax import Syntax
+    from rich.tree import Tree
 
 console = Console()
 
@@ -312,7 +315,173 @@ def cmd_status():
     )
 
     console.print(Panel(pipe_table, title="[bold]4 Core Research Phases (Li et al., CCS '19)[/]", box=box.ROUNDED, border_style="cyan"))
-    console.print("\n[dim]Run [bold cyan]python cli.py[/] to enter interactive session, or [bold cyan]python cli.py --help[/] for command list.[/]\n")
+    console.print("[dim]➔ Gõ [bold green]tree[/] để mở Cây thư mục Output 5 tầng phân cấp chi tiết toàn bộ dataset và artifacts.[/]")
+    console.print("[dim]Run [bold cyan]python cli.py[/] to enter interactive session, or [bold cyan]python cli.py --help[/] for command list.[/]\n")
+
+
+def render_output_tree():
+    """Hiển thị Cây thư mục Output 5 tầng phân cấp trực quan toàn bộ hệ sinh thái dữ liệu, công cụ và kết quả."""
+    root_tree = Tree("[bold cyan]Light-Weight Research & Output Ecosystem (Li et al., CCS '19)[/]")
+
+    # 1. Stage 1: Data & Preprocessing Tree
+    raw_zip = os.path.join(DATA_DIR, "benign_raw.zip")
+    d_tree = root_tree.add("[bold cyan]📁 data/ (Giai Đoạn 1: Tập Dữ Liệu & Tiền Xử Lý AST)[/]")
+
+    # 1.1 benign_raw
+    if os.path.isdir(RAW_DIR):
+        raw_count = 0
+        raw_bytes = 0
+        raw_samples = []
+        with os.scandir(RAW_DIR) as it:
+            for entry in it:
+                if entry.is_file() and entry.name.endswith(".ps1"):
+                    raw_count += 1
+                    raw_bytes += entry.stat().st_size
+                    if len(raw_samples) < 3:
+                        raw_samples.append((entry.name, entry.stat().st_size))
+        if raw_count > 0:
+            raw_node = d_tree.add(f"[bold yellow]📁 benign_raw/[/] [dim]({raw_count:,} file rời rạc - {raw_bytes / (1024*1024):.1f} MB)[/]")
+            for rname, rsize in raw_samples:
+                raw_node.add(f"[dim white]{rname}[/] [dim magenta]({rsize} B)[/]")
+            if raw_count > 3:
+                raw_node.add(f"[dim italic]... và {raw_count - 3:,} kịch bản khác ...[/]")
+        elif os.path.exists(raw_zip):
+            zip_size = os.path.getsize(raw_zip) / (1024 * 1024)
+            d_tree.add(f"[bold green]📦 benign_raw.zip[/] [dim green](Đã nén an toàn: {zip_size:.2f} MB, chống OOM)[/]")
+        else:
+            d_tree.add("[dim yellow]📁 benign_raw/[/] [dim](Chưa có dữ liệu thô - dùng lệnh 'collect')[/]")
+    elif os.path.exists(raw_zip):
+        zip_size = os.path.getsize(raw_zip) / (1024 * 1024)
+        d_tree.add(f"[bold green]📦 benign_raw.zip[/] [dim green](Đã nén an toàn: {zip_size:.2f} MB, chống OOM)[/]")
+    else:
+        d_tree.add("[dim yellow]📁 benign_raw/[/] [dim](Chưa có dữ liệu thô - dùng lệnh 'collect')[/]")
+
+    # 1.2 benign_clean
+    if os.path.isdir(CLEAN_DIR):
+        clean_count = 0
+        clean_bytes = 0
+        clean_samples = []
+        with os.scandir(CLEAN_DIR) as it:
+            for entry in it:
+                if entry.is_file() and entry.name.endswith(".ps1"):
+                    clean_count += 1
+                    clean_bytes += entry.stat().st_size
+                    if len(clean_samples) < 3:
+                        clean_samples.append((entry.name, entry.stat().st_size))
+        if clean_count > 0:
+            clean_node = d_tree.add(f"[bold green]📁 benign_clean/[/] [dim]({clean_count:,} script đã lọc 6 tầng AST - {clean_bytes / (1024*1024):.1f} MB)[/]")
+            for cname, csize in clean_samples:
+                clean_node.add(f"[dim green]{cname}[/] [dim magenta]({csize} B)[/]")
+            if clean_count > 3:
+                clean_node.add(f"[dim italic]... và {clean_count - 3:,} script sạch khác ...[/]")
+        else:
+            d_tree.add("[dim yellow]📁 benign_clean/[/] [dim](Chưa lọc - dùng lệnh 'clean')[/]")
+    else:
+        d_tree.add("[dim yellow]📁 benign_clean/[/] [dim](Chưa lọc - dùng lệnh 'clean')[/]")
+
+    # 1.3 splits
+    s_tree = d_tree.add("[bold magenta]📁 splits/ (Phân Tập Huấn Luyện & Đánh Giá GroupKFold)[/]")
+    for part in ["train", "val", "test", "pilot"]:
+        p_dir = os.path.join(SPLITS_DIR, part)
+        badge = "✈️" if part == "pilot" else "📄"
+        if os.path.isdir(p_dir):
+            p_count = 0
+            p_samples = []
+            with os.scandir(p_dir) as it:
+                for entry in it:
+                    if entry.is_file() and entry.name.endswith(".ps1"):
+                        p_count += 1
+                        if len(p_samples) < 2:
+                            p_samples.append(entry.name)
+            if p_count > 0:
+                p_node = s_tree.add(f"[bold cyan]{badge} {part}/[/] [dim]({p_count:,} scripts)[/]")
+                for pname in p_samples:
+                    p_node.add(f"[dim]{pname}[/]")
+                if p_count > 2:
+                    p_node.add(f"[dim italic]... và {p_count - 2:,} script khác ...[/]")
+            else:
+                s_tree.add(f"[dim]{badge} {part}/ (Chưa chia tập - dùng lệnh 'split')[/]")
+        else:
+            s_tree.add(f"[dim]{badge} {part}/ (Chưa chia tập - dùng lệnh 'split')[/]")
+
+    p_index = os.path.join(DATA_DIR, "parse_index.jsonl")
+    if os.path.exists(p_index):
+        d_tree.add(f"[bold white]📄 parse_index.jsonl[/] [dim]({os.path.getsize(p_index) / (1024*1024):.2f} MB)[/]")
+
+    # 2. Stage 2: Tools & Samples
+    t_tree = root_tree.add("[bold yellow]📁 tools/ & samples/ (Giai Đoạn 2: Engine C# & Mẫu Kiểm Thử)[/]")
+    cs_exe = os.path.join(BASE_DIR, "tools", "deobfuscator", "PowershellDeobfuscation.exe")
+    if os.path.exists(cs_exe):
+        deob_node = t_tree.add(f"[bold green]⚙️ tools/deobfuscator/PowershellDeobfuscation.exe[/] [dim]({os.path.getsize(cs_exe)/1024:.1f} KB - .NET 4.8)[/]")
+        deob_node.add("[dim]System.Management.Automation v3.0 (AST Parsing Runtime)[/]")
+        deob_node.add("[dim]Microsoft.ML Core & StandardLearners (Heuristic Model)[/]")
+    else:
+        t_tree.add("[bold red]⚙️ tools/deobfuscator/ (Chưa build binary - cần chạy build.ps1)[/]")
+
+    demo_dir = os.path.join(BASE_DIR, "samples", "demo")
+    demo_files = glob.glob(os.path.join(demo_dir, "*.ps1")) if os.path.exists(demo_dir) else []
+    if demo_files:
+        samp_node = t_tree.add(f"[bold cyan]📁 samples/demo/[/] [dim]({len(demo_files)} kịch bản mẫu giáo khoa)[/]")
+        labels = {
+            "s1_token.ps1": "S1: Token-Level (Backticks + Concat + Case)",
+            "s2_encoding.ps1": "S2: Encoding (Format -f + [char] Array)",
+            "s3_launcher.ps1": "S3: Launcher (Variable Slicing gV)",
+            "s4_multilayer.ps1": "S4: Multi-Layer (Nested Bottom-Up AST)",
+            "sample_1.ps1": "Mẫu Thực Tế 1 (180+ placeholders format string)",
+            "sample_2.ps1": "Mẫu Thực Tế 2 (Multi-Cmdlet Micro-Obfuscation)"
+        }
+        for sf in sorted(demo_files):
+            bname = os.path.basename(sf)
+            desc = labels.get(bname, "PowerShell Script")
+            samp_node.add(f"[bold white]{bname}[/] [dim cyan]({desc})[/] [dim magenta]({os.path.getsize(sf)} B)[/]")
+
+    # 3. VM Scripts
+    vm_dir = os.path.join(BASE_DIR, "vm_scripts")
+    vm_files = glob.glob(os.path.join(vm_dir, "*")) if os.path.exists(vm_dir) else []
+    if vm_files:
+        vm_node = root_tree.add(f"[bold blue]📁 vm_scripts/ (Tự Động Hóa Sandbox VMware Win10-Lab)[/] [dim]({len(vm_files)} scripts)[/]")
+        for vf in vm_files:
+            vm_node.add(f"[dim blue]{os.path.basename(vf)}[/] [dim magenta]({os.path.getsize(vf)} B)[/]")
+
+    # 4. Stage 3 & 4: Source Pipeline
+    src_node = root_tree.add("[bold purple]📁 src/ (Module Nghiên Cứu Giai Đoạn 3 & 4)[/]")
+    s3_dir = os.path.join(BASE_DIR, "src", "stage3_classifier")
+    s4_dir = os.path.join(BASE_DIR, "src", "stage4_detector")
+    if os.path.exists(s3_dir):
+        s3_n = src_node.add("[bold magenta]📁 stage3_classifier/ (Huấn Luyện Table 4)[/]")
+        s3_n.add("[white]feature_extractor.py[/] [dim](76 AST features extraction)[/]")
+        s3_n.add("[white]train_lr.py[/] [dim](Logistic Regression với GroupKFold)[/]")
+    if os.path.exists(s4_dir):
+        s4_n = src_node.add("[bold magenta]📁 stage4_detector/ (Phát Hiện Tấn Công Table 5 & 6)[/]")
+        s4_n.add("[white]ast_similarity.py[/] [dim](Algorithm 1: Độ tương đồng AST Table 5)[/]")
+        s4_n.add("[white]ooa_miner.py[/] [dim](FP-Growth OOA Rules Table 6)[/]")
+
+    # 5. Results & Artifacts Tree
+    res_files = [f for f in glob.glob(os.path.join(RESULTS_DIR, "*")) if os.path.isfile(f)] if os.path.exists(RESULTS_DIR) else []
+    r_node = root_tree.add(f"[bold green]📁 results/ (Sản Phẩm & Kết Quả Thực Nghiệm)[/] [dim]({len(res_files)} artifacts)[/]")
+    res_labels = {
+        "vm_pilot_package.zip": "📦 Gói 200 script pilot + tool cho VMware",
+        "lr_weights.json": "📊 Trọng số 76 đặc trưng AST (Table 4)",
+        "table4_results.csv": "📊 Bảng độ chính xác bộ phân lớp Table 4",
+        "table5_similarity.csv": "📊 Điểm tương đồng AST Algorithm 1 Table 5",
+        "table6_rules.csv": "📊 Tập luật kết hợp OOA FP-Growth Table 6",
+        "last_deobfuscated.ps1": "📄 Kết quả giải mã AST của lần phân tích gần nhất"
+    }
+    for rf in res_files:
+        bname = os.path.basename(rf)
+        desc = res_labels.get(bname, "Experimental Output")
+        size_str = f"{os.path.getsize(rf)/1024:.1f} KB" if os.path.getsize(rf) < 1024*1024 else f"{os.path.getsize(rf)/(1024*1024):.2f} MB"
+        r_node.add(f"[bold cyan]{bname}[/] [dim yellow]({desc})[/] [dim magenta]({size_str})[/]")
+    if not res_files:
+        r_node.add("[dim yellow](Chưa có artifact kết quả - chạy train hoặc inspect để sinh)[/]")
+
+    console.print(Panel(root_tree, title="[bold green]Dynamic Hierarchical Output Explorer (5-Level Tree)[/]", box=box.ROUNDED, border_style="green"))
+
+
+def cmd_tree():
+    """Hiển thị Cây thư mục Output 5 tầng phân cấp trực quan toàn bộ hệ sinh thái."""
+    render_header()
+    render_output_tree()
 
 
 def cmd_config():
@@ -979,6 +1148,112 @@ SAMPLE_CATALOG = {
 }
 
 
+def parse_ast_tree(text: str, title: str = "PowerShell AST Tree") -> Tree:
+    """Chuyển đổi văn bản cây AST dạng thụt lề thành Cây phân cấp đồ họa Rich Tree chuyên nghiệp."""
+    root = Tree(f"[bold cyan]{title}[/]")
+    stack = [(0, root)]
+
+    for line in text.splitlines():
+        if not line.strip() or any(c in line for c in "╔║╚═"):
+            continue
+        indent = len(line) - len(line.lstrip(" │├└─"))
+        content = line.lstrip(" │├└─").strip()
+        if not content:
+            continue
+
+        m = re.match(r'\[(.*?)\](\s*\(pipeNode\))?:\s*(.*)', content)
+        if m:
+            ntype, pipe, text_val = m.groups()
+            color = "cyan"
+            if "Pipeline" in ntype:
+                color = "magenta"
+            elif "Command" in ntype:
+                color = "yellow"
+            elif "String" in ntype:
+                color = "green"
+            elif "Assignment" in ntype:
+                color = "blue"
+            elif "Binary" in ntype:
+                color = "red"
+            elif "Variable" in ntype:
+                color = "bright_yellow"
+            elif "Member" in ntype:
+                color = "bright_cyan"
+            elif "Paren" in ntype:
+                color = "purple"
+            elif "Convert" in ntype:
+                color = "bright_magenta"
+            elif "Function" in ntype:
+                color = "bright_green"
+
+            badge = f"[bold {color}][{ntype}][/]"
+            pipe_badge = " [bold white on #4a154b] ⚡ pipeNode [/]" if pipe else ""
+
+            clean_val = text_val.strip().replace("\r", "").replace("\n", " ")
+            if len(clean_val) > 55:
+                clean_val = clean_val[:52] + "..."
+            disp_val = f": [dim white]{clean_val}[/]" if clean_val else ""
+            label = f"{badge}{pipe_badge}{disp_val}"
+        else:
+            label = f"[dim]{content}[/]"
+
+        while len(stack) > 1 and stack[-1][0] >= indent:
+            stack.pop()
+        node = stack[-1][1].add(label)
+        stack.append((indent, node))
+
+    return root
+
+
+def parse_emulation_steps(sec2_text: str) -> Table:
+    """Chuyển đổi nhật ký giải mã cây con thành Bảng trạng thái phân cấp Rich Table chi tiết."""
+    t = Table(box=box.ROUNDED, expand=True)
+    t.add_column("#", style="bold cyan", width=4)
+    t.add_column("Cây con PipelineAst", style="bold white", width=30)
+    t.add_column("Độ dài", justify="right", style="dim", width=10)
+    t.add_column("Phân loại 76 AST", justify="center", width=18)
+    t.add_column("Chuỗi Emulate được", style="bold green", width=28)
+    t.add_column("Thao tác AST", style="yellow", width=24)
+
+    blocks = re.split(r'\[\*\]\s*\[Subtree Pipeline Node\]', sec2_text)
+    idx = 1
+    for b in blocks:
+        if not b.strip():
+            continue
+        m_len = re.search(r'\(Độ dài:\s*(\d+)\s*ký tự\)', b)
+        length_str = f"{m_len.group(1)} chars" if m_len else "N/A"
+
+        m_code = re.search(r'Đoạn mã:\s*(.+?)(?=\n\s*\[|$)', b, re.DOTALL)
+        code_snip = m_code.group(1).strip().replace("\r", "").replace("\n", " ") if m_code else ""
+        if len(code_snip) > 30:
+            code_snip = code_snip[:28] + ".."
+
+        if "OBFUSCATED" in b or "MÃ RỐI" in b:
+            cls_badge = "[bold red on #2b1114] ✘ MÃ RỐI [/]"
+        else:
+            cls_badge = "[bold green on #112814] ✔ SẠCH [/]"
+
+        m_emu = re.search(r'Giải mã ra:\s*(.+?)(?=\n\s*\[|$)', b)
+        if m_emu:
+            emu_res = m_emu.group(1).strip()
+            if len(emu_res) > 26:
+                emu_res = emu_res[:24] + ".."
+        elif "kết quả trả về rỗng" in b.lower():
+            emu_res = "[dim](Trả về rỗng)[/]"
+        else:
+            emu_res = "[dim](Bỏ qua)[/]"
+
+        if "Thay thế Cây con AST" in b or "Đã cắt bỏ nhánh rối" in b:
+            act_str = "[bold green]✔ Đã thay thế cây con[/]"
+        else:
+            act_str = "[dim]- Giữ nguyên nhánh[/]"
+
+        t.add_row(str(idx), code_snip, length_str, cls_badge, emu_res, act_str)
+        idx += 1
+
+    return t
+
+
 def cmd_inspect(target: Optional[str] = None):
     """Trực quan hóa chi tiết 4 kiểu làm rối và cơ chế giải mã cây cú pháp AST (CCS '19)."""
     render_header()
@@ -1119,19 +1394,59 @@ def cmd_inspect(target: Optional[str] = None):
         console.print(f"[bold red]✘ Lỗi khi thực thi deobfuscator:[/] {ex}")
         return
 
-    # Print engine output
-    if raw_output:
-        console.print(raw_output)
+    # Process and display hierarchical AST output
+    s1_marker = "1. CẤU TRÚC CÂY CÚ PHÁP TRỪU TƯỢNG (AST) TRƯỚC KHI GIẢI RỐI"
+    s2_marker = "2. TIẾN TRÌNH DUYỆT & GIẢI MÃ CÂY CON (SUBTREE DEOBFUSCATION)"
+    s3_marker = "3. CẤU TRÚC CÂY AST SAU KHI THAY THẾ CÂY CON (DEOBFUSCATED)"
+    s4_marker = "4. NỘI DUNG SCRIPT HOÀN CHỈNH ĐÃ ĐƯỢC GIẢI MÃ"
 
-    # Extract clean code from section 4 of stdout
     clean_code = ""
-    sec4_marker = "4. NỘI DUNG SCRIPT HOÀN CHỈNH ĐÃ ĐƯỢC GIẢI MÃ"
-    if sec4_marker in raw_output:
-        parts_sec4 = raw_output.split(sec4_marker, 1)[1]
-        if "╝" in parts_sec4:
-            clean_code = parts_sec4.split("╝", 1)[1].strip()
-        else:
-            clean_code = parts_sec4.strip()
+    has_markers = (s1_marker in raw_output and s2_marker in raw_output and 
+                   s3_marker in raw_output and s4_marker in raw_output)
+
+    if has_markers:
+        # Phase 1: Initial AST Tree
+        sec1_raw = raw_output.split(s1_marker, 1)[1].split(s2_marker, 1)[0]
+        sec1_text = sec1_raw.split("╝", 1)[1] if "╝" in sec1_raw else sec1_raw
+        ast_tree1 = parse_ast_tree(sec1_text, title="Cấu Trúc Cây Cú Pháp Trừu Tượng Ban Đầu (Initial AST)")
+        console.print(Panel(
+            ast_tree1,
+            title="[bold cyan]1. CẤU TRÚC PHÂN CẤP CÂY CÚ PHÁP AST TRƯỚC KHI GIẢI RỐI (INITIAL AST TREE)[/]",
+            box=box.ROUNDED,
+            border_style="cyan"
+        ))
+
+        # Phase 2: Subtree Traversal Steps Table
+        sec2_raw = raw_output.split(s2_marker, 1)[1].split(s3_marker, 1)[0]
+        sec2_text = sec2_raw.split("╝", 1)[1] if "╝" in sec2_raw else sec2_raw
+        emu_table = parse_emulation_steps(sec2_text)
+        console.print(Panel(
+            emu_table,
+            title="[bold magenta]2. TIẾN TRÌNH DUYỆT & GIẢI MÃ CÂY CON (SUBTREE EMULATION & REPLACEMENT)[/]",
+            box=box.ROUNDED,
+            border_style="magenta"
+        ))
+
+        # Phase 3: Deobfuscated AST Tree
+        sec3_raw = raw_output.split(s3_marker, 1)[1].split(s4_marker, 1)[0]
+        sec3_text = sec3_raw.split("╝", 1)[1] if "╝" in sec3_raw else sec3_raw
+        ast_tree3 = parse_ast_tree(sec3_text, title="Cấu Trúc Cây Cú Pháp AST Sau Khi Thay Thế Cây Con (Deobfuscated AST)")
+        console.print(Panel(
+            ast_tree3,
+            title="[bold green]3. CẤU TRÚC PHÂN CẤP AST SAU KHI THAY THẾ CÂY CON (CONVERGED AST TREE)[/]",
+            box=box.ROUNDED,
+            border_style="green"
+        ))
+
+        # Phase 4: Clean code
+        sec4_raw = raw_output.split(s4_marker, 1)[1]
+        clean_code = sec4_raw.split("╝", 1)[1].strip() if "╝" in sec4_raw else sec4_raw.strip()
+    else:
+        if raw_output:
+            console.print(raw_output)
+        if s4_marker in raw_output:
+            parts_sec4 = raw_output.split(s4_marker, 1)[1]
+            clean_code = parts_sec4.split("╝", 1)[1].strip() if "╝" in parts_sec4 else parts_sec4.strip()
 
     if clean_code:
         try:
@@ -1180,7 +1495,8 @@ def cmd_data():
         "  [bold yellow]2[/] hoặc [bold white]clean[/]    : Lọc 6 tầng AST tĩnh, từ khóa, khử trùng lặp ([italic]clean_benign.py[/italic])\n"
         "  [bold yellow]3[/] hoặc [bold white]split[/]    : Chia tập train/val/test/pilot GroupKFold theo Repo ([italic]split_dataset.py[/italic])\n"
         "  [bold yellow]4[/] hoặc [bold white]cleanup[/]  : Nén lưu trữ benign_raw thành file zip để giảm nhẹ ổ cứng\n"
-        "  [bold yellow]5[/] hoặc [bold white]reset[/]    : [bold red]Xóa / Reset dữ liệu (Toàn bộ / Raw / Clean / Splits)[/]\n\n"
+        "  [bold yellow]5[/] hoặc [bold white]reset[/]    : [bold red]Xóa / Reset dữ liệu (Toàn bộ / Raw / Clean / Splits)[/]\n"
+        "  [bold yellow]6[/] hoặc [bold white]tree[/]     : [bold green]Khám phá Cây thư mục Output 5 tầng phân cấp (Tree Explorer)[/]\n\n"
         "[dim]TIỆN ÍCH:[/] [cyan]back[/] (quay lại menu chính)"
     )
     console.print(Panel(menu_data, title="[bold cyan]Data Management Center[/]", box=box.ROUNDED, border_style="cyan"))
@@ -1199,6 +1515,8 @@ def cmd_data():
         cmd_cleanup()
     elif sub in ["5", "reset"]:
         cmd_reset_data()
+    elif sub in ["6", "tree"]:
+        render_output_tree()
     else:
         console.print(f"[yellow]Lệnh không hợp lệ: {sub}[/]")
 
@@ -1219,13 +1537,15 @@ def cmd_interactive():
         "[bold cyan]BƯỚC 3: CHẠY THỰC NGHIỆM TIẾP THEO (STAGE 2 ➔ 4)[/]\n"
         "  [bold yellow]8[/] hoặc [bold white]pack-vm[/]    : [Stage 2] Đóng gói Pilot (200 script) & Script tự động cho VM\n"
         "  [bold yellow]9[/] hoặc [bold white]train[/]      : [Stage 3] Huấn luyện Logistic Regression (Table 4)\n"
-        " [bold yellow]10[/] hoặc [bold white]detect[/]     : [Stage 4] Algorithm 1 AST Similarity & FP-Growth (Table 5 & 6)\n"
-        " [bold yellow]11[/] hoặc [bold white]inspect[/]    : [bold magenta][Khám phá] Trực quan hóa 4 kiểu làm rối & Cơ chế giải mã AST (CCS '19)[/]\n\n"
+        " [bold yellow]10[/] hoặc [bold white]detect[/]     : [Stage 4] Algorithm 1 AST Similarity & FP-Growth (Table 5 & 6)\n\n"
+        "[bold cyan]CÔNG CỤ KHÁM PHÁ OUTPUT (TREE & INSPECTION)[/]\n"
+        " [bold yellow]11[/] hoặc [bold white]inspect[/]    : [bold magenta][Khám phá] Trực quan hóa 4 kiểu làm rối & Cơ chế giải mã AST (CCS '19)[/]\n"
+        " [bold yellow]12[/] hoặc [bold white]tree[/]       : [bold green][Khám phá] Cây thư mục Output 5 tầng phân cấp (Tree Explorer)[/]\n\n"
         "[dim]TIỆN ÍCH:[/] [cyan]menu[/] (hiện lại menu)  |  [cyan]clear[/] (xóa màn hình)  |  [cyan]exit[/] (thoát)"
     )
     console.print(Panel(
         menu_text,
-        title="[bold cyan]Interactive Shell (REPL) - Chọn số 1-11 hoặc gõ tên lệnh[/]",
+        title="[bold cyan]Interactive Shell (REPL) - Chọn số 1-12 hoặc gõ tên lệnh[/]",
         box=box.ROUNDED,
         border_style="cyan"
     ))
@@ -1247,7 +1567,7 @@ def cmd_interactive():
             elif base_cmd in ["menu", "help", "h"]:
                 console.print(Panel(
                     menu_text,
-                    title="[bold cyan]Interactive Shell (REPL) - Chọn số 1-11 hoặc gõ tên lệnh[/]",
+                    title="[bold cyan]Interactive Shell (REPL) - Chọn số 1-12 hoặc gõ tên lệnh[/]",
                     box=box.ROUNDED,
                     border_style="cyan"
                 ))
@@ -1278,6 +1598,8 @@ def cmd_interactive():
             elif base_cmd in ["11", "inspect", "demo", "deobf", "ast"]:
                 target_sample = parts[1] if len(parts) > 1 else None
                 cmd_inspect(target_sample)
+            elif base_cmd in ["12", "tree", "output-tree", "explorer"]:
+                cmd_tree()
             elif base_cmd in ["reset"]:
                 cmd_reset_data()
             elif base_cmd in ["cleanup"]:
@@ -1347,6 +1669,9 @@ def main():
     insp_p.add_argument("-s", "--sample", default=None, help="Mẫu làm rối cần kiểm tra (1-6 hoặc s1-s4)")
     insp_p.add_argument("-f", "--file", help="Đường dẫn script .ps1 tùy chọn để giải mã")
 
+    # tree / explorer
+    subparsers.add_parser("tree", aliases=["output-tree", "explorer"], help="Khám phá Cây thư mục Output 5 tầng phân cấp")
+
     args = parser.parse_args()
 
     if args.subcommand == "interactive" or not args.subcommand:
@@ -1378,6 +1703,8 @@ def main():
     elif args.subcommand in ["inspect", "demo"]:
         target = args.file if args.file else args.sample
         cmd_inspect(target)
+    elif args.subcommand in ["tree", "output-tree", "explorer"]:
+        cmd_tree()
 
 
 if __name__ == "__main__":
