@@ -126,16 +126,38 @@ def get_kaggle_env(cfg: dict = None) -> dict:
 
 
 def render_header():
-    """Render perfectly-centered, non-wrapping compact block banner matching Next-Gen aesthetic."""
-    banner = """
-█░░ █ █▀▀ █░█ ▀█▀ ▄▄ █░█░█ █▀▀ █ █▀▀ █░█ ▀█▀
-█▄▄ █ █▄█ █▀█ ░█░ ░░ ▀▄▀▄▀ ██▄ █ █▄█ █▀█ ░█░
-
-█▀▄ █▀▀ █▀█ █▄▄ █▀▀ █░█ █▀ █▀▀ ▄▀█ ▀█▀ █ █▀█ █▄░█
-█▄▀ ██▄ █▄█ █▄█ █▀░ █▄█ ▄█ █▄▄ █▀█ ░█░ █ █▄█ █░▀█
+    """Render authentic ANSI Shadow block banner with responsive auto-fit for terminal width."""
+    # Full horizontal banner (width: 87 chars)
+    banner_wide = """
+██╗     ██╗ ██████╗ ██╗  ██╗████████╗   ██╗    ██╗███████╗██╗ ██████╗ ██╗  ██╗████████╗
+██║     ██║██╔════╝ ██║  ██║╚══██╔══╝   ██║    ██║██╔════╝██║██╔════╝ ██║  ██║╚══██╔══╝
+██║     ██║██║  ███╗███████║   ██║█████╗██║ █╗ ██║█████╗  ██║██║  ███╗███████║   ██║   
+██║     ██║██║   ██║██╔══██║   ██║╚════╝██║███╗██║██╔══╝  ██║██║   ██║██╔══██║   ██║   
+███████╗██║╚██████╔╝██║  ██║   ██║      ╚███╔███╔╝███████╗██║╚██████╔╝██║  ██║   ██║   
+╚══════╝╚═╝ ╚═════╝ ╚═╝  ╚═╝   ╚═╝       ╚══╝╚══╝ ╚══════╝╚═╝ ╚═════╝ ╚═╝  ╚═╝   ╚═╝   
 """.strip("\n")
 
-    rendered_banner = Text(banner, justify="center", style="bold cyan")
+    # Stacked banner for compact terminals (< 96 columns) to prevent awkward wrapping
+    pad = "     "
+    banner_compact = f"""
+{pad}██╗     ██╗ ██████╗ ██╗  ██╗████████╗
+{pad}██║     ██║██╔════╝ ██║  ██║╚══██╔══╝
+{pad}██║     ██║██║  ███╗███████║   ██║   
+{pad}██║     ██║██║   ██║██╔══██║   ██║   
+{pad}███████╗██║╚██████╔╝██║  ██║   ██║   
+{pad}╚══════╝╚═╝ ╚═════╝ ╚═╝  ╚═╝   ╚═╝   
+██╗    ██╗███████╗██╗ ██████╗ ██╗  ██╗████████╗
+██║    ██║██╔════╝██║██╔════╝ ██║  ██║╚══██╔══╝
+██║ █╗ ██║█████╗  ██║██║  ███╗███████║   ██║   
+██║███╗██║██╔══╝  ██║██║   ██║██╔══██║   ██║   
+╚███╔███╔╝███████╗██║╚██████╔╝██║  ██║   ██║   
+ ╚══╝╚══╝ ╚══════╝╚═╝ ╚═════╝ ╚═╝  ╚═╝   ╚═╝   
+""".strip("\n")
+
+    cur_w = console.width or 80
+    banner = banner_wide if cur_w >= 96 else banner_compact
+
+    rendered_banner = Text(banner, style="bold cyan")
     console.print(Panel(
         Align.center(rendered_banner),
         box=box.ROUNDED,
