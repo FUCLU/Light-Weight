@@ -21,6 +21,7 @@ results/
 *.log
 .env
 kaggle_env.ps1
+config.json
 
 # Visual Studio & .NET build artifacts
 [Bb]in/

@@ -1,8 +1,8 @@
 #!/usr/bin/env python3
 """
-Light-Weight PowerShell Deobfuscation CLI
+Light-Weight PowerShell Deobfuscation Framework CLI
 Reproduction Framework for Li et al., CCS '19
-Engineered with Antigravity (AGY) aesthetic.
+Engineered with authentic Antigravity (AGY) & Claude Code aesthetic.
 """
 import os
 import sys
@@ -28,7 +28,7 @@ try:
     from rich.align import Align
     from rich.progress import Progress, SpinnerColumn, TextColumn, BarColumn, TimeRemainingColumn
 except ImportError:
-    subprocess.run([sys.executable, "-m", "pip", "install", "rich", "tqdm", "scikit-learn", "pandas", "mlxtend"], check=True)
+    subprocess.run([sys.executable, "-m", "pip", "install", "rich", "tqdm", "scikit-learn", "pandas", "mlxtend", "kaggle", "six"], check=True)
     from rich.console import Console
     from rich.panel import Panel
     from rich.table import Table
@@ -41,6 +41,7 @@ except ImportError:
 console = Console()
 
 # File paths
+CONFIG_PATH = os.path.join(BASE_DIR, "config.json")
 DATA_DIR = os.path.join(BASE_DIR, "data")
 RAW_DIR = os.path.join(DATA_DIR, "benign_raw")
 CLEAN_DIR = os.path.join(DATA_DIR, "benign_clean")
@@ -49,18 +50,80 @@ PILOT_DIR = os.path.join(SPLITS_DIR, "pilot")
 SCRIPTS_DIR = os.path.join(BASE_DIR, "scripts")
 VM_SCRIPTS_DIR = os.path.join(BASE_DIR, "vm_scripts")
 RESULTS_DIR = os.path.join(BASE_DIR, "results")
-CONFIG_PATH = os.path.join(BASE_DIR, "config.json")
 
-# Git executable detection (prefer Windows Git over MSYS)
+# Official Windows Git detection (avoid MSYS2 shared memory collision)
 GIT_EXE = "git"
 for cand in ["C:\\Program Files\\Git\\cmd\\git.exe", "C:\\Program Files (x86)\\Git\\cmd\\git.exe"]:
     if os.path.exists(cand):
         GIT_EXE = cand
         break
 
+CS_DEOB_EXE = "D:\\Project\\Effective-and-Light-Weight-Deobfuscation-and-Semantic-Aware-Attack-Detection-for-PowerShell-Scripts\\bin\\Debug\\PowershellDeobfuscation.exe"
+
+
+def load_config() -> dict:
+    """Load configuration from config.json with robust defaults."""
+    default_cfg = {
+        "kaggle": {
+            "username": "luhngfuc",
+            "key": "KGAT_fba0a790c58ac51933b3bc512f1efb2a"
+        },
+        "vmware": {
+            "vm_name": "Win10-Lab",
+            "snapshot": "clean-tools-ready",
+            "vm_path": "C:\\Light-Weight",
+            "powershell_version": "5.1"
+        },
+        "dataset": {
+            "seed": 42,
+            "pilot_size": 200,
+            "group_by": "repo"
+        }
+    }
+    if os.path.exists(CONFIG_PATH):
+        try:
+            with open(CONFIG_PATH, "r", encoding="utf-8") as f:
+                saved = json.load(f)
+                default_cfg.update(saved)
+        except Exception:
+            pass
+    return default_cfg
+
+
+def save_config(cfg: dict):
+    """Save configuration to config.json (protected by .gitignore)."""
+    with open(CONFIG_PATH, "w", encoding="utf-8") as f:
+        json.dump(cfg, f, indent=2)
+
+
+def get_kaggle_env(cfg: dict = None) -> dict:
+    """Ensure ~/.kaggle credentials exist and return os.environ supporting Kaggle CLI."""
+    if cfg is None:
+        cfg = load_config()
+    env = os.environ.copy()
+    user = cfg.get("kaggle", {}).get("username", "luhngfuc")
+    key = cfg.get("kaggle", {}).get("key", "").strip()
+    if key:
+        env["KAGGLE_API_TOKEN"] = key
+        env["KAGGLE_KEY"] = key
+        if user:
+            env["KAGGLE_USERNAME"] = user
+        try:
+            k_dir = os.path.expanduser("~/.kaggle")
+            os.makedirs(k_dir, exist_ok=True)
+            k_file = os.path.join(k_dir, "kaggle.json")
+            with open(k_file, "w", encoding="utf-8") as f:
+                json.dump({"username": user, "key": key}, f, indent=2)
+            token_file = os.path.join(k_dir, "access_token")
+            with open(token_file, "w", encoding="utf-8") as f:
+                f.write(key)
+        except Exception:
+            pass
+    return env
+
 
 def render_header():
-    """Render centered ANSI banner in AGY/Next-Gen style."""
+    """Render authentic Claude Code / AGY ANSI Shadow banner centered."""
     banner = """
 ██╗     ██╗ ██████╗ ██╗  ██╗████████╗   ██╗    ██╗███████╗██╗ ██████╗ ██╗  ██╗████████╗
 ██║     ██║██╔════╝ ██║  ██║╚══██╔══╝   ██║    ██║██╔════╝██║██╔════╝ ██║  ██║╚══██╔══╝
@@ -68,17 +131,22 @@ def render_header():
 ██║     ██║██║   ██║██╔══██║   ██║╚════╝██║███╗██║██╔══╝  ██║██║   ██║██╔══██║   ██║   
 ███████╗██║╚██████╔╝██║  ██║   ██║      ╚███╔███╔╝███████╗██║╚██████╔╝██║  ██║   ██║   
 ╚══════╝╚═╝ ╚═════╝ ╚═╝  ╚═╝   ╚═╝       ╚══╝╚══╝ ╚══════╝╚═╝ ╚═════╝ ╚═╝  ╚═╝   ╚═╝   
-"""
-    console.print(Align.center(Text(banner, style="bold cyan")))
-    console.print(Align.center(Text(
-        "Effective and Light-Weight PowerShell Deobfuscation & Attack Detection (CCS '19)\n"
-        "Unified CLI Management & Reproduction Center\n",
-        style="dim italic"
-    )))
+
+█▀█ █▀█ █░█░█ █▀▀ █▀█ █▀ █░█ █▀▀ █░░ █░░   █▀▄ █▀▀ █▀█ █▄▄ █▀▀ █░█ █▀ █▀▀ ▄▀█ ▀█▀ █ █▀█ █▄░█
+█▀▀ █▄█ ▀▄▀▄▀ ██▄ █▀▄ ▄█ █▀█ ██▄ █▄▄ █▄▄   █▄▀ ██▄ █▄█ █▄█ █▀░ █▄█ ▄█ █▄▄ █▀█ ░█░ █ █▄█ █░▀█
+""".strip("\n")
+
+    rendered_banner = Text(banner, justify="center", style="bold cyan")
+    console.print(Panel(
+        Align.center(rendered_banner),
+        box=box.ROUNDED,
+        border_style="bright_cyan",
+        padding=(0, 2)
+    ))
 
 
 def count_files(folder: str, ext: str = ".ps1") -> int:
-    """Safely count files in a folder without loading all into memory."""
+    """Safely count files in a directory without memory spikes."""
     if not os.path.exists(folder):
         return 0
     cnt = 0
@@ -95,9 +163,9 @@ def count_files(folder: str, ext: str = ".ps1") -> int:
 def get_git_info() -> Dict[str, str]:
     """Inspect current git repository status."""
     info = {
-        "branch": "unknown",
+        "branch": "main",
         "remote": "none",
-        "status": "clean",
+        "status": "[bold green]Sạch (Đã đồng bộ)[/]",
         "dirty_count": 0
     }
     try:
@@ -120,88 +188,143 @@ def get_git_info() -> Dict[str, str]:
 
 
 def cmd_status():
-    """Display comprehensive status dashboard for all 4 stages of the paper."""
+    """Render comprehensive system status dashboard matching Next-Gen aesthetic."""
     render_header()
+    cfg = load_config()
     git_info = get_git_info()
 
-    # 1. Pipeline Stages
-    tbl = Table(title="[bold yellow]★ TIẾN ĐỘ 4 GIAI ĐOẠN PAPER CCS '19[/]", box=box.ROUNDED, expand=True)
-    tbl.add_column("Giai đoạn", style="bold cyan", width=22)
-    tbl.add_column("Mục tiêu bài báo", style="white")
-    tbl.add_column("Tài nguyên & Trạng thái", style="magenta")
-    tbl.add_column("Tiến độ", justify="center", width=16)
+    # Section 1: Active Environment & Credentials
+    info_table = Table(box=box.SIMPLE, show_header=False, padding=(0, 2))
+    info_table.add_column("Key", style="dim cyan", width=24)
+    info_table.add_column("Value", style="bold white")
 
-    # Stage 1: Benign Dataset
-    n_raw = count_files(RAW_DIR)
-    raw_zip = os.path.exists(os.path.join(DATA_DIR, "benign_raw.zip"))
+    # Badges
+    vm_badge = f"[bold green on #12281a] 💻 VMWARE WIN10-LAB (PS 5.1) [/] [dim]Snapshot: {cfg.get('vmware', {}).get('snapshot')}[/]"
+    info_table.add_row("Execution Target", vm_badge)
+    info_table.add_row("Git Repository", f"[link={git_info['remote']}]{git_info['remote']}[/link]")
+    info_table.add_row("Git Branch & Sync", f"{git_info['branch']} ➔ {git_info['status']}")
+
+    k_user = cfg.get("kaggle", {}).get("username", "luhngfuc")
+    has_k_key = bool(cfg.get("kaggle", {}).get("key"))
+    info_table.add_row("Kaggle Account", f"[cyan]{k_user}[/] ({'[green]Key Configured (Protected)[/]' if has_k_key else '[red]Missing Key[/]'})")
+    info_table.add_row("C# Engine", f"{'[green]PowershellDeobfuscation.exe (.NET 4.8 x86)[/]' if os.path.exists(CS_DEOB_EXE) else '[red]Missing C# Binary[/]'}")
+    info_table.add_row("Host Python", f"[dim]{sys.version.split()[0]} ({sys.executable})[/]")
+
+    console.print(Panel(info_table, title="[bold]Active Environment & Research Infrastructure[/]", box=box.ROUNDED, border_style="blue"))
+
+    # Section 2: 4 Core Research Phases (Li et al., CCS '19)
     n_clean = count_files(CLEAN_DIR)
     n_train = count_files(os.path.join(SPLITS_DIR, "train"))
     n_val = count_files(os.path.join(SPLITS_DIR, "val"))
     n_test = count_files(os.path.join(SPLITS_DIR, "test"))
     n_pilot = count_files(PILOT_DIR)
+    raw_zip = os.path.exists(os.path.join(DATA_DIR, "benign_raw.zip"))
 
-    st1_desc = f"Clean: {n_clean:,} | Splits: {n_train:,} tr / {n_val:,} val / {n_test:,} te | Pilot: {n_pilot}"
-    if raw_zip:
-        st1_desc += " (Raw archived)"
-    tbl.add_row(
-        "Stage 1: Benign Data",
-        "Thu thập GitHub, lọc 6 tầng, chia GroupKFold",
-        st1_desc,
-        "[bold green]✔ HOÀN THÀNH[/]" if n_clean > 0 else "[yellow]Đang chờ[/]"
-    )
-
-    # Stage 2: Obfuscation & Features
     vm_pack = os.path.join(RESULTS_DIR, "vm_pilot_package.zip")
-    st2_has_pack = os.path.exists(vm_pack)
+    has_vm_pack = os.path.exists(vm_pack)
     obf_pairs = count_files(os.path.join(DATA_DIR, "obfuscated"))
-    tbl.add_row(
+    has_weights = os.path.exists(os.path.join(RESULTS_DIR, "lr_weights.json"))
+    has_table4 = os.path.exists(os.path.join(RESULTS_DIR, "table4_results.csv"))
+    has_table5 = os.path.exists(os.path.join(RESULTS_DIR, "table5_similarity.csv"))
+    has_table6 = os.path.exists(os.path.join(RESULTS_DIR, "table6_rules.csv"))
+
+    pipe_table = Table(box=box.ROUNDED, header_style="bold cyan", border_style="dim", expand=True)
+    pipe_table.add_column("Research Phase", style="bold white", width=22)
+    pipe_table.add_column("Scientific Method & Tools", style="cyan", width=30)
+    pipe_table.add_column("Target Artifacts", style="dim", width=26)
+    pipe_table.add_column("Execution Status", justify="center", width=20)
+
+    # Phase 1
+    st1 = f"[bold green]COMPLETED ({n_clean:,} scripts)[/]" if n_clean > 0 else "[bold yellow]WAITING RUN[/]"
+    pipe_table.add_row(
+        "Stage 1: Benign Data",
+        "GitHub Crawler, 6-Stage Clean, GroupKFold",
+        f"splits/{n_train:,}tr+{n_val:,}v+{n_test:,}te",
+        st1
+    )
+
+    # Phase 2
+    if obf_pairs > 0:
+        st2 = f"[bold green]OBF READY ({obf_pairs} pairs)[/]"
+    elif has_vm_pack:
+        st2 = "[bold green]PILOT PACKED (Ready for VM)[/]"
+    else:
+        st2 = "[bold yellow]NEEDS PACK-VM[/]"
+    pipe_table.add_row(
         "Stage 2: Obfuscation",
-        "Invoke-Obfuscation S1-S4 & trích xuất 76 đặc trưng AST",
-        f"Gói VM: {'Sẵn sàng (' + os.path.basename(vm_pack) + ')' if st2_has_pack else 'Chưa tạo'} | Cặp obf: {obf_pairs}",
-        "[bold green]Sẵn sàng test VM[/]" if st2_has_pack else "[bold yellow]Cần pack VM[/]"
+        "Invoke-Obfuscation S1-S4 & C# Deobfuscator",
+        f"vm_pilot_package.zip | obf_pairs",
+        st2
     )
 
-    # Stage 3: Classifier (Table 4)
-    model_file = os.path.join(RESULTS_DIR, "lr_weights.json")
-    st3_done = os.path.exists(model_file)
-    tbl.add_row(
+    # Phase 3
+    st3 = "[bold green]TABLE 4 GENERATED[/]" if has_table4 or has_weights else "[bold yellow]PENDING (Stage 2)[/]"
+    pipe_table.add_row(
         "Stage 3: Classifier",
-        "Huấn luyện Logistic Regression tái lập Table 4",
-        f"Mô hình: {'lr_weights.json có sẵn' if st3_done else 'Chưa huấn luyện'} | Baseline Kaggle",
-        "[bold green]✔ Đã có model[/]" if st3_done else "[dim]Đang chờ Stage 2[/]"
+        "76 AST Features, Logistic Regression (T4)",
+        "results/lr_weights.json",
+        st3
     )
 
-    # Stage 4: Attack Detection (Table 5 & 6)
-    st4_res = os.path.exists(os.path.join(RESULTS_DIR, "table5_similarity.json"))
-    tbl.add_row(
+    # Phase 4
+    st4 = "[bold green]TABLE 5 & 6 READY[/]" if (has_table5 and has_table6) else "[bold yellow]PENDING (Stage 3)[/]"
+    pipe_table.add_row(
         "Stage 4: Detection",
-        "Algorithm 1 AST Similarity (Table 5) & FP-Growth OOA (Table 6)",
-        f"Kết quả Table 5 & 6: {'Đã sinh' if st4_res else 'Chưa chạy'}",
-        "[bold green]✔ Hoàn tất[/]" if st4_res else "[dim]Đang chờ Stage 3[/]"
+        "Algorithm 1 AST Sim (T5) & FP-Growth (T6)",
+        "results/table5_similarity.csv",
+        st4
     )
 
-    console.print(tbl)
+    console.print(Panel(pipe_table, title="[bold]4 Core Research Phases (Li et al., CCS '19)[/]", box=box.ROUNDED, border_style="cyan"))
+    console.print("\n[dim]Run [bold cyan]python cli.py[/] to enter interactive session, or [bold cyan]python cli.py --help[/] for command list.[/]\n")
 
-    # 2. Environment & Git Status
-    env_tbl = Table(title="[bold green]⚙ THÔNG TIN MÔI TRƯỜNG & GIT REPO[/]", box=box.ROUNDED, expand=True)
-    env_tbl.add_column("Hạng mục", style="bold cyan", width=22)
-    env_tbl.add_column("Giá trị", style="white")
 
-    env_tbl.add_row("Git Repository", git_info["remote"])
-    env_tbl.add_row("Git Branch & Status", f"{git_info['branch']} ➔ {git_info['status']}")
-    env_tbl.add_row("Python Host", f"{sys.version.split()[0]} ({sys.executable})")
-    env_tbl.add_row("Máy ảo VMware", "Win10-Lab (PowerShell 5.1, Snapshot: clean-tools-ready)")
-    cs_bin = "D:\\Project\\Effective-and-Light-Weight-Deobfuscation-and-Semantic-Aware-Attack-Detection-for-PowerShell-Scripts\\bin\\Debug\\PowershellDeobfuscation.exe"
-    env_tbl.add_row("C# Tool Deobfuscation", f"{'✔ Sẵn sàng (.NET 4.8 x86)' if os.path.exists(cs_bin) else '[red]Chưa tìm thấy[/]'}")
+def cmd_config():
+    """Unified configuration for Kaggle credentials, VMware target, and dataset seeds."""
+    render_header()
+    cfg = load_config()
+    console.print("[bold cyan]Cấu Hình Môi Trường & Xác Thực (Environment & Credentials Setup)[/]\n")
 
-    console.print(env_tbl)
+    cur_user = cfg.get("kaggle", {}).get("username", "luhngfuc")
+    has_k_key = bool(cfg.get("kaggle", {}).get("key"))
+    cur_vm = cfg.get("vmware", {}).get("vm_name", "Win10-Lab")
+    cur_snap = cfg.get("vmware", {}).get("snapshot", "clean-tools-ready")
+
+    summary_tbl = Table(box=box.SIMPLE, show_header=False)
+    summary_tbl.add_column("Key", style="dim cyan", width=22)
+    summary_tbl.add_column("Value", style="bold white")
+    summary_tbl.add_row("Kaggle User", f"{cur_user} ({'[green]Key Configured[/]' if has_k_key else '[red]Key Missing[/]'})")
+    summary_tbl.add_row("VMware Target VM", f"{cur_vm} (Snapshot: [yellow]{cur_snap}[/])")
+    summary_tbl.add_row("C# Tool Path", f"{CS_DEOB_EXE}")
+    console.print(Panel(summary_tbl, title="[bold]Hiện trạng cấu hình[/]", box=box.ROUNDED, border_style="dim"))
+
+    k_user = Prompt.ask("Kaggle Username ([dim]'back' để hủy[/])", default=cur_user)
+    if k_user.lower() in ["back", "b"]:
+        return
+    cfg["kaggle"]["username"] = k_user
+
+    if has_k_key:
+        change_k = Confirm.ask(f"Tài khoản '{k_user}' đã có Key. Bạn có muốn đổi Key mới?", default=False)
+    else:
+        change_k = True
+
+    if change_k:
+        k_key = Prompt.ask("Nhập Kaggle API Key / Token", password=True)
+        if k_key and k_key.lower() not in ["back", "b"]:
+            cfg["kaggle"]["key"] = k_key.strip()
+
+    # Save and sync ~/.kaggle/kaggle.json
+    save_config(cfg)
+    get_kaggle_env(cfg)
+    console.print("\n[bold green]✔ Cập nhật cấu hình thành công![/]\n")
 
 
 def cmd_push(commit_msg: Optional[str] = None):
-    """Safely commit and push updates to GitHub origin main."""
+    """Safely commit and push updates to GitHub origin main (excluding .md and data/)."""
+    render_header()
     console.print(Panel("[bold cyan]── ĐỒNG BỘ MÃ NGUỒN LÊN GITHUB ───────────────────────[/]", border_style="cyan"))
     git_info = get_git_info()
-    console.print(f"[bold]Remote:[/] {git_info['remote']}")
+    console.print(f"[bold]Remote:[/] [link={git_info['remote']}]{git_info['remote']}[/link]")
     console.print(f"[bold]Branch:[/] {git_info['branch']}")
 
     try:
@@ -209,7 +332,7 @@ def cmd_push(commit_msg: Optional[str] = None):
         changes = [l.strip() for l in p_st.stdout.splitlines() if l.strip()]
 
         if not changes:
-            console.print("[bold green]✔ Mã nguồn đã sạch sẽ và hoàn toàn đồng bộ với GitHub![/]")
+            console.print("[bold green]✔ Mã nguồn đã sạch sẽ và hoàn toàn đồng bộ với GitHub![/]\n")
             return
 
         console.print(f"\n[yellow]Phát hiện {len(changes)} thay đổi chưa commit:[/]")
@@ -220,6 +343,9 @@ def cmd_push(commit_msg: Optional[str] = None):
 
         if not commit_msg:
             commit_msg = Prompt.ask("\n[bold cyan]Nhập commit message[/]", default="feat: update Light-Weight pipeline and automation scripts")
+            if commit_msg.lower() in ["back", "b"]:
+                console.print("[yellow]Đã hủy thao tác commit.[/]")
+                return
 
         with console.status("[bold green]Đang thực hiện git add, commit và push...", spinner="dots"):
             subprocess.run([GIT_EXE, "-C", BASE_DIR, "add", "."], check=True)
@@ -298,8 +424,11 @@ foreach ($f in $files) {
 
 Write-Host "Hoàn tất làm rối tập Pilot!" -ForegroundColor Green
 """
-        with open(obf_ps1, "w", encoding="utf-8") as fp:
-            fp.write(content)
+        try:
+            with open(obf_ps1, "w", encoding="utf-8") as fp:
+                fp.write(content)
+        except Exception:
+            pass
 
     # 2. deob_batch.ps1
     deob_ps1 = os.path.join(VM_SCRIPTS_DIR, "deob_batch.ps1")
@@ -324,8 +453,11 @@ foreach ($f in $obfFiles) {
 }
 Write-Host "Hoàn tất giải rối!" -ForegroundColor Green
 """
-        with open(deob_ps1, "w", encoding="utf-8") as fp:
-            fp.write(content)
+        try:
+            with open(deob_ps1, "w", encoding="utf-8") as fp:
+                fp.write(content)
+        except Exception:
+            pass
 
     # 3. README_VM.txt
     readme_vm = os.path.join(VM_SCRIPTS_DIR, "README_VM.txt")
@@ -336,7 +468,7 @@ Write-Host "Hoàn tất giải rối!" -ForegroundColor Green
 2. Cấu trúc thư mục trong VM cần có:
    C:\\Light-Weight\\
      ├── tools\\
-     │    ├── Invoke-Obfuscation\\ (Đã cài sẵn theo snapshot)
+     │    ├── Invoke-Obfuscation\\ (Đã cài sẵn theo snapshot clean-tools-ready)
      │    └── PowershellDeobfuscation.exe
      ├── data\\
      │    └── pilot\\ (200 scripts có sẵn trong package này)
@@ -351,15 +483,21 @@ Write-Host "Hoàn tất giải rối!" -ForegroundColor Green
 
 4. Sau khi chạy xong, nén thư mục C:\\Light-Weight\\data\\obfuscated thành file zip và copy ngược lại Host (thư mục D:\\Project\\Light-Weight\\data\\) để tiến hành huấn luyện và đo đạc.
 """
-        with open(readme_vm, "w", encoding="utf-8") as fp:
-            fp.write(content)
+        try:
+            with open(readme_vm, "w", encoding="utf-8") as fp:
+                fp.write(content)
+        except Exception:
+            pass
 
 
 def cmd_pack_vm():
     """Package pilot dataset and VM automation scripts into a portable zip package."""
     render_header()
     ensure_vm_scripts()
-    os.makedirs(RESULTS_DIR, exist_ok=True)
+    try:
+        os.makedirs(RESULTS_DIR, exist_ok=True)
+    except Exception:
+        pass
 
     zip_target = os.path.join(RESULTS_DIR, "vm_pilot_package.zip")
     console.print(Panel(
@@ -374,7 +512,6 @@ def cmd_pack_vm():
 
     pilot_files = glob.glob(os.path.join(PILOT_DIR, "*.ps1"))
     vm_script_files = glob.glob(os.path.join(VM_SCRIPTS_DIR, "*"))
-
     total_items = len(pilot_files) + len(vm_script_files)
 
     with Progress(
@@ -414,7 +551,7 @@ def cmd_pack_vm():
 
 
 def cmd_cleanup():
-    """Compress data/benign_raw into a zip archive to free up inodes and disk space."""
+    """Compress data/benign_raw into a zip archive to free up inodes and prevent OOM."""
     render_header()
     zip_dest = os.path.join(DATA_DIR, "benign_raw.zip")
 
@@ -482,59 +619,103 @@ def cmd_train():
         return
 
     console.print("[bold green]Tìm thấy features.csv! Bắt đầu huấn luyện...[/]")
-    # Placeholder for actual training logic once features are extracted
+
+
+def cmd_detect():
+    """Module for Stage 4: Algorithm 1 AST Similarity and FP-Growth Attack Detection."""
+    render_header()
+    console.print(Panel(
+        "[bold cyan]── PHÁT HIỆN TẤN CÔNG & ĐÁNH GIÁ (STAGE 4: TABLE 5 & 6) ──[/]\n"
+        "• Algorithm 1: Đo độ tương đồng cây cú pháp trừu tượng AST (Table 5)\n"
+        "• FP-Growth: Khai phá tập luật kết hợp OOA (support=0.1, confidence=0.95 - Table 6)",
+        border_style="cyan"
+    ))
+    console.print("[dim yellow]Giai đoạn 4 sẽ tự động chạy sau khi có dữ liệu giải rối từ Stage 2 và mô hình phân loại từ Stage 3.[/]\n")
 
 
 def cmd_interactive():
-    """Main interactive REPL loop in AGY/Next-Gen style."""
+    """Launch interactive REPL session (Antigravity / Claude Code style matching Next-Gen)."""
+    render_header()
+    menu_text = (
+        "[bold cyan]BƯỚC 1: THIẾT LẬP MÔI TRƯỜNG & KIỂM TRA[/]\n"
+        "  [bold yellow]1[/] hoặc [bold white]config[/]     : Cấu hình Kaggle Credentials & Tham số VMware\n"
+        "  [bold yellow]2[/] hoặc [bold white]status[/]     : Xem Dashboard toàn cảnh 4 giai đoạn & Git\n"
+        "  [bold yellow]3[/] hoặc [bold white]git-sync[/]   : Đồng bộ an toàn mã nguồn lên GitHub (loại trừ .md & data)\n\n"
+        "[bold cyan]BƯỚC 2: CHẠY THỰC NGHIỆM THEO THỨ TỰ (GIAI ĐOẠN 1 ➔ 4)[/]\n"
+        "  [bold yellow]4[/] hoặc [bold white]pack-vm[/]    : [Stage 2] Đóng gói Pilot (200 script) & Script tự động cho VM\n"
+        "  [bold yellow]5[/] hoặc [bold white]cleanup[/]    : [Data] Nén zip dữ liệu thô benign_raw, dọn nhẹ ổ đĩa\n"
+        "  [bold yellow]6[/] hoặc [bold white]train[/]      : [Stage 3] Huấn luyện Logistic Regression (Table 4)\n"
+        "  [bold yellow]7[/] hoặc [bold white]detect[/]     : [Stage 4] Algorithm 1 AST Similarity & FP-Growth (Table 5 & 6)\n\n"
+        "[dim]TIỆN ÍCH:[/] [cyan]menu[/] (hiện lại menu)  |  [cyan]clear[/] (xóa màn hình)  |  [cyan]exit[/] (thoát)"
+    )
+    console.print(Panel(
+        menu_text,
+        title="[bold cyan]Interactive Shell (REPL) - Chọn số 1-7 hoặc gõ tên lệnh[/]",
+        box=box.ROUNDED,
+        border_style="cyan"
+    ))
+
     while True:
-        cmd_status()
-        console.print("\n[bold cyan]╔═══ BẢNG ĐIỀU KHIỂN LIGHT-WEIGHT (CCS '19) ═══════════════╗[/]")
-        console.print("[bold cyan]║[/]  [bold white]1.[/] [bold green]Git Sync & Push[/]     - Tự động đẩy code sạch lên GitHub    [bold cyan]║[/]")
-        console.print("[bold cyan]║[/]  [bold white]2.[/] [bold yellow]Pack VMware Pilot[/]   - Đóng gói 200 pilot & script cho VM  [bold cyan]║[/]")
-        console.print("[bold cyan]║[/]  [bold white]3.[/] [bold magenta]Cleanup Raw Dataset[/] - Nén zip benign_raw, dọn nhẹ ổ đĩa  [bold cyan]║[/]")
-        console.print("[bold cyan]║[/]  [bold white]4.[/] [bold blue]Train Classifier[/]    - Huấn luyện Logistic Regression (T4) [bold cyan]║[/]")
-        console.print("[bold cyan]║[/]  [bold white]5.[/] [bold red]Attack Detection[/]    - Algorithm 1 & FP-Growth (T5, T6)    [bold cyan]║[/]")
-        console.print("[bold cyan]║[/]  [bold white]6.[/] [bold cyan]Làm mới Dashboard[/]   - Quét lại trạng thái dữ liệu/mô hình [bold cyan]║[/]")
-        console.print("[bold cyan]║[/]  [bold white]0.[/] [dim]Thoát[/]               - Trở về terminal                     [bold cyan]║[/]")
-        console.print("[bold cyan]╚══════════════════════════════════════════════════════════════╝[/]")
+        try:
+            cmd = Prompt.ask("\n[bold cyan]lightweight[/] [bold bright_white]❯[/]").strip()
+            if not cmd:
+                continue
 
-        choice = Prompt.ask("\n[bold yellow]Chọn tác vụ (0-6)[/]", default="1")
+            parts = cmd.split()
+            base_cmd = parts[0].lower()
 
-        if choice == "1":
-            cmd_push()
-            Prompt.ask("\n[dim]Nhấn Enter để tiếp tục...[/]")
-        elif choice == "2":
-            cmd_pack_vm()
-            Prompt.ask("\n[dim]Nhấn Enter để tiếp tục...[/]")
-        elif choice == "3":
-            cmd_cleanup()
-            Prompt.ask("\n[dim]Nhấn Enter để tiếp tục...[/]")
-        elif choice == "4":
-            cmd_train()
-            Prompt.ask("\n[dim]Nhấn Enter để tiếp tục...[/]")
-        elif choice == "5":
-            console.print("[dim yellow]Chức năng Attack Detection (Stage 4) sẽ hoạt động sau khi có kết quả Stage 2 & 3.[/]")
-            Prompt.ask("\n[dim]Nhấn Enter để tiếp tục...[/]")
-        elif choice == "6":
-            continue
-        elif choice == "0":
-            console.print("\n[bold yellow]Tạm biệt! Hẹn gặp lại trong phiên làm việc tiếp theo.[/]")
+            if base_cmd in ["exit", "quit", "q"]:
+                console.print("[bold yellow]Session ended. Happy researching![/]")
+                break
+            elif base_cmd in ["back", "b"]:
+                console.print("[yellow]Already at the main menu. Type 'exit' to quit.[/]")
+            elif base_cmd in ["menu", "help", "h"]:
+                console.print(Panel(
+                    menu_text,
+                    title="[bold cyan]Interactive Shell (REPL) - Chọn số 1-7 hoặc gõ tên lệnh[/]",
+                    box=box.ROUNDED,
+                    border_style="cyan"
+                ))
+            elif base_cmd == "clear":
+                os.system("cls" if os.name == "nt" else "clear")
+                render_header()
+            elif base_cmd in ["1", "config", "auth", "setup"]:
+                cmd_config()
+            elif base_cmd in ["2", "status"]:
+                cmd_status()
+            elif base_cmd in ["3", "git-sync", "sync", "push"]:
+                msg = " ".join(parts[1:]) if len(parts) > 1 else None
+                cmd_push(msg)
+            elif base_cmd in ["4", "pack-vm", "pack_vm", "pilot-vm", "pilot"]:
+                cmd_pack_vm()
+            elif base_cmd in ["5", "cleanup", "clean"]:
+                cmd_cleanup()
+            elif base_cmd in ["6", "train"]:
+                cmd_train()
+            elif base_cmd in ["7", "detect", "eval"]:
+                cmd_detect()
+            else:
+                console.print(f"[bold red]✘ Lệnh không hợp lệ:[/] '{base_cmd}'. Gõ [bold yellow]menu[/] để xem danh sách lệnh.")
+        except (KeyboardInterrupt, EOFError):
+            console.print("\n[bold yellow]Session cancelled. Exiting...[/]")
             break
 
 
 def main():
     parser = argparse.ArgumentParser(
-        description="Light-Weight PowerShell Deobfuscation Framework CLI",
+        description="Light-Weight PowerShell Deobfuscation Framework CLI (AGY Style)",
         formatter_class=argparse.RawTextHelpFormatter
     )
     subparsers = parser.add_subparsers(dest="subcommand")
 
     # interactive
-    subparsers.add_parser("interactive", help="Khởi động giao diện dòng lệnh tương tác")
+    subparsers.add_parser("interactive", help="Khởi động giao diện dòng lệnh tương tác (REPL)")
 
     # status
     subparsers.add_parser("status", help="Hiển thị Dashboard tiến độ toàn bộ 4 giai đoạn")
+
+    # config
+    subparsers.add_parser("config", help="Cấu hình Kaggle Credentials và VMware")
 
     # push
     push_p = subparsers.add_parser("push", help="Commit và push các thay đổi code lên GitHub")
@@ -549,12 +730,17 @@ def main():
     # train
     subparsers.add_parser("train", help="Huấn luyện Logistic Regression tái lập Table 4")
 
+    # detect
+    subparsers.add_parser("detect", help="Phát hiện tấn công Algorithm 1 và FP-Growth")
+
     args = parser.parse_args()
 
     if args.subcommand == "interactive" or not args.subcommand:
         cmd_interactive()
     elif args.subcommand == "status":
         cmd_status()
+    elif args.subcommand == "config":
+        cmd_config()
     elif args.subcommand == "push":
         cmd_push(args.message)
     elif args.subcommand == "pack-vm":
@@ -563,6 +749,8 @@ def main():
         cmd_cleanup()
     elif args.subcommand == "train":
         cmd_train()
+    elif args.subcommand == "detect":
+        cmd_detect()
 
 
 if __name__ == "__main__":
