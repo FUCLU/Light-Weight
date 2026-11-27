@@ -48,8 +48,11 @@ CLEAN_DIR = os.path.join(DATA_DIR, "benign_clean")
 SPLITS_DIR = os.path.join(DATA_DIR, "splits")
 PILOT_DIR = os.path.join(SPLITS_DIR, "pilot")
 SCRIPTS_DIR = os.path.join(BASE_DIR, "scripts")
+SRC_DIR = os.path.join(BASE_DIR, "src")
 VM_SCRIPTS_DIR = os.path.join(BASE_DIR, "vm_scripts")
 RESULTS_DIR = os.path.join(BASE_DIR, "results")
+TOOLS_DIR = os.path.join(BASE_DIR, "tools")
+DEOB_DIR = os.path.join(TOOLS_DIR, "deobfuscator")
 
 # Official Windows Git detection (avoid MSYS2 shared memory collision)
 GIT_EXE = "git"
@@ -58,7 +61,9 @@ for cand in ["C:\\Program Files\\Git\\cmd\\git.exe", "C:\\Program Files (x86)\\G
         GIT_EXE = cand
         break
 
-CS_DEOB_EXE = "D:\\Project\\Effective-and-Light-Weight-Deobfuscation-and-Semantic-Aware-Attack-Detection-for-PowerShell-Scripts\\bin\\Debug\\PowershellDeobfuscation.exe"
+LOCAL_CS_EXE = os.path.join(DEOB_DIR, "PowershellDeobfuscation.exe")
+EXTERNAL_CS_EXE = "D:\\Project\\Effective-and-Light-Weight-Deobfuscation-and-Semantic-Aware-Attack-Detection-for-PowerShell-Scripts\\bin\\Debug\\PowershellDeobfuscation.exe"
+CS_DEOB_EXE = LOCAL_CS_EXE if os.path.exists(LOCAL_CS_EXE) else EXTERNAL_CS_EXE
 
 
 def load_config() -> dict:
@@ -731,7 +736,8 @@ def cmd_pack_vm():
 
     pilot_files = glob.glob(os.path.join(PILOT_DIR, "*.ps1"))
     vm_script_files = glob.glob(os.path.join(VM_SCRIPTS_DIR, "*"))
-    total_items = len(pilot_files) + len(vm_script_files)
+    tool_files = glob.glob(os.path.join(DEOB_DIR, "*")) if os.path.exists(DEOB_DIR) else []
+    total_items = len(pilot_files) + len(vm_script_files) + len(tool_files)
 
     with Progress(
         SpinnerColumn(),
@@ -754,14 +760,19 @@ def cmd_pack_vm():
                 zf.write(vs, arcname)
                 progress.advance(task)
 
+            for tf in tool_files:
+                arcname = os.path.join("tools", os.path.basename(tf))
+                zf.write(tf, arcname)
+                progress.advance(task)
+
     sz_mb = os.path.getsize(zip_target) / (1024 * 1024)
     console.print(Panel(
-        f"[bold green]✔ ĐÃ ĐÓNG GÓI THÀNH CÔNG GÓI PILOT CHO VMWARE![/]\n\n"
+        f"[bold green]✔ ĐÃ ĐÓNG GÓI THÀNH CÔNG GÓI PILOT TRỌN GÓI CHO VMWARE![/]\n\n"
         f"• File nén: [bold yellow]{zip_target}[/] ({sz_mb:.2f} MB)\n"
-        f"• Chứa: [bold]{len(pilot_files)} script pilot[/] và [bold]{len(vm_script_files)} script automation[/].\n\n"
+        f"• Chứa: [bold]{len(pilot_files)} script pilot[/], [bold]{len(vm_script_files)} script automation[/], và [bold]{len(tool_files)} binary C# deobfuscator[/].\n\n"
         f"[bold cyan]Các bước tiếp theo trong VMware Win10-Lab:[/]\n"
         f"1. Copy file [yellow]{zip_target}[/] vào máy ảo qua Shared Folder hoặc kéo thả.\n"
-        f"2. Giải nén vào [bold]C:\\Light-Weight\\[/].\n"
+        f"2. Giải nén vào [bold]C:\\Light-Weight\\[/] (đã có sẵn cả tools và scripts).\n"
         f"3. Chạy [italic]powershell -ExecutionPolicy Bypass -File vm_scripts\\obfuscate.ps1[/] để làm rối S1-S4.\n"
         f"4. Chạy [italic]powershell -ExecutionPolicy Bypass -File vm_scripts\\deob_batch.ps1[/] để giải rối.\n"
         f"5. Copy kết quả thư mục [bold]data/obfuscated/[/] về lại Host để đối chiếu Table 4 & 5.",
@@ -830,14 +841,23 @@ def cmd_train():
             f"[bold yellow]Chưa tìm thấy file đặc trưng tại {feat_csv}.[/]\n\n"
             f"Quy trình chuẩn:\n"
             f"1. Chạy gói pilot trong VMware Win10-Lab ([bold]python cli.py pack-vm[/]).\n"
-            f"2. Trích xuất đặc trưng bằng script [italic]export_features.ps1[/].\n"
+            f"2. Trích xuất đặc trưng bằng script [italic]export_features.ps1[/] trong VM.\n"
             f"3. Đặt file kết quả [italic]features.csv[/italic] vào [bold]data/[/].\n"
             f"4. Chạy lại lệnh [bold]python cli.py train[/bold] để sinh bảng Table 4.",
             border_style="yellow"
         ))
         return
 
-    console.print("[bold green]Tìm thấy features.csv! Bắt đầu huấn luyện...[/]")
+    from src.stage3_classifier.train_lr import train_and_evaluate
+    console.print("[bold green]Tìm thấy features.csv! Đang huấn luyện Logistic Regression với GroupKFold...[/]\n")
+    summary = train_and_evaluate(feat_csv, n_splits=5, output_dir=RESULTS_DIR)
+    t4 = summary.get("Table 4 Reproduction", {})
+    t4_table = Table(title="[bold green]Table 4 Reproduction Results (Li et al., CCS '19)[/]", box=box.ROUNDED)
+    t4_table.add_column("Chỉ số đánh giá (Metric)", style="bold cyan")
+    t4_table.add_column("Kết quả đạt được", style="bold green", justify="right")
+    for k, v in t4.items():
+        t4_table.add_row(k, f"{v*100:.2f}%" if isinstance(v, float) else str(v))
+    console.print(t4_table)
 
 
 def cmd_detect():

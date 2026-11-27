@@ -23,9 +23,13 @@ results/
 kaggle_env.ps1
 config.json
 
-# Visual Studio & .NET build artifacts
+# Visual Studio & .NET build artifacts and binaries
+tools/
 [Bb]in/
 [Oo]bj/
+*.exe
+*.dll
+*.pdb
 *.user
 *.suo
 
