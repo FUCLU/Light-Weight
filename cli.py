@@ -1340,6 +1340,116 @@ def cmd_serve_guide():
     Prompt.ask("\n[dim]Nhấn Enter để quay lại bảng điều khiển Web Server...[/]", default="")
 
 
+def generate_vm_pipeline_script(ip: str, port: int, target_file: str = "vm_pilot_package.zip") -> str:
+    """Sinh file script PowerShell tự động hóa trọn gói 4 bước cho máy ảo VMware Win10."""
+    script_path = os.path.join(RESULTS_DIR, "vm_run_pipeline.ps1")
+    content = f"""# ==============================================================
+# KỊCH BẢN TỰ ĐỘNG CHẠY TRỌN GÓI TRONG VMWARE WIN10 (CCS '19)
+# Tự động thực thi: Tải -> Làm rối S1-S3 -> Giải rối C# -> Nén kết quả
+# ==============================================================
+$ErrorActionPreference = "Continue"
+
+Write-Host "`n==========================================================" -ForegroundColor Cyan
+Write-Host "   LIGHT-WEIGHT AUTOMATION PIPELINE (Li et al., CCS '19)  " -ForegroundColor Cyan
+Write-Host "==========================================================" -ForegroundColor Cyan
+
+# [1/4] TẢI VÀ GIẢI NÉN GÓI PILOT
+Write-Host "`n>>> [1/4] Dang tai va giai nen goi Pilot tu Host ({ip}:{port})..." -ForegroundColor Yellow
+if (!(Test-Path 'C:\\Light-Weight')) {{ New-Item -ItemType Directory -Path 'C:\\Light-Weight' -Force | Out-Null }}
+$pkgUrl = "http://{ip}:{port}/{target_file}"
+$pkgDest = "C:\\Light-Weight\\{target_file}"
+Invoke-WebRequest -Uri $pkgUrl -OutFile $pkgDest -UseBasicParsing
+if ("{target_file}".EndsWith(".zip")) {{
+    Expand-Archive -Path $pkgDest -DestinationPath "C:\\Light-Weight" -Force
+    Write-Host "✔ Da giai nen thanh cong vao C:\\Light-Weight" -ForegroundColor Green
+}}
+
+# [2/4] CHẠY LÀM RỐI VỚI INVOKE-OBFUSCATION (S1 Token, S2 Encoding, S3 Launcher)
+Write-Host "`n>>> [2/4] Dang chay lam roi 200 script voi Invoke-Obfuscation (S1-S3)..." -ForegroundColor Yellow
+cd C:\\Light-Weight
+powershell -ExecutionPolicy Bypass -File vm_scripts\\obfuscate.ps1
+
+# [3/4] CHẠY GIẢI RỐI BẰNG BỘ C# POWERSHELLDEOBFUSCATION.EXE
+Write-Host "`n>>> [3/4] Dang giai roi bang PowershellDeobfuscation.exe..." -ForegroundColor Yellow
+powershell -ExecutionPolicy Bypass -File vm_scripts\\deob_batch.ps1
+
+# [4/4] NÉN TOÀN BỘ KẾT QUẢ ĐỂ CHUYỂN VỀ MÁY THẬT
+Write-Host "`n>>> [4/4] Dang dong goi ket qua de chuyen ve Host..." -ForegroundColor Yellow
+$outZip = "C:\\Light-Weight\\obfuscated_results.zip"
+Compress-Archive -Path "C:\\Light-Weight\\data\\obfuscated" -DestinationPath $outZip -Force
+
+Write-Host "`n==========================================================" -ForegroundColor Green
+Write-Host "✔ TOAN BO TIEN TRINH TRONG VM DA HOAN TAT THANH CONG!" -ForegroundColor Green
+Write-Host "File ket qua da san sang: $outZip" -ForegroundColor Yellow
+Write-Host "Hay copy file nay ve may that tai D:\\Project\\Light-Weight\\data\\" -ForegroundColor Cyan
+Write-Host "==========================================================" -ForegroundColor Green
+"""
+    try:
+        with open(script_path, "w", encoding="utf-8") as f:
+            f.write(content)
+    except Exception:
+        pass
+    return script_path
+
+
+def cmd_serve_copy_plain(ip: str, port: int, target_file: str = "vm_pilot_package.zip"):
+    """In ra màn hình khối lệnh dạng Plain Text sạch sẽ (không khung viền) để người dùng bôi đen copy tức thì."""
+    render_header()
+    oneliner_cmd = f"irm http://{ip}:{port}/vm_run_pipeline.ps1 | iex"
+    step1_cmd = (
+        f"if (!(Test-Path 'C:\\Light-Weight')) {{ New-Item -ItemType Directory -Path 'C:\\Light-Weight' -Force | Out-Null }}\n"
+        f'Invoke-WebRequest -Uri "http://{ip}:{port}/{target_file}" -OutFile "C:\\Light-Weight\\{target_file}" -UseBasicParsing\n'
+        f'Expand-Archive -Path "C:\\Light-Weight\\{target_file}" -DestinationPath "C:\\Light-Weight" -Force'
+    )
+    step2_cmd = "cd C:\\Light-Weight\npowershell -ExecutionPolicy Bypass -File vm_scripts\\obfuscate.ps1"
+    step3_cmd = "powershell -ExecutionPolicy Bypass -File vm_scripts\\deob_batch.ps1"
+    step4_cmd = 'Compress-Archive -Path "C:\\Light-Weight\\data\\obfuscated" -DestinationPath "C:\\Light-Weight\\obfuscated_results.zip" -Force'
+
+    full_plain_text = f"""# ==============================================================================
+# CÁCH 1: LỆNH 1 DÒNG TỰ ĐỘNG CHẠY TẤT CẢ (KHUYÊN DÙNG - SIÊU TỐC & KHÔNG BỊ CẮT)
+# Tự động: Tải -> Làm rối S1-S3 -> Giải rối C# -> Nén sẵn file obfuscated_results.zip
+# ==============================================================================
+{oneliner_cmd}
+
+# ==============================================================================
+# CÁCH 2: KỊCH BẢN 4 BƯỚC THỰC HIỆN THỦ CÔNG (NẾU MUỐN CHẠY TỪNG LỆNH ĐỂ KIỂM TRA)
+# ==============================================================================
+# [1/4] Tải và giải nén gói Pilot vào C:\\Light-Weight:
+{step1_cmd}
+
+# [2/4] Chạy làm rối 200 script với Invoke-Obfuscation (S1-S3):
+{step2_cmd}
+
+# [3/4] Chạy giải rối AST bằng bộ C# PowershellDeobfuscation.exe:
+{step3_cmd}
+
+# [4/4] Nén toàn bộ kết quả để copy về lại máy thật:
+{step4_cmd}
+# ==============================================================================
+"""
+    # Thử copy vào Clipboard hệ điều hành
+    copied_ok = False
+    try:
+        p = subprocess.run(["powershell", "-NoProfile", "-Command", f"Set-Clipboard -Value @'\n{full_plain_text}\n'@"], capture_output=True, timeout=2)
+        if p.returncode == 0:
+            copied_ok = True
+    except Exception:
+        pass
+
+    console.print(Panel(
+        "[bold green]✔ KHỐI VĂN BẢN PLAIN TEXT (SẴN SÀNG QUÉT CHUỘT BÔI ĐEN ĐỂ COPY)[/]\n"
+        "[dim]Phần bên dưới được in dạng text thuần túy không viền bảng để bạn dễ quét chuột copy sang VM.[/]",
+        border_style="green"
+    ))
+    if copied_ok:
+        console.print("[bold yellow]⚡ HỆ THỐNG ĐÃ TỰ ĐỘNG NẠP VÀO CLIPBOARD CỦA BẠN! (Chỉ cần sang VM nhấn chuột phải để Paste)[/]\n")
+    else:
+        console.print("[dim]Hãy dùng chuột bôi đen toàn bộ đoạn text bên dưới và nhấn Ctrl+C:[/]\n")
+
+    print(full_plain_text)
+    Prompt.ask("\n[bold cyan]Nhấn Enter để quay lại bảng điều khiển Web Server...[/]", default="")
+
+
 def cmd_serve(port: int = 8080, directory: Optional[str] = None):
     """Bảng điều khiển Web Server HTTP nội bộ hỗ trợ kiểm tra tham số, chọn file dạng list trực quan, đồng bộ câu lệnh và hướng dẫn tham khảo."""
     serve_dir = os.path.abspath(directory or RESULTS_DIR)
@@ -1433,27 +1543,32 @@ def cmd_serve(port: int = 8080, directory: Optional[str] = None):
 
         console.print(file_tbl)
 
-        # 3. LỆNH MẪU POWERSHELL DUY NHẤT (Khuyên dùng)
-        if selected_target and selected_target != "all":
-            if selected_target.endswith(".zip"):
-                preview_cmd = (
-                    f"if (!(Test-Path 'C:\\Light-Weight')) {{ New-Item -ItemType Directory -Path 'C:\\Light-Weight' -Force | Out-Null }}; "
-                    f'Invoke-WebRequest -Uri "http://{primary_ip}:{cur_port}/{selected_target}" -OutFile "C:\\Light-Weight\\{selected_target}" -UseBasicParsing; '
-                    f'Expand-Archive -Path "C:\\Light-Weight\\{selected_target}" -DestinationPath "C:\\Light-Weight" -Force'
-                )
-            else:
-                preview_cmd = (
-                    f"if (!(Test-Path 'C:\\Light-Weight')) {{ New-Item -ItemType Directory -Path 'C:\\Light-Weight' -Force | Out-Null }}; "
-                    f'Invoke-WebRequest -Uri "http://{primary_ip}:{cur_port}/{selected_target}" -OutFile "C:\\Light-Weight\\{selected_target}" -UseBasicParsing'
-                )
-            preview_title = f"[bold green]LỆNH POWERSHELL SẼ CHẠY TRONG VM (Ghép tệp: {selected_target})[/]"
-        else:
-            preview_cmd = f'Start-Process "http://{primary_ip}:{cur_port}/"'
-            preview_title = "[bold green]LỆNH MỞ TRÌNH DUYỆT TRÊN MÁY ẢO[/]"
+        # 3. KỊCH BẢN THỰC THI TRỌN GÓI TRONG VMWARE
+        pipeline_target = selected_target if (selected_target and selected_target != "all") else "vm_pilot_package.zip"
+        generate_vm_pipeline_script(primary_ip, cur_port, pipeline_target)
 
+        oneliner_cmd = f"irm http://{primary_ip}:{cur_port}/vm_run_pipeline.ps1 | iex"
+        step1_cmd = (
+            f"if (!(Test-Path 'C:\\Light-Weight')) {{ New-Item -ItemType Directory -Path 'C:\\Light-Weight' -Force | Out-Null }}\n"
+            f'Invoke-WebRequest -Uri "http://{primary_ip}:{cur_port}/{pipeline_target}" -OutFile "C:\\Light-Weight\\{pipeline_target}" -UseBasicParsing\n'
+            f'Expand-Archive -Path "C:\\Light-Weight\\{pipeline_target}" -DestinationPath "C:\\Light-Weight" -Force'
+        )
+
+        scenario_box_text = (
+            f"[bold yellow]⚡ CÁCH 1: LỆNH 1 DÒNG TỰ ĐỘNG CHẠY TẤT CẢ (Khuyên dùng - Siêu ngắn, không bị cắt):[/]\n"
+            f"  [bold green]{oneliner_cmd}[/]\n"
+            f"  [dim]➔ Tự động thực thi cả 4 bước: [1/4 Tải] ➔ [2/4 Làm rối] ➔ [3/4 Giải rối C#] ➔ [4/4 Nén kết quả].[/]\n\n"
+            f"[bold cyan]⚡ CÁCH 2: KỊCH BẢN 4 BƯỚC THỦ CÔNG (Nếu muốn chạy từng lệnh để kiểm tra):[/]\n"
+            f"  [bold white][1/4 Tải & Giải nén]:[/]\n"
+            f"       [green]{step1_cmd}[/]\n"
+            f"  [bold white][2/4 Chạy làm rối]:[/]   [green]cd C:\\Light-Weight; powershell -ExecutionPolicy Bypass -File vm_scripts\\obfuscate.ps1[/]\n"
+            f"  [bold white][3/4 Chạy giải rối]:[/]  [green]powershell -ExecutionPolicy Bypass -File vm_scripts\\deob_batch.ps1[/]\n"
+            f"  [bold white][4/4 Nén kết quả]:[/]    [green]Compress-Archive -Path 'C:\\Light-Weight\\data\\obfuscated' -DestinationPath 'C:\\Light-Weight\\obfuscated_results.zip' -Force[/]\n\n"
+            f"[bold yellow]👉 MẸO SAO CHÉP:[/] Gõ [bold green]copy[/] bên dưới để in khối Plain Text sạch sẽ bôi đen copy tức thì!"
+        )
         console.print(Panel(
-            Syntax(preview_cmd, "powershell", theme="monokai", line_numbers=False),
-            title=preview_title,
+            scenario_box_text,
+            title=f"[bold green]KỊCH BẢN THỰC THI TRỌN GÓI TRONG VM (Ghép tệp: {pipeline_target})[/]",
             box=box.ROUNDED,
             border_style="green"
         ))
@@ -1464,6 +1579,7 @@ def cmd_serve(port: int = 8080, directory: Optional[str] = None):
         action_tbl.add_column("Thao tác thực hiện", style="bold white", width=26)
         action_tbl.add_column("Mô tả chi tiết", style="white")
 
+        action_tbl.add_row("[bold green]copy[/] hoặc [bold green]script[/]", "[bold green]Sao chép kịch bản VM[/]", "[bold green]In text thuần sạch sẽ để quét chuột copy không dính viền[/]")
         action_tbl.add_row("[bold green]1[/] hoặc [bold green]start[/]", "[bold green]BẬT KẾT NỐI SERVER[/]", "[bold green]Khởi động socket 0.0.0.0 để máy ảo tải về[/]")
         action_tbl.add_row("2 hoặc file", "Chọn tệp chi tiết", "Mở danh sách tệp & thư mục để chọn theo số STT")
         action_tbl.add_row("3 hoặc port", "Đổi cổng kết nối", f"Thay đổi cổng TCP Server lắng nghe (Hiện tại: {cur_port})")
@@ -1482,6 +1598,12 @@ def cmd_serve(port: int = 8080, directory: Optional[str] = None):
         console.print(action_tbl)
 
         choice = Prompt.ask("\n[bold cyan]serve[/] [bold bright_white]❯[/]", default="1").strip().lower()
+
+        if choice in ["0", "back", "b", "q"]:
+            return
+
+        elif choice in ["copy", "c", "script", "clipboard", "cmds", "all-cmds"]:
+            cmd_serve_copy_plain(primary_ip, cur_port, pipeline_target)
 
         if choice in ["0", "back", "b", "q"]:
             return
@@ -1680,41 +1802,28 @@ def cmd_serve(port: int = 8080, directory: Optional[str] = None):
             ip_rows.append(f"  • [bold yellow]http://{ip}:{actual_port}/[/]  ([cyan]{tag}[/])")
     ip_list_text = "\n".join(ip_rows)
 
-    # ĐỒNG BỘ CÂU LỆNH TẢI & GIẢI NÉN TRONG MÁY ẢO
-    host_only_ip = next((ip for ip in detected_ips if ip.startswith("192.168.1.") and ip != primary_ip), None)
-    if not host_only_ip:
-        host_only_ip = next((ip for ip in detected_ips if ip.startswith("10.0.2.")), None)
+    # ĐỒNG BỘ CÂU LỆNH TẢI & KỊCH BẢN 4 BƯỚC TRONG MÁY ẢO
+    pipeline_target = selected_target if (selected_target and selected_target != "all") else "vm_pilot_package.zip"
+    generate_vm_pipeline_script(primary_ip, actual_port, pipeline_target)
 
-    if selected_target and selected_target != "all":
-        if selected_target.endswith(".zip"):
-            ho_cmd = ""
-            if host_only_ip:
-                ho_cmd = (
-                    f"[bold magenta]⚡ NẾU MÁY ẢO Ở CHẾ ĐỘ HOST-ONLY (VMnet1 - IP Máy Thật: {host_only_ip}):[/]\n"
-                    f"  [bold white]if (!(Test-Path 'C:\\Light-Weight')) {{ New-Item -ItemType Directory -Path 'C:\\Light-Weight' -Force | Out-Null }}; "
-                    f'Invoke-WebRequest -Uri "http://{host_only_ip}:{actual_port}/{selected_target}" -OutFile "C:\\Light-Weight\\{selected_target}" -UseBasicParsing; '
-                    f'Expand-Archive -Path "C:\\Light-Weight\\{selected_target}" -DestinationPath "C:\\Light-Weight" -Force[/]\n\n'
-                )
-            ps_section = (
-                f"[bold cyan]⚡ NẾU MÁY ẢO Ở CHẾ ĐỘ NAT (Mặc định VMware - IP Máy Thật: {primary_ip}):[/]\n"
-                f"  [bold white]if (!(Test-Path 'C:\\Light-Weight')) {{ New-Item -ItemType Directory -Path 'C:\\Light-Weight' -Force | Out-Null }}; "
-                f'Invoke-WebRequest -Uri "http://{primary_ip}:{actual_port}/{selected_target}" -OutFile "C:\\Light-Weight\\{selected_target}" -UseBasicParsing; '
-                f'Expand-Archive -Path "C:\\Light-Weight\\{selected_target}" -DestinationPath "C:\\Light-Weight" -Force[/]\n\n'
-                f"{ho_cmd}"
-                f"[bold yellow]⚡ LỆNH DỰ PHÒNG .NET WEBCLIENT (Né lỗi IE / PowerShell cũ):[/]\n"
-                f'  [bold white](New-Object System.Net.WebClient).DownloadFile("http://{primary_ip}:{actual_port}/{selected_target}", "C:\\Light-Weight\\{selected_target}")[/]\n\n'
-            )
-        else:
-            ps_section = (
-                f"[bold cyan]⚡ LỆNH POWERSHELL TẢI TRỰC TIẾP TRONG MÁY ẢO WIN10:[/]\n"
-                f"  [bold white]if (!(Test-Path 'C:\\Light-Weight')) {{ New-Item -ItemType Directory -Path 'C:\\Light-Weight' -Force | Out-Null }}; "
-                f'Invoke-WebRequest -Uri "http://{primary_ip}:{actual_port}/{selected_target}" -OutFile "C:\\Light-Weight\\{selected_target}" -UseBasicParsing[/]\n\n'
-            )
-    else:
-        ps_section = (
-            f"[bold cyan]🌐 Duyệt web trong máy ảo:[/]\n"
-            f"  Mở trình duyệt trong VM gõ [bold yellow]http://{primary_ip}:{actual_port}/[/] và click vào file bất kỳ để tải!\n\n"
-        )
+    oneliner_cmd = f"irm http://{primary_ip}:{actual_port}/vm_run_pipeline.ps1 | iex"
+    step1_cmd = (
+        f"if (!(Test-Path 'C:\\Light-Weight')) {{ New-Item -ItemType Directory -Path 'C:\\Light-Weight' -Force | Out-Null }}\n"
+        f'Invoke-WebRequest -Uri "http://{primary_ip}:{actual_port}/{pipeline_target}" -OutFile "C:\\Light-Weight\\{pipeline_target}" -UseBasicParsing\n'
+        f'Expand-Archive -Path "C:\\Light-Weight\\{pipeline_target}" -DestinationPath "C:\\Light-Weight" -Force'
+    )
+
+    ps_section = (
+        f"[bold yellow]⚡ CÁCH 1: LỆNH 1 DÒNG TỰ ĐỘNG CHẠY TẤT CẢ (Khuyên dùng - Siêu ngắn, không bao giờ bị cắt):[/]\n"
+        f"  [bold green]{oneliner_cmd}[/]\n"
+        f"  [dim]➔ Tự động thực thi cả 4 bước: [1/4 Tải] ➔ [2/4 Làm rối] ➔ [3/4 Giải rối C#] ➔ [4/4 Nén kết quả].[/]\n\n"
+        f"[bold cyan]⚡ CÁCH 2: KỊCH BẢN 4 BƯỚC THỰC HIỆN THỦ CÔNG (Nếu muốn chạy từng bước để kiểm tra):[/]\n"
+        f"  [bold white][1/4 Tải & Giải nén]:[/]\n"
+        f"       [green]{step1_cmd}[/]\n"
+        f"  [bold white][2/4 Chạy làm rối]:[/]   [green]cd C:\\Light-Weight; powershell -ExecutionPolicy Bypass -File vm_scripts\\obfuscate.ps1[/]\n"
+        f"  [bold white][3/4 Chạy giải rối]:[/]  [green]powershell -ExecutionPolicy Bypass -File vm_scripts\\deob_batch.ps1[/]\n"
+        f"  [bold white][4/4 Nén kết quả]:[/]    [green]Compress-Archive -Path 'C:\\Light-Weight\\data\\obfuscated' -DestinationPath 'C:\\Light-Weight\\obfuscated_results.zip' -Force[/]\n\n"
+    )
 
     render_header()
     target_display = selected_target if (selected_target and selected_target != "all") else "TOÀN BỘ THƯ MỤC RESULTS/ (Duyệt web tải file bất kỳ)"
