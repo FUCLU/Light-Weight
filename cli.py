@@ -193,6 +193,14 @@ def count_files(folder: str, ext: str = ".ps1") -> int:
                     cnt += 1
     except Exception:
         pass
+    if cnt == 0:
+        try:
+            for root, dirs, files in os.walk(folder):
+                for f in files:
+                    if not ext or f.endswith(ext):
+                        cnt += 1
+        except Exception:
+            pass
     return cnt
 
 
@@ -338,7 +346,7 @@ def cmd_status():
 def verify_stage3_prerequisites(interactive: bool = True) -> bool:
     """Kiểm tra xem Stage 2 đã hoàn thành trong VMware chưa trước khi chạy Stage 3."""
     obf_dir = os.path.join(DATA_DIR, "obfuscated")
-    has_obf = os.path.isdir(obf_dir) and count_files(obf_dir) > 0
+    has_obf = os.path.isdir(obf_dir) and (count_files(obf_dir) > 0 or len(os.listdir(obf_dir)) > 0)
     feat_csv = os.path.join(DATA_DIR, "features.csv")
     has_feat = os.path.exists(feat_csv)
 

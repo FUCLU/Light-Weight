@@ -68,6 +68,9 @@ def train_and_evaluate(features_csv: str, n_splits: int = 5, output_dir: str = "
     with open(summary_path, "w", encoding="utf-8") as fp:
         json.dump(summary, fp, indent=2)
 
+    csv_path = os.path.join(output_dir, "table4_results.csv")
+    pd.DataFrame(list(summary["Table 4 Reproduction"].items()), columns=["Metric", "Value"]).to_csv(csv_path, index=False)
+
     if best_model is not None:
         weights_path = os.path.join(output_dir, "lr_weights.json")
         weights = {
