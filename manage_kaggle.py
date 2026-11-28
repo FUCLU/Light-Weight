@@ -23,6 +23,7 @@ try:
     from rich.panel import Panel
     from rich.progress import Progress, SpinnerColumn, TextColumn, BarColumn, TimeRemainingColumn
     from rich.table import Table
+    from rich.prompt import Prompt, Confirm
     from rich import box
 except ImportError:
     subprocess.run([sys.executable, "-m", "pip", "install", "rich", "kaggle", "six", "tqdm"], check=True)
@@ -30,6 +31,7 @@ except ImportError:
     from rich.panel import Panel
     from rich.progress import Progress, SpinnerColumn, TextColumn, BarColumn, TimeRemainingColumn
     from rich.table import Table
+    from rich.prompt import Prompt, Confirm
     from rich import box
 
 console = Console()
@@ -382,6 +384,35 @@ def pull_results(kernel_id: str = None, destination: str = None) -> bool:
     return True
 
 
+def run_all_workflow(kernel_id: str = None, destination: str = None) -> bool:
+    """Quy trình phối hợp Kaggle Cloud trọn gói (Phong cách Next-Gen):
+    1. Đẩy notebook lên Kaggle Cloud.
+    2. Hiện link Web và hướng dẫn bấm 'Run All'.
+    3. Dừng lại chờ người dùng chạy trên web xong.
+    4. Nhấn Enter để tự động kéo (pull) kết quả về máy thật."""
+    kernel_id = kernel_id or get_kernel_id()
+    if not push_notebook():
+        return False
+
+    kaggle_url = f"https://www.kaggle.com/code/{kernel_id}"
+    console.print(Panel(
+        f"[bold yellow]QUY TRÌNH TIẾP THEO (PHONG CÁCH NEXT-GEN):[/]\n"
+        f"1. Mở notebook trên trình duyệt: [bold cyan link={kaggle_url}]{kaggle_url}[/]\n"
+        f"2. Bấm nút [bold white on #1565c0] Run All [/] (hoặc [bold white on #2e7d32] Save Version [/] ➔ [bold white]Save & Run All[/]).\n"
+        f"3. Đợi trên Web Kaggle báo chạy xong (trạng thái [bold green]Complete[/] - chỉ khoảng 5-15 giây trên CPU).\n"
+        f"4. Sau khi trên Web đã chạy xong, hãy quay lại đây và nhấn [bold green]Enter[/] để kéo kết quả về!",
+        title="[bold green]Chờ Khởi Động Bằng Tay Trên Web Kaggle[/]",
+        border_style="green"
+    ))
+
+    action = Prompt.ask("\nNhấn [bold green]Enter[/] (hoặc gõ 'pull') khi Kaggle chạy xong để tải kết quả ([dim]'skip' để bỏ qua[/])", default="pull").strip().lower()
+    if action not in ["skip", "s", "no", "n", "exit", "q"]:
+        return pull_results(kernel_id=kernel_id, destination=destination)
+    else:
+        console.print("[dim]Đã bỏ qua bước kéo kết quả. Bạn có thể chọn '4 hoặc pull' bất kỳ lúc nào để tải về.[/]")
+        return True
+
+
 def main():
     parser = argparse.ArgumentParser(description="Light-Weight Kaggle Automation Manager")
     subparsers = parser.add_subparsers(dest="action")
@@ -405,7 +436,7 @@ def main():
     pull_parser.add_argument("--dest", default=None, help="Thư mục lưu file tải về")
 
     # run_all
-    subparsers.add_parser("run_all", help="Đẩy notebook, theo dõi tiến độ và tự động tải kết quả")
+    subparsers.add_parser("run_all", help="Đẩy notebook, chờ bạn bấm Run All trên web rồi nhấn Enter để tải kết quả")
 
     args = parser.parse_args()
 
@@ -420,9 +451,7 @@ def main():
     elif args.action == "pull":
         pull_results(destination=args.dest)
     elif args.action == "run_all":
-        if push_notebook():
-            watch_kernel()
-            pull_results(destination=args.dest)
+        run_all_workflow(destination=args.dest)
     else:
         parser.print_help()
 

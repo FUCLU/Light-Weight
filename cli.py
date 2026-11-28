@@ -2065,9 +2065,7 @@ def cmd_train(subaction: Optional[str] = None):
             manage_kaggle.pull_results(kernel_id)
             return
         elif act in ["run-all", "all"]:
-            if manage_kaggle.push_notebook():
-                manage_kaggle.watch_kernel(kernel_id)
-                manage_kaggle.pull_results(kernel_id)
+            manage_kaggle.run_all_workflow(kernel_id=kernel_id)
             return
 
     cfg = load_config()
@@ -2109,7 +2107,7 @@ def cmd_train(subaction: Optional[str] = None):
         action_tbl.add_row("4 hoặc pull", "Kéo kết quả (Pull / Fetch)", "Tự động tải bảng Table 4 và trọng số lr_weights.json về máy thật")
         action_tbl.add_row("5 hoặc local", "Huấn luyện cục bộ", "Chạy huấn luyện Logistic Regression trên máy thật (nếu có features.csv)")
         action_tbl.add_row("6 hoặc guide", "Cẩm nang từ A-Z", "Toàn bộ kiến thức, lý thuyết và cách xử lý sự cố Stage 3")
-        action_tbl.add_row("7 hoặc all", "Chạy trọn gói (Push ➔ Pull)", "Tự động đẩy, chờ theo dõi và kéo kết quả khi hoàn tất")
+        action_tbl.add_row("7 hoặc all", "Chạy trọn gói (Next-Gen)", "Đẩy Notebook ➔ Bấm Run All trên web ➔ Nhấn Enter kéo kết quả về")
         action_tbl.add_row("0 hoặc back", "Quay lại", "Trở về menu chính của CLI")
 
         console.print(action_tbl)
@@ -2134,9 +2132,7 @@ def cmd_train(subaction: Optional[str] = None):
         elif choice in ["6", "guide", "doc"]:
             cmd_kaggle_guide()
         elif choice in ["7", "all", "run-all"]:
-            if manage_kaggle.push_notebook():
-                manage_kaggle.watch_kernel(kernel_id)
-                manage_kaggle.pull_results(kernel_id)
+            manage_kaggle.run_all_workflow(kernel_id=kernel_id)
             Prompt.ask("\n[dim]Nhấn Enter để tiếp tục...[/]", default="")
 
 
