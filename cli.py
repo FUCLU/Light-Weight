@@ -463,16 +463,27 @@ def render_output_tree():
     # 5.1 Deobfuscated Tree subfolder
     deob_dir = os.path.join(RESULTS_DIR, "deobfuscated")
     if os.path.isdir(deob_dir):
-        sub_samples = [d for d in os.listdir(deob_dir) if os.path.isdir(os.path.join(deob_dir, d))]
-        if sub_samples:
-            d_node = r_node.add(f"[bold cyan]📁 deobfuscated/ (Cây Kết Quả Giải Mã Từng Mẫu)[/] [dim]({len(sub_samples)} mẫu)[/]")
-            for sname in sorted(sub_samples):
-                s_path = os.path.join(deob_dir, sname)
-                s_leaf = d_node.add(f"[bold white]📂 {sname}/[/]")
-                for sf in sorted(os.listdir(s_path)):
-                    s_file_path = os.path.join(s_path, sf)
-                    if os.path.isfile(s_file_path):
-                        s_leaf.add(f"[dim]{sf}[/] [dim magenta]({os.path.getsize(s_file_path)} B)[/]")
+        sub_items = [d for d in os.listdir(deob_dir) if os.path.isdir(os.path.join(deob_dir, d))]
+        if sub_items:
+            d_node = r_node.add(f"[bold cyan]📁 deobfuscated/ (Cây Kết Quả Giải Mã Theo Ngày & Mẫu)[/]")
+            for item in sorted(sub_items, reverse=True):
+                item_path = os.path.join(deob_dir, item)
+                if re.match(r"^\d{4}-\d{2}-\d{2}$", item):
+                    date_node = d_node.add(f"[bold yellow]📅 {item}/[/]")
+                    sample_dirs = [d for d in os.listdir(item_path) if os.path.isdir(os.path.join(item_path, d))]
+                    for sname in sorted(sample_dirs):
+                        s_path = os.path.join(item_path, sname)
+                        s_leaf = date_node.add(f"[bold white]📂 {sname}/[/]")
+                        for sf in sorted(os.listdir(s_path)):
+                            s_file_path = os.path.join(s_path, sf)
+                            if os.path.isfile(s_file_path):
+                                s_leaf.add(f"[dim]{sf}[/] [dim magenta]({os.path.getsize(s_file_path)} B)[/]")
+                else:
+                    s_leaf = d_node.add(f"[bold white]📂 {item}/[/]")
+                    for sf in sorted(os.listdir(item_path)):
+                        s_file_path = os.path.join(item_path, sf)
+                        if os.path.isfile(s_file_path):
+                            s_leaf.add(f"[dim]{sf}[/] [dim magenta]({os.path.getsize(s_file_path)} B)[/]")
 
     res_labels = {
         "vm_pilot_package.zip": "📦 Gói 200 script pilot + tool cho VMware",
@@ -545,6 +556,78 @@ def cmd_config():
     console.print("\n[bold green]✔ Cập nhật cấu hình thành công![/]\n")
 
 
+def cmd_clean_results():
+    """Quản lý và dọn dẹp các phiên kết quả giải mã (results/deobfuscated) theo ngày tháng."""
+    render_header()
+    console.print(Panel(
+        "[bold cyan]── QUẢN LÝ & XÓA KẾT QUẢ GIẢI MÃ THEO NGÀY THÁNG (RESULTS CLEANUP) ──[/]\n"
+        "Xem lịch sử các phiên giải mã theo ngày (YYYY-MM-DD), xóa phiên cũ để chạy lại sạch sẽ.",
+        border_style="cyan"
+    ))
+    deob_dir = os.path.join(RESULTS_DIR, "deobfuscated")
+    if not os.path.exists(deob_dir):
+        console.print("[dim yellow]Thư mục results/deobfuscated chưa tồn tại hoặc rỗng.[/]")
+        return
+
+    date_folders = [d for d in os.listdir(deob_dir) if os.path.isdir(os.path.join(deob_dir, d)) and re.match(r"^\d{4}-\d{2}-\d{2}$", d)]
+    legacy_folders = [d for d in os.listdir(deob_dir) if os.path.isdir(os.path.join(deob_dir, d)) and not re.match(r"^\d{4}-\d{2}-\d{2}$", d)]
+
+    if not date_folders and not legacy_folders:
+        console.print("[dim yellow]Không có kết quả giải mã nào trong results/deobfuscated/.[/]")
+        return
+
+    table = Table(title="[bold yellow]CÁC PHIÊN KẾT QUẢ ĐÃ LƯU TRÊN ĐĨA[/]", box=box.ROUNDED)
+    table.add_column("STT", style="bold cyan", width=5)
+    table.add_column("Ngày / Phiên", style="bold white", width=20)
+    table.add_column("Số mẫu script", style="green", width=15)
+    table.add_column("Đường dẫn", style="dim")
+
+    all_targets = []
+    idx = 1
+    for d in sorted(date_folders, reverse=True):
+        dpath = os.path.join(deob_dir, d)
+        samples = [s for s in os.listdir(dpath) if os.path.isdir(os.path.join(dpath, s))]
+        table.add_row(str(idx), f"📅 {d}", f"{len(samples)} mẫu", dpath)
+        all_targets.append((str(idx), d, dpath))
+        idx += 1
+
+    for l in sorted(legacy_folders):
+        lpath = os.path.join(deob_dir, l)
+        table.add_row(str(idx), f"📂 {l} (legacy)", "1 mẫu", lpath)
+        all_targets.append((str(idx), l, lpath))
+        idx += 1
+
+    console.print(table)
+    console.print("\n[yellow]Lựa chọn thao tác:[/]")
+    console.print("  [bold white]<STT>[/] : Xóa riêng phiên theo số thứ tự (ví dụ: gõ 1 để xóa phiên mới nhất và chạy lại)")
+    console.print("  [bold red]all[/]   : Xóa TOÀN BỘ thư mục kết quả giải mã deobfuscated")
+    console.print("  [bold green]0[/]     : Quay lại")
+
+    choice = Prompt.ask("\n[bold cyan]clean-results[/] [bold bright_white]❯[/]").strip().lower()
+    if choice in ["0", "back", "b", "q"]:
+        return
+    elif choice == "all":
+        if Confirm.ask("[bold red]Bạn có chắc chắn muốn xóa TOÀN BỘ thư mục results/deobfuscated/?[/]"):
+            try:
+                shutil.rmtree(deob_dir, ignore_errors=True)
+                os.makedirs(deob_dir, exist_ok=True)
+                console.print("[bold green]✔ Đã xóa toàn bộ kết quả deobfuscated sạch sẽ. Bạn có thể chạy lại từ đầu![/]")
+            except Exception as e:
+                console.print(f"[bold red]✘ Lỗi khi xóa: {e}[/]")
+    else:
+        matched = [t for t in all_targets if t[0] == choice]
+        if matched:
+            _, t_name, t_path = matched[0]
+            if Confirm.ask(f"Xác nhận xóa thư mục phiên '{t_name}' ({t_path})?"):
+                try:
+                    shutil.rmtree(t_path, ignore_errors=True)
+                    console.print(f"[bold green]✔ Đã xóa phiên {t_name}! Bạn có thể chạy lại mẫu này.[/]")
+                except Exception as e:
+                    console.print(f"[bold red]✘ Lỗi khi xóa: {e}[/]")
+        else:
+            console.print(f"[yellow]Lựa chọn không hợp lệ: {choice}[/]")
+
+
 def cmd_reset_data(target: str = "interactive"):
     """Safely reset or delete data subsets (raw, clean, splits, or all)."""
     render_header()
@@ -560,9 +643,10 @@ def cmd_reset_data(target: str = "interactive"):
         console.print("  [bold white]2[/] : [bold yellow]Xóa dữ liệu thô (Chỉ xóa data/benign_raw)[/]")
         console.print("  [bold white]3[/] : [bold yellow]Xóa dữ liệu sạch (Chỉ xóa data/benign_clean để lọc lại)[/]")
         console.print("  [bold white]4[/] : [bold yellow]Xóa tập chia (Chỉ xóa data/splits để chia lại)[/]")
+        console.print("  [bold white]5[/] : [bold yellow]Xóa kết quả giải mã AST (results/deobfuscated theo ngày để chạy lại)[/]")
         console.print("  [bold white]0[/] : [dim]Hủy / Quay lại[/]")
 
-        opt = Prompt.ask("\n[bold cyan]Lựa chọn (0-4)[/]", default="0")
+        opt = Prompt.ask("\n[bold cyan]Lựa chọn (0-5)[/]", default="0")
         if opt == "1":
             target = "all"
         elif opt == "2":
@@ -571,6 +655,9 @@ def cmd_reset_data(target: str = "interactive"):
             target = "clean"
         elif opt == "4":
             target = "splits"
+        elif opt == "5":
+            cmd_clean_results()
+            return
         else:
             console.print("[dim]Đã hủy thao tác xóa dữ liệu.[/]")
             return
@@ -1463,9 +1550,10 @@ def cmd_inspect(target: Optional[str] = None):
             parts_sec4 = raw_output.split(s4_marker, 1)[1]
             clean_code = parts_sec4.split("╝", 1)[1].strip() if "╝" in parts_sec4 else parts_sec4.strip()
 
-    # Save results in Hierarchical Tree Directory structure
+    # Save results in Hierarchical Tree Directory structure organized by Date
     sample_stem = os.path.splitext(os.path.basename(file_to_run))[0]
-    sample_tree_dir = os.path.join(RESULTS_DIR, "deobfuscated", sample_stem)
+    today_str = time.strftime("%Y-%m-%d")
+    sample_tree_dir = os.path.join(RESULTS_DIR, "deobfuscated", today_str, sample_stem)
     try:
         os.makedirs(sample_tree_dir, exist_ok=True)
         if clean_code:
@@ -1478,14 +1566,15 @@ def cmd_inspect(target: Optional[str] = None):
                     f.write(sec1_text.strip())
                 with open(os.path.join(sample_tree_dir, "ast_deobfuscated.txt"), "w", encoding="utf-8") as f:
                     f.write(sec3_text.strip())
-            # 3. Save JSON execution metadata
+            # 3. Save JSON execution metadata with date & timestamp
             report_data = {
+                "date": today_str,
+                "timestamp": time.strftime("%Y-%m-%d %H:%M:%S"),
                 "sample": sample_stem,
                 "input_file": file_to_run,
                 "technique": meta.get("technique") if meta else "Custom",
                 "original_chars": len(orig_code),
                 "deobfuscated_chars": len(clean_code),
-                "timestamp": time.strftime("%Y-%m-%d %H:%M:%S"),
                 "status": "SUCCESS"
             }
             with open(os.path.join(sample_tree_dir, "report.json"), "w", encoding="utf-8") as f:
@@ -1533,16 +1622,17 @@ def cmd_inspect(target: Optional[str] = None):
 
 
 def cmd_data():
-    """Interactive Data Management Submenu (Reset, Collect, Clean, Split, Cleanup)."""
+    """Interactive Data Management Submenu (Reset, Collect, Clean, Split, Cleanup, Clean-Results)."""
     render_header()
     menu_data = (
         "[bold cyan]QUẢN LÝ & TIỀN XỬ LÝ DỮ LIỆU BENIGN (STAGE 1)[/]\n"
-        "  [bold yellow]1[/] hoặc [bold white]collect[/]  : Thu thập script mới từ GitHub API ([italic]collect_benign.py[/italic])\n"
-        "  [bold yellow]2[/] hoặc [bold white]clean[/]    : Lọc 6 tầng AST tĩnh, từ khóa, khử trùng lặp ([italic]clean_benign.py[/italic])\n"
-        "  [bold yellow]3[/] hoặc [bold white]split[/]    : Chia tập train/val/test/pilot GroupKFold theo Repo ([italic]split_dataset.py[/italic])\n"
-        "  [bold yellow]4[/] hoặc [bold white]cleanup[/]  : Nén lưu trữ benign_raw thành file zip để giảm nhẹ ổ cứng\n"
-        "  [bold yellow]5[/] hoặc [bold white]reset[/]    : [bold red]Xóa / Reset dữ liệu (Toàn bộ / Raw / Clean / Splits)[/]\n"
-        "  [bold yellow]6[/] hoặc [bold white]tree[/]     : [bold green]Khám phá Cây thư mục Output 5 tầng phân cấp (Tree Explorer)[/]\n\n"
+        "  [bold yellow]1[/] hoặc [bold white]collect[/]       : Thu thập script mới từ GitHub API ([italic]collect_benign.py[/italic])\n"
+        "  [bold yellow]2[/] hoặc [bold white]clean[/]         : Lọc 6 tầng AST tĩnh, từ khóa, khử trùng lặp ([italic]clean_benign.py[/italic])\n"
+        "  [bold yellow]3[/] hoặc [bold white]split[/]         : Chia tập train/val/test/pilot GroupKFold theo Repo ([italic]split_dataset.py[/italic])\n"
+        "  [bold yellow]4[/] hoặc [bold white]cleanup[/]       : Nén lưu trữ benign_raw thành file zip để giảm nhẹ ổ cứng\n"
+        "  [bold yellow]5[/] hoặc [bold white]reset[/]         : [bold red]Xóa / Reset dữ liệu (Toàn bộ / Raw / Clean / Splits)[/]\n"
+        "  [bold yellow]6[/] hoặc [bold white]clean-results[/] : [bold yellow]Quản lý & Xóa kết quả giải mã theo ngày (results/deobfuscated)[/]\n"
+        "  [bold yellow]7[/] hoặc [bold white]tree[/]          : [bold green]Khám phá Cây thư mục Output 5 tầng phân cấp (Tree Explorer)[/]\n\n"
         "[dim]TIỆN ÍCH:[/] [cyan]back[/] (quay lại menu chính)"
     )
     console.print(Panel(menu_data, title="[bold cyan]Data Management Center[/]", box=box.ROUNDED, border_style="cyan"))
@@ -1561,7 +1651,9 @@ def cmd_data():
         cmd_cleanup()
     elif sub in ["5", "reset"]:
         cmd_reset_data()
-    elif sub in ["6", "tree"]:
+    elif sub in ["6", "clean-results", "results"]:
+        cmd_clean_results()
+    elif sub in ["7", "tree"]:
         render_output_tree()
     else:
         console.print(f"[yellow]Lệnh không hợp lệ: {sub}[/]")
@@ -1572,26 +1664,27 @@ def cmd_interactive():
     render_header()
     menu_text = (
         "[bold cyan]BƯỚC 1: THIẾT LẬP MÔI TRƯỜNG & KIỂM TRA[/]\n"
-        "  [bold yellow]1[/] hoặc [bold white]config[/]     : Cấu hình Kaggle Credentials, GitHub Token & Tham số VMware\n"
-        "  [bold yellow]2[/] hoặc [bold white]status[/]     : Xem Dashboard toàn cảnh 4 giai đoạn & Git\n"
-        "  [bold yellow]3[/] hoặc [bold white]git-sync[/]   : Đồng bộ an toàn mã nguồn lên GitHub (loại trừ .md & data)\n\n"
+        "  [bold yellow]1[/] hoặc [bold white]config[/]        : Cấu hình Kaggle Credentials, GitHub Token & Tham số VMware\n"
+        "  [bold yellow]2[/] hoặc [bold white]status[/]        : Xem Dashboard toàn cảnh 4 giai đoạn & Git\n"
+        "  [bold yellow]3[/] hoặc [bold white]git-sync[/]      : Đồng bộ an toàn mã nguồn lên GitHub (loại trừ .md & data)\n\n"
         "[bold cyan]BƯỚC 2: QUẢN LÝ DỮ LIỆU & TIỀN XỬ LÝ (STAGE 1)[/]\n"
-        "  [bold yellow]4[/] hoặc [bold white]data[/]       : Trung tâm Quản lý & Reset Dữ liệu (Xóa data, Cào lại, Lọc, Chia tập)\n"
-        "  [bold yellow]5[/] hoặc [bold white]collect[/]    : Cào tập script PowerShell mới từ GitHub (collect_benign.py)\n"
-        "  [bold yellow]6[/] hoặc [bold white]clean[/]      : Chạy lọc sạch 6 tầng AST & loại trùng lặp (clean_benign.py)\n"
-        "  [bold yellow]7[/] hoặc [bold white]split[/]      : Chia tập train/val/test/pilot GroupKFold theo Repo (split_dataset.py)\n\n"
+        "  [bold yellow]4[/] hoặc [bold white]data[/]          : Trung tâm Quản lý & Reset Dữ liệu (Xóa data, Cào lại, Lọc, Chia tập)\n"
+        "  [bold yellow]5[/] hoặc [bold white]collect[/]       : Cào tập script PowerShell mới từ GitHub (collect_benign.py)\n"
+        "  [bold yellow]6[/] hoặc [bold white]clean[/]         : Chạy lọc sạch 6 tầng AST & loại trùng lặp (clean_benign.py)\n"
+        "  [bold yellow]7[/] hoặc [bold white]split[/]         : Chia tập train/val/test/pilot GroupKFold theo Repo (split_dataset.py)\n\n"
         "[bold cyan]BƯỚC 3: CHẠY THỰC NGHIỆM TIẾP THEO (STAGE 2 ➔ 4)[/]\n"
-        "  [bold yellow]8[/] hoặc [bold white]pack-vm[/]    : [Stage 2] Đóng gói Pilot (200 script) & Script tự động cho VM\n"
-        "  [bold yellow]9[/] hoặc [bold white]train[/]      : [Stage 3] Huấn luyện Logistic Regression (Table 4)\n"
-        " [bold yellow]10[/] hoặc [bold white]detect[/]     : [Stage 4] Algorithm 1 AST Similarity & FP-Growth (Table 5 & 6)\n\n"
-        "[bold cyan]CÔNG CỤ KHÁM PHÁ OUTPUT (TREE & INSPECTION)[/]\n"
-        " [bold yellow]11[/] hoặc [bold white]inspect[/]    : [bold magenta][Khám phá] Trực quan hóa 4 kiểu làm rối & Cơ chế giải mã AST (CCS '19)[/]\n"
-        " [bold yellow]12[/] hoặc [bold white]tree[/]       : [bold green][Khám phá] Cây thư mục Output 5 tầng phân cấp (Tree Explorer)[/]\n\n"
+        "  [bold yellow]8[/] hoặc [bold white]pack-vm[/]       : [Stage 2] Đóng gói Pilot (200 script) & Script tự động cho VM\n"
+        "  [bold yellow]9[/] hoặc [bold white]train[/]         : [Stage 3] Huấn luyện Logistic Regression (Table 4)\n"
+        " [bold yellow]10[/] hoặc [bold white]detect[/]        : [Stage 4] Algorithm 1 AST Similarity & FP-Growth (Table 5 & 6)\n\n"
+        "[bold cyan]CÔNG CỤ KHÁM PHÁ OUTPUT & DỌN DẸP[/]\n"
+        " [bold yellow]11[/] hoặc [bold white]inspect[/]       : [bold magenta][Khám phá] Trực quan hóa 4 kiểu làm rối & Cơ chế giải mã AST (CCS '19)[/]\n"
+        " [bold yellow]12[/] hoặc [bold white]tree[/]          : [bold green][Khám phá] Cây thư mục Output 5 tầng phân cấp (Tree Explorer)[/]\n"
+        " [bold yellow]13[/] hoặc [bold white]clean-results[/] : [bold yellow][Dọn dẹp] Quản lý & Xóa kết quả deobfuscated theo ngày tháng (chạy lại sạch sẽ)[/]\n\n"
         "[dim]TIỆN ÍCH:[/] [cyan]menu[/] (hiện lại menu)  |  [cyan]clear[/] (xóa màn hình)  |  [cyan]exit[/] (thoát)"
     )
     console.print(Panel(
         menu_text,
-        title="[bold cyan]Interactive Shell (REPL) - Chọn số 1-12 hoặc gõ tên lệnh[/]",
+        title="[bold cyan]Interactive Shell (REPL) - Chọn số 1-13 hoặc gõ tên lệnh[/]",
         box=box.ROUNDED,
         border_style="cyan"
     ))
@@ -1613,7 +1706,7 @@ def cmd_interactive():
             elif base_cmd in ["menu", "help", "h"]:
                 console.print(Panel(
                     menu_text,
-                    title="[bold cyan]Interactive Shell (REPL) - Chọn số 1-12 hoặc gõ tên lệnh[/]",
+                    title="[bold cyan]Interactive Shell (REPL) - Chọn số 1-13 hoặc gõ tên lệnh[/]",
                     box=box.ROUNDED,
                     border_style="cyan"
                 ))
@@ -1646,6 +1739,8 @@ def cmd_interactive():
                 cmd_inspect(target_sample)
             elif base_cmd in ["12", "tree", "output-tree", "explorer"]:
                 cmd_tree()
+            elif base_cmd in ["13", "clean-results", "results-clean", "reset-results", "del-results"]:
+                cmd_clean_results()
             elif base_cmd in ["reset"]:
                 cmd_reset_data()
             elif base_cmd in ["cleanup"]:
@@ -1718,6 +1813,9 @@ def main():
     # tree / explorer
     subparsers.add_parser("tree", aliases=["output-tree", "explorer"], help="Khám phá Cây thư mục Output 5 tầng phân cấp")
 
+    # clean-results
+    subparsers.add_parser("clean-results", aliases=["results-clean", "reset-results"], help="Quản lý và xóa các phiên kết quả giải mã deobfuscated theo ngày tháng")
+
     args = parser.parse_args()
 
     if args.subcommand == "interactive" or not args.subcommand:
@@ -1738,6 +1836,8 @@ def main():
         cmd_split(args.seed, args.pilot)
     elif args.subcommand == "reset":
         cmd_reset_data(args.target)
+    elif args.subcommand in ["clean-results", "results-clean", "reset-results"]:
+        cmd_clean_results()
     elif args.subcommand == "pack-vm":
         cmd_pack_vm()
     elif args.subcommand == "cleanup":
