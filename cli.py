@@ -413,6 +413,30 @@ def render_output_tree():
     if os.path.exists(p_index):
         d_tree.add(f"[bold white]📄 parse_index.jsonl[/] [dim]({os.path.getsize(p_index) / (1024*1024):.2f} MB)[/]")
 
+    # 1.4 obfuscated (Kết Quả Làm Rối & Giải Rối Nhận Từ VMware)
+    obf_dir = os.path.join(DATA_DIR, "obfuscated")
+    obf_zip = os.path.join(DATA_DIR, "obfuscated_results.zip")
+    if os.path.isdir(obf_dir):
+        mtime_obf = time.strftime("%Y-%m-%d %H:%M", time.localtime(os.path.getmtime(obf_dir)))
+        obf_tree = d_tree.add(f"[bold green]📁 obfuscated/[/] [dim cyan]📅 {mtime_obf}[/] [dim]➔ Kết quả giải rối & làm rối từ VMware[/]")
+        for sub, icon, desc in [
+            ("s1_token", "🔴", "S1 Token-Level (Backticks, Concat, Case)"),
+            ("s2_encoding", "🟠", "S2 Encoding (-f, [char] Array)"),
+            ("s3_launcher", "🟡", "S3 Launcher (Environment Slicing gV)"),
+            ("deobfuscated", "🟢", "C# PowershellDeobfuscation.exe Output")
+        ]:
+            sub_p = os.path.join(obf_dir, sub)
+            if os.path.isdir(sub_p):
+                cnt = len([f for f in os.listdir(sub_p) if f.endswith(".ps1")])
+                tot_sz = sum(os.path.getsize(os.path.join(sub_p, f)) for f in os.listdir(sub_p) if os.path.isfile(os.path.join(sub_p, f)))
+                tot_sz_str = f"{tot_sz/1024:.1f} KB" if tot_sz > 1024 else f"{tot_sz} B"
+                sub_mtime = time.strftime("%Y-%m-%d %H:%M", time.localtime(os.path.getmtime(sub_p)))
+                obf_tree.add(f"{icon} [bold white]{sub}/[/] [cyan]({cnt} files, {tot_sz_str})[/] [dim cyan]📅 {sub_mtime}[/] [dim]• {desc}[/]")
+    elif os.path.exists(obf_zip):
+        z_sz = os.path.getsize(obf_zip) / (1024 * 1024)
+        mtime_zip = time.strftime("%Y-%m-%d %H:%M", time.localtime(os.path.getmtime(obf_zip)))
+        d_tree.add(f"[bold green]📦 obfuscated_results.zip[/] [dim]({z_sz:.2f} MB - Nhận từ VM 📅 {mtime_zip})[/]")
+
     # 2. Stage 2: Tools & Samples
     t_tree = root_tree.add("[bold yellow]📁 tools/ & samples/ (Giai Đoạn 2: Engine C# & Mẫu Kiểm Thử)[/]")
     cs_exe = os.path.join(BASE_DIR, "tools", "deobfuscator", "PowershellDeobfuscation.exe")
@@ -492,8 +516,9 @@ def render_output_tree():
 
     res_labels = {
         "vm_pilot_package.zip": "📦 Gói 200 script pilot + tool cho VMware",
-        "lr_weights.json": "📊 Trọng số 76 đặc trưng AST (Table 4)",
+        "table4_results.json": "📊 Bảng độ chính xác bộ phân lớp Table 4 (CCS '19)",
         "table4_results.csv": "📊 Bảng độ chính xác bộ phân lớp Table 4",
+        "lr_weights.json": "⚖️ Trọng số 76 đặc trưng AST mô hình Logistic Regression",
         "table5_similarity.csv": "📊 Điểm tương đồng AST Algorithm 1 Table 5",
         "table6_rules.csv": "📊 Tập luật kết hợp OOA FP-Growth Table 6",
         "last_deobfuscated.ps1": "📄 Kết quả giải mã AST của lần phân tích gần nhất"
@@ -502,11 +527,26 @@ def render_output_tree():
         bname = os.path.basename(rf)
         desc = res_labels.get(bname, "Experimental Output")
         size_str = f"{os.path.getsize(rf)/1024:.1f} KB" if os.path.getsize(rf) < 1024*1024 else f"{os.path.getsize(rf)/(1024*1024):.2f} MB"
-        r_node.add(f"[bold cyan]{bname}[/] [dim yellow]({desc})[/] [dim magenta]({size_str})[/]")
-    if not res_files:
+        mtime_str = time.strftime("%Y-%m-%d %H:%M", time.localtime(os.path.getmtime(rf)))
+        r_node.add(f"[bold cyan]{bname}[/] [dim yellow]({desc})[/] [dim magenta]({size_str})[/] [dim cyan]📅 {mtime_str}[/]")
+
+    # 5.2 kaggle/ (Kaggle Cloud Artifacts)
+    kg_dir = os.path.join(RESULTS_DIR, "kaggle")
+    if os.path.isdir(kg_dir):
+        mtime_kg = time.strftime("%Y-%m-%d %H:%M", time.localtime(os.path.getmtime(kg_dir)))
+        kg_node = r_node.add(f"[bold cyan]☁️ kaggle/ (Output Artifacts Thu Hoạch Từ Cloud)[/] [dim cyan]📅 {mtime_kg}[/]")
+        for kf in sorted(os.listdir(kg_dir)):
+            k_path = os.path.join(kg_dir, kf)
+            if os.path.isfile(k_path):
+                k_sz = os.path.getsize(k_path)
+                k_sz_str = f"{k_sz/1024:.1f} KB" if k_sz > 1024 else f"{k_sz} B"
+                k_mtime = time.strftime("%Y-%m-%d %H:%M", time.localtime(os.path.getmtime(k_path)))
+                kg_node.add(f"[white]{kf}[/] [dim magenta]({k_sz_str})[/] [dim cyan]📅 {k_mtime}[/]")
+
+    if not res_files and not (os.path.isdir(kg_dir) and os.listdir(kg_dir)):
         r_node.add("[dim yellow](Chưa có artifact kết quả - chạy train hoặc inspect để sinh)[/]")
 
-    console.print(Panel(root_tree, title="[bold green]Dynamic Hierarchical Output Explorer (5-Level Tree)[/]", box=box.ROUNDED, border_style="green"))
+    console.print(Panel(root_tree, title="[bold green]CÂY PHÂN CẤP DỮ LIỆU & KẾT QUẢ THỰC NGHIỆM (ECOSYSTEM TREE)[/]", box=box.ROUNDED, border_style="green"))
 
 
 def cmd_tree():
@@ -1362,6 +1402,26 @@ def cmd_serve_guide():
     Prompt.ask("\n[dim]Nhấn Enter để quay lại bảng điều khiển Web Server...[/]", default="")
 
 
+def render_vm_upload_tree():
+    """Vẽ cây thư mục kết quả vừa nhận từ máy ảo qua Web Server 2 chiều."""
+    now_str = time.strftime("%Y-%m-%d %H:%M:%S")
+    obf_dir = os.path.join(DATA_DIR, "obfuscated")
+    t = Tree(f"[bold cyan]📁 data/obfuscated/[/] [dim]• Nhận và bung nén lúc: {now_str}[/]")
+    for sub, icon, desc in [
+        ("s1_token", "🔴", "S1: Token-Level Obfuscation (Backticks, Concat, Case)"),
+        ("s2_encoding", "🟠", "S2: Encoding Obfuscation (-f, [char] Array)"),
+        ("s3_launcher", "🟡", "S3: Launcher & Dynamic Resolution (gV)"),
+        ("deobfuscated", "🟢", "C# PowershellDeobfuscation.exe Output")
+    ]:
+        sub_p = os.path.join(obf_dir, sub)
+        if os.path.isdir(sub_p):
+            sub_files = [f for f in os.listdir(sub_p) if f.endswith(".ps1")]
+            tot_sz = sum(os.path.getsize(os.path.join(sub_p, f)) for f in os.listdir(sub_p) if os.path.isfile(os.path.join(sub_p, f)))
+            tot_sz_str = f"{tot_sz/1024:.1f} KB" if tot_sz > 1024 else f"{tot_sz} B"
+            t.add(f"{icon} [bold white]{sub}/[/] [cyan]({len(sub_files)} scripts, {tot_sz_str})[/] ➔ [dim]{desc}[/]")
+    console.print(Panel(t, title="[bold green]CẤU TRÚC KẾT QUẢ ĐỒNG BỘ TỪ VMWARE (DATA TREE)[/]", box=box.ROUNDED, border_style="green"))
+
+
 class TwoWaySyncHTTPRequestHandler(SimpleHTTPRequestHandler):
     """Máy chủ HTTP nội bộ 2 chiều: Vừa chia sẻ file sang VM (GET), vừa nhận file zip kết quả từ VM gửi ngược về (POST /upload)."""
     def __init__(self, *args, directory=None, **kwargs):
@@ -1403,6 +1463,7 @@ class TwoWaySyncHTTPRequestHandler(SimpleHTTPRequestHandler):
 
                 console.print(f"\n[bold green]🎉 [WEBSERVER 2 CHIỀU ĐÃ NHẬN FILE!][/] Đã nhận thành công file kết quả từ máy ảo gửi về: [bold yellow]{dest_zip}[/]")
                 if extracted_ok:
+                    render_vm_upload_tree()
                     console.print(f"[bold green]✔ Đã tự động bung nén vào thư mục [white]{os.path.join(DATA_DIR, 'obfuscated')}[/white] sẵn sàng cho Stage 3 (Huấn luyện / Kaggle)![/]\n")
                 return
 
@@ -1983,6 +2044,7 @@ def cmd_kaggle_guide():
     render_header()
     cfg = load_config()
     k_user = cfg.get("kaggle", {}).get("username", "luhngfuc")
+    kaggle_url = f"https://www.kaggle.com/code/{k_user}/lightweight-classifier"
     guide_text = (
         "[bold cyan]── CẨM NANG HƯỚNG DẪN KAGGLE CLOUD TỪ A-Z (STAGE 3) ───────────────[/]\n\n"
         "[bold yellow]1. Tại sao lại dùng Kaggle trong dự án Light-Weight?[/]\n"
@@ -1993,11 +2055,11 @@ def cmd_kaggle_guide():
         "  Kaggle cung cấp sẵn GPU T4 / CPU đa nhân, môi trường Python 3.10+ đồng bộ với đầy đủ thư viện chuẩn.\n\n"
         "[bold yellow]2. Quy trình thao tác 4 bước chuẩn hóa (Giống phong cách Next-Gen):[/]\n"
         f"  [bold white]Bước 1: Đẩy mã nguồn[/] ➔ Chọn [bold cyan]1[/] trong menu Kaggle để đẩy [italic]notebooks/kaggle_classifier.ipynb[/italic].\n"
-        f"  [bold white]Bước 2: Chạy bằng tay[/] ➔ Mở link web [bold cyan link=https://www.kaggle.com/code/{k_user}/lightweight-classifier]https://www.kaggle.com/code/{k_user}/lightweight-classifier[/link].\n"
-        "         Kiểm tra cột phải: Accelerator chọn [bold yellow]GPU T4 x2[/] (hoặc CPU) và Internet chọn [bold green]On[/]. Bấm [bold white on #1565c0] Run All [/].\n"
+        f"  [bold white]Bước 2: Chạy bằng tay[/] ➔ Mở link web: [bold cyan link={kaggle_url}]{kaggle_url}[/].\n"
+        "         Kiểm tra cột phải: Accelerator chọn [bold yellow]CPU[/] (hoặc GPU T4 x2) và Internet chọn [bold green]On[/]. Bấm [bold white on #1565c0] Run All [/].\n"
         "  [bold white]Bước 3: Theo dõi trạng thái[/] ➔ Bạn có thể xem trên web hoặc mở terminal chọn [bold cyan]3 (watch)[/] để xem live progress.\n"
         "  [bold white]Bước 4: Tự động kéo kết quả[/] ➔ Sau khi Kaggle báo Complete, chọn [bold cyan]4 (pull)[/]. Hệ thống tự động tải file zip, "
-        "giải nén và in bảng kết quả [bold green]Table 4 Reproduction[/] trực tiếp lên màn hình!\n\n"
+        "giải nén, vẽ cây cấu trúc kết quả [bold green]Results Tree[/] và in bảng [bold green]Table 4 Reproduction[/] trực tiếp lên màn hình!\n\n"
         "[bold yellow]3. Lưu ý & Mẹo tránh lỗi:[/]\n"
         "• Không bao giờ commit API Token lên Git công khai (hệ thống đã tự động bảo mật file ~/.kaggle/kaggle.json).\n"
         "• Kết quả tải về sẽ tự động đồng bộ vào thư mục [bold cyan]results/[/bold cyan] để phục vụ cho Stage 4 ([bold yellow]python cli.py detect[/bold yellow])."
@@ -2756,7 +2818,7 @@ def cmd_interactive():
             elif base_cmd in ["12", "inspect", "demo", "deobf", "ast"]:
                 target_sample = parts[1] if len(parts) > 1 else None
                 cmd_inspect(target_sample)
-            elif base_cmd in ["13", "tree", "output-tree", "explorer"]:
+            elif base_cmd in ["13", "tree", "results", "res", "output-tree", "explorer"]:
                 cmd_tree()
             elif base_cmd in ["14", "clean-results", "results-clean", "reset-results", "del-results"]:
                 cmd_clean_results()

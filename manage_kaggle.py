@@ -433,8 +433,34 @@ def pull_results(kernel_id: str = None, destination: str = None) -> bool:
         shutil.copy2(weights_src, os.path.join(RESULTS_DIR, "lr_weights.json"))
         console.print("[bold green]✔ Đã đồng bộ trọng số mô hình [white]lr_weights.json[/white] vào results/![/]")
 
+    # Cây cấu trúc đồ họa kết quả (Results Artifacts Tree with Timestamps & Sizes)
+    from rich.tree import Tree
+    now_str = time.strftime("%Y-%m-%d %H:%M:%S")
+    root_tree = Tree(f"[bold cyan]📁 {RESULTS_DIR}[/] [dim]• Thu hoạch lúc: {now_str}[/]")
+
+    if os.path.exists(t4_src):
+        sz = os.path.getsize(t4_src)
+        root_tree.add(f"[bold green]📊 table4_results.json[/] [dim magenta]({sz:,} B)[/] ➔ [white]Bảng đánh giá mô hình phân loại (Table 4 CCS '19)[/]")
+
+    if os.path.exists(weights_src):
+        sz = os.path.getsize(weights_src)
+        root_tree.add(f"[bold yellow]⚖️ lr_weights.json[/] [dim magenta]({sz:,} B)[/] ➔ [white]76 hệ số trọng số phân lớp Logistic Regression[/]")
+
+    kg_branch = root_tree.add(f"[bold cyan]☁️ kaggle/[/] [dim]• Thư mục lưu trữ artifact gốc từ Cloud ({target_dir})[/]")
+    if os.path.exists(target_dir):
+        for item in sorted(os.listdir(target_dir)):
+            ipath = os.path.join(target_dir, item)
+            if os.path.isfile(ipath):
+                isz = os.path.getsize(ipath)
+                isz_str = f"{isz/1024:.1f} KB" if isz > 1024 else f"{isz} B"
+                mtime = time.strftime("%Y-%m-%d %H:%M", time.localtime(os.path.getmtime(ipath)))
+                kg_branch.add(f"[white]{item}[/] [dim]({isz_str})[/] [cyan]📅 {mtime}[/]")
+
+    console.print(Panel(root_tree, title="[bold green]CẤU TRÚC KẾT QUẢ THU HOẠCH TỪ KAGGLE (RESULTS TREE)[/]", box=box.ROUNDED, border_style="green"))
+
     console.print(Panel(
         f"[bold green]✔ ĐÃ LẤY KẾT QUẢ TỪ KAGGLE VỀ MÁY THÀNH CÔNG![/]\n"
+        f"Thời gian      : [bold white]{now_str}[/]\n"
         f"Thư mục lưu trữ: [cyan]{target_dir}[/]\n"
         f"Bước tiếp theo : Chạy [bold yellow]python cli.py detect[/bold yellow] để đo đạc Table 5 & Table 6.",
         border_style="green"
