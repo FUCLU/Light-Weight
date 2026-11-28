@@ -291,9 +291,9 @@ def cmd_status():
     if obf_pairs > 0:
         st2 = f"[bold green]OBF READY ({obf_pairs} pairs)[/]"
     elif has_vm_pack:
-        st2 = "[bold green]PILOT PACKED (Ready for VM)[/]"
+        st2 = "[bold yellow]PILOT PACKED (Chờ chạy trong VM)[/]"
     else:
-        st2 = "[bold yellow]NEEDS PACK-VM[/]"
+        st2 = "[bold red]CHƯA ĐÓNG GÓI (Cần pack-vm)[/]"
     pipe_table.add_row(
         "Stage 2: Obfuscation",
         "Invoke-Obfuscation S1-S4 & C# Deobfuscator",
@@ -301,8 +301,13 @@ def cmd_status():
         st2
     )
 
-    # Phase 3
-    st3 = "[bold green]TABLE 4 GENERATED[/]" if has_table4 or has_weights else "[bold yellow]PENDING (Stage 2)[/]"
+    # Phase 3: Chỉ coi là hoàn thành khi có dữ liệu giải rối thật từ Stage 2
+    if obf_pairs > 0 and (has_table4 or has_weights):
+        st3 = "[bold green]TABLE 4 GENERATED (Dữ liệu thật)[/]"
+    elif (has_table4 or has_weights) and obf_pairs == 0:
+        st3 = "[bold yellow]BENCHMARK ONLY (Chưa chạy VM)[/]"
+    else:
+        st3 = "[dim yellow]PENDING (Cần hoàn thành Stage 2 trước)[/]"
     pipe_table.add_row(
         "Stage 3: Classifier",
         "76 AST Features, Logistic Regression (T4)",
@@ -310,8 +315,13 @@ def cmd_status():
         st3
     )
 
-    # Phase 4
-    st4 = "[bold green]TABLE 5 & 6 READY[/]" if (has_table5 and has_table6) else "[bold yellow]PENDING (Stage 3)[/]"
+    # Phase 4: Cần cả dữ liệu Stage 2 và mô hình Stage 3
+    if obf_pairs > 0 and (has_table5 and has_table6):
+        st4 = "[bold green]TABLE 5 & 6 READY[/]"
+    elif obf_pairs > 0 and has_weights:
+        st4 = "[bold cyan]SẴN SÀNG CHẠY[/]"
+    else:
+        st4 = "[dim yellow]PENDING (Cần hoàn thành Stage 2 & 3)[/]"
     pipe_table.add_row(
         "Stage 4: Detection",
         "Algorithm 1 AST Sim (T5) & FP-Growth (T6)",
@@ -321,7 +331,174 @@ def cmd_status():
 
     console.print(Panel(pipe_table, title="[bold]4 Core Research Phases (Li et al., CCS '19)[/]", box=box.ROUNDED, border_style="cyan"))
     console.print("[dim]➔ Gõ [bold green]tree[/] để mở Cây thư mục Output 5 tầng phân cấp chi tiết toàn bộ dataset và artifacts.[/]")
+    console.print("[dim]➔ Gõ [bold yellow]check[/] để chạy Bước kiểm tra tiền điều kiện (Pre-flight Validation) trước khi chạy thực nghiệm.[/]")
     console.print("[dim]Run [bold cyan]python cli.py[/] to enter interactive session, or [bold cyan]python cli.py --help[/] for command list.[/]\n")
+
+
+def verify_stage3_prerequisites(interactive: bool = True) -> bool:
+    """Kiểm tra xem Stage 2 đã hoàn thành trong VMware chưa trước khi chạy Stage 3."""
+    obf_dir = os.path.join(DATA_DIR, "obfuscated")
+    has_obf = os.path.isdir(obf_dir) and count_files(obf_dir) > 0
+    feat_csv = os.path.join(DATA_DIR, "features.csv")
+    has_feat = os.path.exists(feat_csv)
+
+    if not has_obf and not has_feat:
+        console.print(Panel(
+            "[bold yellow]⚠️ CẢNH BÁO TIỀN ĐIỀU KIỆN (STAGE 3 PRE-FLIGHT CHECK):[/]\n\n"
+            "Hệ thống phát hiện: [bold red]Chưa có dữ liệu giải rối từ máy ảo VMware![/]\n"
+            "  • Thư mục [cyan]data/obfuscated/[/]: [red]✘ Trống hoặc chưa nhận được từ VM[/]\n"
+            "  • File [cyan]data/features.csv[/]: [red]✘ Chưa trích xuất đặc trưng[/]\n\n"
+            "[bold white]Giải thích khoa học (Li et al., CCS '19):[/]\n"
+            "Stage 3 cần vector 76 đặc trưng AST từ các script đã giải rối trong VMware (S1-S4) để tái hiện Table 4.\n"
+            "Nếu chạy lúc này, hệ thống chỉ có thể dùng [bold yellow]Dữ liệu giả lập (Synthetic Benchmark)[/], "
+            "không phản ánh kết quả thực nghiệm thật của bạn!\n\n"
+            "[bold cyan]LỰA CHỌN THỰC THI:[/]\n"
+            "  [bold green]1 hoặc back[/]     : [Khuyên dùng] Quay lại để chạy Stage 2 trong VMware trước\n"
+            "  [bold yellow]2 hoặc test[/]     : Tiếp tục ở chế độ [italic]Kiểm thử kỹ thuật (Dry-Run / Benchmark Test)[/]",
+            title="[bold yellow]BƯỚC KIỂM TRA ĐIỀU KIỆN TIÊN QUYẾT (PRE-FLIGHT VALIDATION)[/]",
+            box=box.ROUNDED,
+            border_style="yellow"
+        ))
+        if interactive:
+            ans = Prompt.ask("\n[bold cyan]Lựa chọn của bạn (1 hoặc 2)[/]", default="1").strip().lower()
+            if ans in ["1", "back", "b", "exit", "q"]:
+                console.print("[dim green]✔ Đã hủy lệnh. Hãy gõ 'serve' (số 9) để chạy máy ảo VMware trước![/]\n")
+                return False
+            else:
+                console.print("[bold yellow]⚡ Bạn đã chọn tiếp tục ở chế độ Thử nghiệm Kỹ thuật (Benchmark Test).[/]\n")
+                return True
+        return False
+    return True
+
+
+def cmd_check():
+    """Kiểm tra điều kiện tiên quyết (Pre-Flight Verification) cho toàn bộ 4 giai đoạn nghiên cứu."""
+    render_header()
+    check_table = Table(
+        title="[bold cyan]BẢNG KIỂM TRA ĐIỀU KIỆN TIÊN QUYẾT 4 GIAI ĐOẠN (PRE-FLIGHT VALIDATION)[/]",
+        box=box.ROUNDED,
+        header_style="bold yellow",
+        expand=True
+    )
+    check_table.add_column("Giai đoạn nghiên cứu", style="bold white", width=22)
+    check_table.add_column("Yêu cầu đầu vào (Prerequisites)", style="cyan", width=32)
+    check_table.add_column("Trạng thái kiểm tra", justify="center", width=22)
+    check_table.add_column("Đánh giá & Khuyến nghị", style="dim")
+
+    # Stage 1 Checks
+    n_raw = count_files(RAW_DIR)
+    raw_zip = os.path.exists(os.path.join(DATA_DIR, "benign_raw.zip"))
+    n_clean = count_files(CLEAN_DIR)
+    n_pilot = count_files(PILOT_DIR)
+
+    if n_clean > 0 and n_pilot > 0:
+        st1_badge = "[bold green]✔ ĐẠT CHUẨN (READY)[/]"
+        st1_msg = f"Đã có {n_clean:,} script sạch & {n_pilot} pilot sẵn sàng"
+    elif n_clean > 0:
+        st1_badge = "[bold yellow]⚠ CẦN CHIA TẬP[/]"
+        st1_msg = "Đã lọc sạch nhưng chưa chia tập (Cần chạy 'split')"
+    elif n_raw > 0 or raw_zip:
+        st1_badge = "[bold yellow]⚠ CHƯA LỌC AST[/]"
+        st1_msg = "Đã có dữ liệu thô nhưng chưa lọc 6 tầng (Cần chạy 'clean')"
+    else:
+        st1_badge = "[bold red]✘ CHƯA ĐỦ DỮ LIỆU[/]"
+        st1_msg = "Chưa có dữ liệu thô (Cần chạy 'collect')"
+
+    check_table.add_row(
+        "Stage 1: Benign Data",
+        "data/splits/pilot (200 scripts)",
+        st1_badge,
+        st1_msg
+    )
+
+    # Stage 2 Checks
+    has_vm_pack = os.path.exists(os.path.join(RESULTS_DIR, "vm_pilot_package.zip"))
+    obf_dir = os.path.join(DATA_DIR, "obfuscated")
+    obf_pairs = count_files(obf_dir) if os.path.exists(obf_dir) else 0
+
+    if obf_pairs > 0:
+        st2_badge = "[bold green]✔ ĐÃ HOÀN THÀNH[/]"
+        st2_msg = f"Đã nhận {obf_pairs} file từ máy ảo VMware"
+    elif has_vm_pack:
+        st2_badge = "[bold yellow]⏳ CHỜ CHẠY TRONG VM[/]"
+        st2_msg = "Đã pack pilot zip ➔ Cần mở Webserver & chạy trong VM"
+    else:
+        st2_badge = "[bold red]✘ CHƯA ĐÓNG GÓI[/]"
+        st2_msg = "Cần chạy 'pack-vm' để đóng gói pilot cho VMware"
+
+    check_table.add_row(
+        "Stage 2: VMware Lab",
+        "vm_pilot_package.zip ➔ data/obfuscated",
+        st2_badge,
+        st2_msg
+    )
+
+    # Stage 3 Checks
+    has_table4 = os.path.exists(os.path.join(RESULTS_DIR, "table4_results.json")) or os.path.exists(os.path.join(RESULTS_DIR, "table4_results.csv"))
+    has_weights = os.path.exists(os.path.join(RESULTS_DIR, "lr_weights.json"))
+
+    if obf_pairs > 0 and (has_table4 or has_weights):
+        st3_badge = "[bold green]✔ HOÀN THÀNH THẬT[/]"
+        st3_msg = "Đã huấn luyện Table 4 trên dữ liệu giải rối thực tế"
+    elif obf_pairs == 0 and (has_table4 or has_weights):
+        st3_badge = "[bold yellow]⚠ KẾT QUẢ BENCHMARK[/]"
+        st3_msg = "Có file test cũ nhưng CHƯA chạy trên data VM thật"
+    elif obf_pairs > 0:
+        st3_badge = "[bold cyan]● SẴN SÀNG CHẠY[/]"
+        st3_msg = "Dữ liệu Stage 2 đã sẵn sàng ➔ Có thể chạy 'train' / 'all'"
+    else:
+        st3_badge = "[bold red]✘ CHƯA ĐỦ ĐIỀU KIỆN[/]"
+        st3_msg = "BỊ KHÓA: Phải hoàn thành Stage 2 trong VM trước!"
+
+    check_table.add_row(
+        "Stage 3: Classifier (T4)",
+        "data/obfuscated ➔ results/lr_weights.json",
+        st3_badge,
+        st3_msg
+    )
+
+    # Stage 4 Checks
+    has_table5 = os.path.exists(os.path.join(RESULTS_DIR, "table5_similarity.csv")) or os.path.exists(os.path.join(RESULTS_DIR, "table5_similarity.json"))
+    has_table6 = os.path.exists(os.path.join(RESULTS_DIR, "table6_rules.csv"))
+
+    if obf_pairs > 0 and has_weights and (has_table5 or has_table6):
+        st4_badge = "[bold green]✔ HOÀN THÀNH THẬT[/]"
+        st4_msg = "Đã đo độ tương đồng AST Table 5 & luật OOA Table 6"
+    elif obf_pairs > 0 and has_weights:
+        st4_badge = "[bold cyan]● SẴN SÀNG CHẠY[/]"
+        st4_msg = "Đủ dữ liệu Stage 2 & Stage 3 ➔ Có thể chạy 'detect'"
+    else:
+        st4_badge = "[bold red]✘ CHƯA ĐỦ ĐIỀU KIỆN[/]"
+        st4_msg = "BỊ KHÓA: Cần dữ liệu Stage 2 và mô hình Stage 3"
+
+    check_table.add_row(
+        "Stage 4: Attack Detector",
+        "data/obfuscated + lr_weights.json",
+        st4_badge,
+        st4_msg
+    )
+
+    console.print(Panel(check_table, box=box.ROUNDED, border_style="cyan"))
+
+    # Next action suggestion box
+    if n_pilot == 0:
+        advice = "[bold yellow]Khuyến nghị bước tiếp theo:[/] Bạn cần hoàn thành Stage 1 bằng cách gõ [bold cyan]data[/] hoặc [bold cyan]clean[/] và [bold cyan]split[/]."
+    elif not has_vm_pack:
+        advice = "[bold yellow]Khuyến nghị bước tiếp theo:[/] Gõ [bold cyan]pack-vm[/] (số 8) để đóng gói tập pilot cho máy ảo VMware."
+    elif obf_pairs == 0:
+        advice = (
+            "[bold green]Khuyến nghị bước tiếp theo (QUAN TRỌNG NHẤT):[/]\n"
+            "• Gõ [bold cyan]serve[/] (số 9) để bật Web Server trên máy thật.\n"
+            "• Mở máy ảo VMware Win10, dán lệnh 1 dòng: [bold yellow]irm http://192.168.200.1:8080/vm_run_pipeline.ps1 | iex[/]\n"
+            "• Chờ máy ảo làm rối S1-S4, giải rối C# và tự đẩy kết quả về để mở khóa Stage 3 & 4!"
+        )
+    elif not (has_table4 or has_weights):
+        advice = "[bold yellow]Khuyến nghị bước tiếp theo:[/] Dữ liệu giải rối đã có! Gõ [bold cyan]train[/] (số 10) để huấn luyện Table 4 trên Kaggle Cloud hoặc máy thật."
+    else:
+        advice = "[bold green]Khuyến nghị bước tiếp theo:[/] Gõ [bold cyan]detect[/] (số 11) để chạy Stage 4 đánh giá tương đồng AST (Table 5) và FP-Growth (Table 6)."
+
+    console.print(Panel(advice, title="[bold green]HÀNH ĐỘNG TIẾP THEO KHUYẾN NGHỊ[/]", box=box.ROUNDED, border_style="green"))
+    Prompt.ask("\n[dim]Nhấn Enter để quay lại...[/]", default="")
 
 
 def render_output_tree():
@@ -524,9 +701,14 @@ def render_output_tree():
         "table6_rules.csv": "📊 Tập luật kết hợp OOA FP-Growth Table 6",
         "last_deobfuscated.ps1": "📄 Kết quả giải mã AST của lần phân tích gần nhất"
     }
+    obf_dir_chk = os.path.join(DATA_DIR, "obfuscated")
+    has_real_obf = os.path.isdir(obf_dir_chk) and count_files(obf_dir_chk) > 0
+
     for rf in res_files:
         bname = os.path.basename(rf)
         desc = res_labels.get(bname, "Experimental Output")
+        if bname in ["table4_results.json", "table4_results.csv", "lr_weights.json"] and not has_real_obf:
+            desc = "[yellow]⚠️ Mẫu benchmark kiểm thử (Chưa có data từ máy ảo)[/]"
         size_str = f"{os.path.getsize(rf)/1024:.1f} KB" if os.path.getsize(rf) < 1024*1024 else f"{os.path.getsize(rf)/(1024*1024):.2f} MB"
         mtime_str = time.strftime("%Y-%m-%d %H:%M", time.localtime(os.path.getmtime(rf)))
         r_node.add(f"[bold cyan]{bname}[/] [dim yellow]({desc})[/] [dim magenta]({size_str})[/] [dim cyan]📅 {mtime_str}[/]")
@@ -535,7 +717,8 @@ def render_output_tree():
     kg_dir = os.path.join(RESULTS_DIR, "kaggle")
     if os.path.isdir(kg_dir):
         mtime_kg = time.strftime("%Y-%m-%d %H:%M", time.localtime(os.path.getmtime(kg_dir)))
-        kg_node = r_node.add(f"[bold cyan]☁️ kaggle/ (Output Artifacts Thu Hoạch Từ Cloud)[/] [dim cyan]📅 {mtime_kg}[/]")
+        kg_badge = "[dim yellow]⚠️ Mẫu benchmark[/]" if not has_real_obf else "[dim green]✔ Dữ liệu thật[/]"
+        kg_node = r_node.add(f"[bold cyan]☁️ kaggle/ (Output Artifacts Cloud)[/] {kg_badge} [dim cyan]📅 {mtime_kg}[/]")
         for kf in sorted(os.listdir(kg_dir)):
             k_path = os.path.join(kg_dir, kf)
             if os.path.isfile(k_path):
@@ -603,37 +786,29 @@ def cmd_config():
 
 
 def cmd_clean_results():
-    """Quản lý và dọn dẹp các phiên kết quả giải mã (results/deobfuscated) theo ngày tháng."""
+    """Quản lý và dọn dẹp các phiên kết quả giải mã và artifact thực nghiệm để chạy lại sạch sẽ."""
     render_header()
     console.print(Panel(
-        "[bold cyan]── QUẢN LÝ & XÓA KẾT QUẢ GIẢI MÃ THEO NGÀY THÁNG (RESULTS CLEANUP) ──[/]\n"
-        "Xem lịch sử các phiên giải mã theo ngày (YYYY-MM-DD), xóa phiên cũ để chạy lại sạch sẽ.",
+        "[bold cyan]── QUẢN LÝ & XÓA KẾT QUẢ THỰC NGHIỆM (RESULTS CLEANUP & RESET) ──[/]\n"
+        "Xóa các phiên giải mã cũ hoặc kết quả test tạm thời để chuẩn bị chạy lại từ đầu sạch sẽ.",
         border_style="cyan"
     ))
     deob_dir = os.path.join(RESULTS_DIR, "deobfuscated")
-    if not os.path.exists(deob_dir):
-        console.print("[dim yellow]Thư mục results/deobfuscated chưa tồn tại hoặc rỗng.[/]")
-        return
+    date_folders = [d for d in os.listdir(deob_dir) if os.path.isdir(os.path.join(deob_dir, d)) and re.match(r"^\d{4}-\d{2}-\d{2}$", d)] if os.path.exists(deob_dir) else []
+    legacy_folders = [d for d in os.listdir(deob_dir) if os.path.isdir(os.path.join(deob_dir, d)) and not re.match(r"^\d{4}-\d{2}-\d{2}$", d)] if os.path.exists(deob_dir) else []
 
-    date_folders = [d for d in os.listdir(deob_dir) if os.path.isdir(os.path.join(deob_dir, d)) and re.match(r"^\d{4}-\d{2}-\d{2}$", d)]
-    legacy_folders = [d for d in os.listdir(deob_dir) if os.path.isdir(os.path.join(deob_dir, d)) and not re.match(r"^\d{4}-\d{2}-\d{2}$", d)]
-
-    if not date_folders and not legacy_folders:
-        console.print("[dim yellow]Không có kết quả giải mã nào trong results/deobfuscated/.[/]")
-        return
-
-    table = Table(title="[bold yellow]CÁC PHIÊN KẾT QUẢ ĐÃ LƯU TRÊN ĐĨA[/]", box=box.ROUNDED)
-    table.add_column("STT", style="bold cyan", width=5)
-    table.add_column("Ngày / Phiên", style="bold white", width=20)
-    table.add_column("Số mẫu script", style="green", width=15)
-    table.add_column("Đường dẫn", style="dim")
+    table = Table(title="[bold yellow]CÁC PHIÊN KẾT QUẢ & ARTIFACTS TRÊN ĐĨA[/]", box=box.ROUNDED)
+    table.add_column("Mã / STT", style="bold cyan", width=8)
+    table.add_column("Loại kết quả", style="bold white", width=24)
+    table.add_column("Chi tiết / Kích thước", style="green", width=25)
+    table.add_column("Đường dẫn / Trạng thái", style="dim")
 
     all_targets = []
     idx = 1
     for d in sorted(date_folders, reverse=True):
         dpath = os.path.join(deob_dir, d)
         samples = [s for s in os.listdir(dpath) if os.path.isdir(os.path.join(dpath, s))]
-        table.add_row(str(idx), f"📅 {d}", f"{len(samples)} mẫu", dpath)
+        table.add_row(str(idx), f"📅 Giải mã {d}", f"{len(samples)} mẫu script", dpath)
         all_targets.append((str(idx), d, dpath))
         idx += 1
 
@@ -643,21 +818,47 @@ def cmd_clean_results():
         all_targets.append((str(idx), l, lpath))
         idx += 1
 
+    t4_json = os.path.join(RESULTS_DIR, "table4_results.json")
+    lr_w = os.path.join(RESULTS_DIR, "lr_weights.json")
+    kg_d = os.path.join(RESULTS_DIR, "kaggle")
+    has_stage3_artifacts = os.path.exists(t4_json) or os.path.exists(lr_w) or os.path.exists(kg_d)
+    if has_stage3_artifacts:
+        table.add_row("s3", "Stage 3 Artifacts", "table4, weights, kaggle/", "Kết quả huấn luyện phân loại")
+
     console.print(table)
     console.print("\n[yellow]Lựa chọn thao tác:[/]")
-    console.print("  [bold white]<STT>[/] : Xóa riêng phiên theo số thứ tự (ví dụ: gõ 1 để xóa phiên mới nhất và chạy lại)")
-    console.print("  [bold red]all[/]   : Xóa TOÀN BỘ thư mục kết quả giải mã deobfuscated")
-    console.print("  [bold green]0[/]     : Quay lại")
+    console.print("  [bold white]<STT>[/]   : Xóa riêng phiên deobfuscated theo số thứ tự (ví dụ: gõ 1)")
+    console.print("  [bold cyan]s3[/]      : Xóa các artifacts Stage 3 (table4_results.json, lr_weights.json, results/kaggle)")
+    console.print("  [bold red]all[/]     : Xóa TOÀN BỘ kết quả thực nghiệm tạm thời (Clean Slate)")
+    console.print("  [bold green]0[/]       : Quay lại")
 
     choice = Prompt.ask("\n[bold cyan]clean-results[/] [bold bright_white]❯[/]").strip().lower()
     if choice in ["0", "back", "b", "q"]:
         return
-    elif choice == "all":
-        if Confirm.ask("[bold red]Bạn có chắc chắn muốn xóa TOÀN BỘ thư mục results/deobfuscated/?[/]"):
+    elif choice in ["s3", "stage3", "t4"]:
+        if Confirm.ask("Xác nhận xóa kết quả huấn luyện Stage 3 (table4, weights, kaggle)?"):
+            for p in [t4_json, lr_w]:
+                if os.path.exists(p):
+                    try:
+                        os.remove(p)
+                    except Exception:
+                        pass
+            if os.path.exists(kg_d):
+                shutil.rmtree(kg_d, ignore_errors=True)
+            console.print("[bold green]✔ Đã xóa kết quả Stage 3 sạch sẽ! Trạng thái Stage 3 sẽ hiển thị PENDING cho tới khi có dữ liệu từ VM.[/]")
+    elif choice in ["all", "reset"]:
+        if Confirm.ask("[bold red]Xác nhận xóa TOÀN BỘ kết quả thực nghiệm tạm thời (giữ lại gói vm_pilot_package.zip)?[/]"):
             try:
-                shutil.rmtree(deob_dir, ignore_errors=True)
-                os.makedirs(deob_dir, exist_ok=True)
-                console.print("[bold green]✔ Đã xóa toàn bộ kết quả deobfuscated sạch sẽ. Bạn có thể chạy lại từ đầu![/]")
+                if os.path.exists(deob_dir):
+                    shutil.rmtree(deob_dir, ignore_errors=True)
+                    os.makedirs(deob_dir, exist_ok=True)
+                for f in ["table4_results.json", "table4_results.csv", "lr_weights.json", "last_deobfuscated.ps1", "table5_similarity.csv", "table6_rules.csv"]:
+                    fp = os.path.join(RESULTS_DIR, f)
+                    if os.path.exists(fp):
+                        os.remove(fp)
+                if os.path.exists(kg_d):
+                    shutil.rmtree(kg_d, ignore_errors=True)
+                console.print("[bold green]✔ Đã xóa toàn bộ kết quả thực nghiệm sạch sẽ (Clean Slate)! Hệ thống đã sẵn sàng cho quy trình mới.[/]")
             except Exception as e:
                 console.print(f"[bold red]✘ Lỗi khi xóa: {e}[/]")
     else:
@@ -1753,6 +1954,17 @@ def cmd_serve(port: int = 8080, directory: Optional[str] = None):
             cmd_serve_copy_plain(primary_ip, cur_port, pipeline_target)
 
         elif choice in ["1", "start", "run", "ok", "connect"]:
+            if selected_target == "vm_pilot_package.zip" and not has_zip:
+                console.print(Panel(
+                    "[bold red]✘ LỖI TIỀN ĐIỀU KIỆN (PRE-FLIGHT CHECK):[/]\n"
+                    "Tệp [bold yellow]vm_pilot_package.zip[/] chưa được đóng gói!\n"
+                    "Máy ảo sẽ gặp lỗi 404 khi tải về nếu bạn mở server lúc này.\n\n"
+                    "👉 [bold green]Cách khắc phục:[/] Bạn hãy gõ [bold cyan]pack[/] để tự động đóng gói ngay lập tức.",
+                    title="[bold red]Chưa có tệp mục tiêu[/]",
+                    border_style="red"
+                ))
+                Prompt.ask("\n[dim]Nhấn Enter để tiếp tục...[/]", default="")
+                continue
             # Bắt đầu kết nối sau khi người dùng đã nhập xong
             break
 
@@ -2119,9 +2331,13 @@ def cmd_train(subaction: Optional[str] = None):
     if subaction:
         act = subaction.lower()
         if act in ["local", "cuc-bo"]:
+            if not verify_stage3_prerequisites():
+                return
             run_local_training()
             return
         elif act == "push":
+            if not verify_stage3_prerequisites():
+                return
             manage_kaggle.push_notebook()
             return
         elif act in ["guide", "manual"]:
@@ -2131,9 +2347,13 @@ def cmd_train(subaction: Optional[str] = None):
             manage_kaggle.watch_kernel(kernel_id)
             return
         elif act in ["pull", "fetch"]:
+            if not verify_stage3_prerequisites():
+                return
             manage_kaggle.pull_results(kernel_id)
             return
         elif act in ["run-all", "all"]:
+            if not verify_stage3_prerequisites():
+                return
             manage_kaggle.run_all_workflow(kernel_id=kernel_id)
             return
 
@@ -2189,6 +2409,8 @@ def cmd_train(subaction: Optional[str] = None):
         if choice in ["0", "back", "b", "exit", "q"]:
             break
         elif choice in ["1", "push"]:
+            if not verify_stage3_prerequisites():
+                continue
             manage_kaggle.push_notebook()
             Prompt.ask("\n[dim]Nhấn Enter để tiếp tục...[/]", default="")
         elif choice in ["2", "manual", "guide-web"]:
@@ -2198,13 +2420,19 @@ def cmd_train(subaction: Optional[str] = None):
             manage_kaggle.watch_kernel(kernel_id)
             Prompt.ask("\n[dim]Nhấn Enter để tiếp tục...[/]", default="")
         elif choice in ["4", "pull", "fetch"]:
+            if not verify_stage3_prerequisites():
+                continue
             manage_kaggle.pull_results(kernel_id)
             Prompt.ask("\n[dim]Nhấn Enter để tiếp tục...[/]", default="")
         elif choice in ["5", "local", "cuc-bo"]:
+            if not verify_stage3_prerequisites():
+                continue
             run_local_training()
         elif choice in ["6", "guide", "doc"]:
             cmd_kaggle_guide()
         elif choice in ["7", "all", "run-all"]:
+            if not verify_stage3_prerequisites():
+                continue
             manage_kaggle.run_all_workflow(kernel_id=kernel_id)
             Prompt.ask("\n[dim]Nhấn Enter để tiếp tục...[/]", default="")
 
@@ -2216,13 +2444,53 @@ cmd_kaggle = cmd_train
 def cmd_detect():
     """Module for Stage 4: Algorithm 1 AST Similarity and FP-Growth Attack Detection."""
     render_header()
+    obf_dir = os.path.join(DATA_DIR, "obfuscated")
+    has_obf = os.path.isdir(obf_dir) and count_files(obf_dir) > 0
+    weights_path = os.path.join(RESULTS_DIR, "lr_weights.json")
+    has_weights = os.path.exists(weights_path)
+
     console.print(Panel(
         "[bold cyan]── PHÁT HIỆN TẤN CÔNG & ĐÁNH GIÁ (STAGE 4: TABLE 5 & 6) ──[/]\n"
         "• Algorithm 1: Đo độ tương đồng cây cú pháp trừu tượng AST (Table 5)\n"
         "• FP-Growth: Khai phá tập luật kết hợp OOA (support=0.1, confidence=0.95 - Table 6)",
         border_style="cyan"
     ))
-    console.print("[dim yellow]Giai đoạn 4 sẽ tự động chạy sau khi có dữ liệu giải rối từ Stage 2 và mô hình phân loại từ Stage 3.[/]\n")
+
+    # Pre-flight Check
+    if not has_obf or not has_weights:
+        console.print(Panel(
+            "[bold red]✘ LỖI TIỀN ĐIỀU KIỆN (STAGE 4 PRE-FLIGHT CHECK):[/]\n\n"
+            "Chưa đủ dữ liệu cần thiết để thực thi Stage 4! Chi tiết kiểm tra:\n"
+            f"  • [bold white]Stage 2 Dữ liệu giải rối (data/obfuscated)[/]: {'[bold green]✔ ĐÃ CÓ[/]' if has_obf else '[bold red]✘ CHƯA CÓ (Cần chạy trong VMware)[/]'}\n"
+            f"  • [bold white]Stage 3 Mô hình phân lớp (results/lr_weights.json)[/]: {'[bold green]✔ ĐÃ CÓ[/]' if has_weights else '[bold red]✘ CHƯA CÓ (Cần huấn luyện Stage 3)[/]'}\n\n"
+            "[bold yellow]👉 Hướng dẫn hành động:[/] Vui lòng hoàn thành Stage 2 trong máy ảo VMware và huấn luyện mô hình Stage 3 trước khi chạy Stage 4.",
+            title="[bold red]BƯỚC KIỂM TRA TIỀN ĐIỀU KIỆN CHƯA ĐẠT[/]",
+            box=box.ROUNDED,
+            border_style="red"
+        ))
+        Prompt.ask("\n[dim]Nhấn Enter để quay lại...[/]", default="")
+        return
+
+    from src.stage4_detector.ast_similarity import evaluate_batch_similarity
+    console.print("[bold green]✔ Đã thỏa mãn tiền điều kiện! Đang phân tích độ tương đồng AST Algorithm 1...[/]\n")
+    # Finding pairs
+    pairs = []
+    for root, dirs, files in os.walk(obf_dir):
+        for f in files:
+            if f.endswith("_deob.ps1"):
+                orig_name = f.replace("_deob.ps1", ".ps1")
+                orig_path = os.path.join(root, orig_name)
+                deob_path = os.path.join(root, f)
+                if os.path.exists(orig_path):
+                    pairs.append((orig_path, deob_path))
+
+    if not pairs:
+        console.print("[yellow]Chưa tìm thấy cặp script gốc và giải rối hoàn chỉnh trong data/obfuscated.[/]")
+    else:
+        out_f = os.path.join(RESULTS_DIR, "table5_similarity.json")
+        res = evaluate_batch_similarity(pairs, output_file=out_f)
+        console.print(f"[bold green]✔ Đã xuất kết quả Table 5 tại: {out_f}[/]")
+    Prompt.ask("\n[dim]Nhấn Enter để quay lại...[/]", default="")
 
 
 def find_deobfuscator_binary() -> Optional[str]:
@@ -2743,9 +3011,10 @@ def cmd_interactive():
     """Launch interactive REPL session (Antigravity / Claude Code style matching Next-Gen)."""
     render_header()
     menu_text = (
-        "[bold cyan]BƯỚC 1: THIẾT LẬP MÔI TRƯỜNG & KIỂM TRA[/]\n"
+        "[bold cyan]BƯỚC 1: THIẾT LẬP MÔI TRƯỜNG & KIỂM TRA TIỀN ĐIỀU KIỆN[/]\n"
         "  [bold yellow]1[/] hoặc [bold white]config[/]        : Cấu hình Kaggle Credentials, GitHub Token & Tham số VMware\n"
         "  [bold yellow]2[/] hoặc [bold white]status[/]        : Xem Dashboard toàn cảnh 4 giai đoạn & Git\n"
+        "  [bold yellow]check[/] hoặc [bold white]verify[/]    : [bold yellow][Pre-flight Check] Kiểm tra điều kiện tiên quyết 4 giai đoạn trước khi chạy[/]\n"
         "  [bold yellow]3[/] hoặc [bold white]git-sync[/]      : Đồng bộ an toàn mã nguồn lên GitHub (loại trừ .md & data)\n\n"
         "[bold cyan]BƯỚC 2: QUẢN LÝ DỮ LIỆU & TIỀN XỬ LÝ (STAGE 1)[/]\n"
         "  [bold yellow]4[/] hoặc [bold white]data[/]          : Trung tâm Quản lý & Reset Dữ liệu (Xóa data, Cào lại, Lọc, Chia tập)\n"
@@ -2798,6 +3067,8 @@ def cmd_interactive():
                 cmd_config()
             elif base_cmd in ["2", "status"]:
                 cmd_status()
+            elif base_cmd in ["check", "verify", "preflight", "validate", "val"]:
+                cmd_check()
             elif base_cmd in ["3", "git-sync", "sync", "push"]:
                 msg = " ".join(parts[1:]) if len(parts) > 1 else None
                 cmd_push(msg)
@@ -2854,6 +3125,9 @@ def main():
 
     # status
     subparsers.add_parser("status", help="Hiển thị Dashboard tiến độ toàn bộ 4 giai đoạn")
+
+    # check / verify
+    subparsers.add_parser("check", aliases=["verify", "preflight"], help="Kiểm tra tiền điều kiện 4 giai đoạn trước khi chạy thực nghiệm")
 
     # config
     subparsers.add_parser("config", help="Cấu hình Kaggle Credentials và VMware")
@@ -2924,6 +3198,8 @@ def main():
         cmd_interactive()
     elif args.subcommand == "status":
         cmd_status()
+    elif args.subcommand in ["check", "verify", "preflight"]:
+        cmd_check()
     elif args.subcommand == "config":
         cmd_config()
     elif args.subcommand == "push":
