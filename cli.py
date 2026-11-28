@@ -1138,7 +1138,7 @@ def cmd_interactive_command_builder(default_ip: str = "192.168.200.1", default_p
     if is_oneliner:
         console.print("\n[bold magenta]1. KHUÔN MẪU BAN ĐẦU (ONE-LINER PIPELINE):[/]")
         console.print(Panel(
-            '[bold white]iwr[/] -Uri "http://[bold yellow]<IP>[/]:[bold yellow]<PORT>[/]/[bold yellow]<FILE>[/]" -OutFile "[bold yellow]<DEST_DIR>[/]\\[bold yellow]<FILE>[/]" -UseBasicParsing;\n'
+            '[bold white]Invoke-WebRequest[/] -Uri "http://[bold yellow]<IP>[/]:[bold yellow]<PORT>[/]/[bold yellow]<FILE>[/]" -OutFile "[bold yellow]<DEST_DIR>[/]\\[bold yellow]<FILE>[/]" -UseBasicParsing;\n'
             '[bold white]Expand-Archive[/] -Path "[bold yellow]<DEST_DIR>[/]\\[bold yellow]<FILE>[/]" -DestinationPath "[bold yellow]<DEST_DIR>[/]" -Force;\n'
             '[bold white]Remove-Item[/] "[bold yellow]<DEST_DIR>[/]\\[bold yellow]<FILE>[/]"',
             border_style="dim"
@@ -1196,7 +1196,7 @@ def cmd_interactive_command_builder(default_ip: str = "192.168.200.1", default_p
     console.print("\n[bold green]🎉 XONG! TẤT CẢ CÁC VỊ TRÍ ĐÃ ĐƯỢC ĐIỀN ĐẦY ĐỦ VÀO KHUÔN LỆNH:[/]")
     if is_oneliner:
         final_cmd = (
-            f'iwr -Uri "http://{cur_ip}:{cur_port}/{cur_file}" -OutFile "{cur_dest}\\{cur_file}" -UseBasicParsing; '
+            f'Invoke-WebRequest -Uri "http://{cur_ip}:{cur_port}/{cur_file}" -OutFile "{cur_dest}\\{cur_file}" -UseBasicParsing; '
             f'Expand-Archive -Path "{cur_dest}\\{cur_file}" -DestinationPath "{cur_dest}" -Force; '
             f'Remove-Item "{cur_dest}\\{cur_file}"'
         )
@@ -1294,13 +1294,13 @@ def cmd_serve_syntax_interactive(default_ip: str = "192.168.200.1", default_port
             Prompt.ask("\n[dim]Nhấn Enter để tiếp tục...[/]", default="")
 
         elif choice == "4":
-            cmd_str = f'iwr "http://{target_ip}:{target_port}/{target_file}" -OutFile "C:\\Light-Weight\\{target_file}" -UseBasicParsing; Expand-Archive "C:\\Light-Weight\\{target_file}" -DestinationPath "C:\\Light-Weight" -Force; Remove-Item "C:\\Light-Weight\\{target_file}"'
+            cmd_str = f'Invoke-WebRequest -Uri "http://{target_ip}:{target_port}/{target_file}" -OutFile "C:\\Light-Weight\\{target_file}" -UseBasicParsing; Expand-Archive -Path "C:\\Light-Weight\\{target_file}" -DestinationPath "C:\\Light-Weight" -Force; Remove-Item "C:\\Light-Weight\\{target_file}"'
             tbl = Table(title="[bold yellow]GIẢI PHẪU CÚ PHÁP: Lệnh 1 Dòng Trọn Gói (One-Liner Pipeline)[/]", box=box.ROUNDED)
             tbl.add_column("Bước", style="bold cyan", width=8)
             tbl.add_column("Cú pháp", style="bold green", width=36)
             tbl.add_column("Ý nghĩa trong tiến trình", style="white")
 
-            tbl.add_row("1", f'iwr ... -OutFile "{target_file}"', "Tải file zip từ máy chủ Web Server về đĩa.")
+            tbl.add_row("1", f'Invoke-WebRequest ... -OutFile "{target_file}"', "Tải file zip từ máy chủ Web Server về đĩa (có thể viết tắt là 'iwr').")
             tbl.add_row("Toán tử", "; (Chấm phẩy)", "Toán tử phân tách lệnh tuần tự trong PowerShell (thực hiện lệnh sau khi lệnh trước xong).")
             tbl.add_row("2", 'Expand-Archive ... -Force', "Giải nén tệp zip bung cấu trúc thư mục ra C:\\Light-Weight.")
             tbl.add_row("3", f'Remove-Item "{target_file}"', "Tự động xóa file zip sau khi đã giải nén xong để không để lại rác trên máy ảo.")
@@ -1337,7 +1337,7 @@ def cmd_serve_guide():
 
 
 def cmd_serve(port: int = 8080, directory: Optional[str] = None):
-    """Bảng điều khiển Web Server HTTP nội bộ hỗ trợ chọn file trực quan, xem lệnh động, và hướng dẫn tham khảo."""
+    """Bảng điều khiển Web Server HTTP nội bộ hỗ trợ kiểm tra tham số, chọn file dạng list trực quan, đồng bộ câu lệnh và hướng dẫn tham khảo."""
     serve_dir = os.path.abspath(directory or RESULTS_DIR)
     if not os.path.exists(serve_dir):
         os.makedirs(serve_dir, exist_ok=True)
@@ -1371,36 +1371,122 @@ def cmd_serve(port: int = 8080, directory: Optional[str] = None):
     while True:
         render_header()
         has_zip = os.path.exists(zip_path)
+        zip_size_str = f"{os.path.getsize(zip_path)/(1024*1024):.2f} MB" if has_zip else "Chưa tồn tại"
+        sel_path = os.path.join(serve_dir, selected_target) if (selected_target and selected_target != "all") else None
+        sel_exists = os.path.exists(sel_path) if sel_path else True
 
-        # 1. Step-by-step Workflow Roadmap
-        target_name_disp = "vm_pilot_package.zip" if selected_target == "vm_pilot_package.zip" else (selected_target or "TOÀN BỘ THƯ MỤC")
-        roadmap = (
-            "[bold white]TIẾN TRÌNH TRUYỀN TẢI FILE TỪ MÁY THẬT SANG MÁY ẢO:[/]\n"
-            f"  [bold yellow]Bước 1: Chọn tệp chia sẻ[/] ➔ [bold green]{target_name_disp}[/] [dim](Bấm phím 2 để xem & đổi file)[/]\n"
-            f"  [bold yellow]Bước 2: Xem & tùy biến lệnh[/] ➔ Xem khung lệnh mẫu bên dưới hoặc bấm [bold cyan][4 / builder][/] để tập gõ\n"
-            f"  [bold yellow]Bước 3: Bật Server tải về[/] ➔ Bấm [bold green][1 / start][/] để kích hoạt kết nối cho máy ảo tải về"
-        )
-        console.print(Panel(roadmap, title="[bold cyan]── QUY TRÌNH THỰC HIỆN TỪNG BƯỚC (STEP-BY-STEP WORKFLOW) ──[/]", border_style="cyan"))
+        # -------------------------------------------------------------
+        # 1. BẢNG KIỂM TRA THAM SỐ & TRẠNG THÁI SẴN SÀNG (READINESS CHECKLIST)
+        # -------------------------------------------------------------
+        status_tbl = Table(title="[bold cyan]1. BẢNG KIỂM TRA THAM SỐ & ĐIỀU KIỆN KẾT NỐI (READINESS CHECKLIST)[/]", box=box.ROUNDED)
+        status_tbl.add_column("Tham số / Thành phần", style="bold cyan", width=22)
+        status_tbl.add_column("Giá trị hiện tại", style="bold white", width=34)
+        status_tbl.add_column("Trạng thái", width=18)
+        status_tbl.add_column("Ghi chú / Đánh giá", style="dim")
 
-        # 2. Dynamic Live Command Preview
-        if selected_target and selected_target != "all":
-            preview_cmd = f'Invoke-WebRequest -Uri "http://{primary_ip}:{cur_port}/{selected_target}" -OutFile "C:\\Light-Weight\\{selected_target}" -UseBasicParsing'
-            preview_title = f"[bold green]XEM TRƯỚC LỆNH ĐỘNG SẼ CHẠY TRONG VM (Ghép tệp: {selected_target})[/]"
+        # Tệp chia sẻ
+        if selected_target == "all":
+            status_tbl.add_row("Tệp chia sẻ mục tiêu", "Toàn bộ thư mục results/", "[bold green]✔ SẴN SÀNG[/]", "Duyệt web tải file bất kỳ")
+        elif sel_exists:
+            sz = os.path.getsize(sel_path)
+            sz_txt = f"{sz/1024:.1f} KB" if sz < 1024*1024 else f"{sz/(1024*1024):.2f} MB"
+            status_tbl.add_row("Tệp chia sẻ mục tiêu", f"{selected_target} ({sz_txt})", "[bold green]✔ SẴN SÀNG[/]", "Tệp sẵn sàng truyền tải")
         else:
-            preview_cmd = f'# Mở trình duyệt trong máy ảo truy cập: http://{primary_ip}:{cur_port}/ để duyệt & tải file bất kỳ'
-            preview_title = "[bold green]XEM TRƯỚC (Chế độ duyệt toàn bộ thư mục trên Web)[/]"
+            status_tbl.add_row("Tệp chia sẻ mục tiêu", f"{selected_target}", "[bold red]✘ THIẾU TỆP[/]", "Gõ 'pack' để đóng gói tự động")
+
+        # Gói Pilot VMware
+        if has_zip:
+            status_tbl.add_row("Gói Pilot VMware", f"vm_pilot_package.zip ({zip_size_str})", "[bold green]✔ ĐÃ TẠO[/]", "200 pilot + tool C# deobfuscator")
+        else:
+            status_tbl.add_row("Gói Pilot VMware", "vm_pilot_package.zip", "[bold yellow]▲ CHƯA TẠO[/]", "Gõ 'pack' để đóng gói ngay")
+
+        # IP Host & Port
+        status_tbl.add_row("Host Socket IP", f"{primary_ip}", "[bold green]✔ TÌM THẤY[/]", "IP mạng máy thật (Host-Only/NAT)")
+        status_tbl.add_row("Cổng Port HTTP", f"{cur_port}", "[bold green]✔ HỢP LỆ[/]", f"Lắng nghe TCP 0.0.0.0:{cur_port}")
+        status_tbl.add_row("Thư mục VM đích", "C:\\Light-Weight", "[bold green]✔ MẶC ĐỊNH[/]", "Thư mục đồng bộ hóa trong máy ảo")
+
+        console.print(status_tbl)
+
+        is_ready = sel_exists and bool(primary_ip)
+        eval_panel = (
+            "[bold green]● ĐÁNH GIÁ TỔNG THỂ:[/] [bold green]ĐỦ ĐIỀU KIỆN KẾT NỐI (READY TO SERVE)[/] "
+            "- Mọi tham số đã hoàn chỉnh, bạn có thể gõ [bold white]1[/] hoặc [bold white]start[/] để kích hoạt server!"
+            if is_ready else
+            "[bold yellow]▲ ĐÁNH GIÁ TỔNG THỂ:[/] [bold yellow]CHƯA ĐỦ ĐIỀU KIỆN KẾT NỐI[/] "
+            "- Tệp đang chọn không tồn tại trên ổ cứng. Hãy gõ [bold cyan]pack[/] để đóng gói tự động hoặc gõ phím đổi tệp bên dưới!"
+        )
+        console.print(Panel(eval_panel, border_style="green" if is_ready else "yellow"))
+
+        # -------------------------------------------------------------
+        # 2. DANH SÁCH TỆP DẠNG BẢNG TRỰC QUAN (DIRECT LIST SELECTOR)
+        # -------------------------------------------------------------
+        all_files = [f for f in sorted(os.listdir(serve_dir)) if os.path.isfile(os.path.join(serve_dir, f))]
+        file_tbl = Table(title="[bold yellow]2. DANH SÁCH TỆP KHẢ DỤNG TRONG RESULTS/ (Gõ trực tiếp mã để đổi nhanh)[/]", box=box.ROUNDED)
+        file_tbl.add_column("Phím chọn", style="bold cyan", width=12, justify="center")
+        file_tbl.add_column("Tên tệp / Mục tiêu chia sẻ", style="bold white", width=34)
+        file_tbl.add_column("Kích thước", style="dim magenta", width=14, justify="right")
+        file_tbl.add_column("Trạng thái lựa chọn", width=24)
+
+        file_key_map = {}
+        for i, fn in enumerate(all_files, 1):
+            fkey = f"f{i}"
+            fpath = os.path.join(serve_dir, fn)
+            sz = os.path.getsize(fpath)
+            sz_str = f"{sz/1024:.1f} KB" if sz < 1024*1024 else f"{sz/(1024*1024):.2f} MB"
+            is_sel = (fn == selected_target)
+            st_text = "[bold green]✔ ĐANG ĐƯỢC CHỌN[/]" if is_sel else ("📦 Gói Pilot trọn gói" if fn == "vm_pilot_package.zip" else "📄 Script / Dữ liệu")
+            file_tbl.add_row(fkey, fn, sz_str, st_text)
+            file_key_map[fkey] = fn
+
+        # Toàn bộ thư mục
+        is_all_sel = (selected_target == "all")
+        file_tbl.add_row("fa", "Chia sẻ TOÀN BỘ thư mục results/", "—", "[bold green]✔ ĐANG ĐƯỢC CHỌN[/]" if is_all_sel else "Duyệt web tự do")
+        file_key_map["fa"] = "all"
+
+        console.print(file_tbl)
+
+        # -------------------------------------------------------------
+        # 3. ĐỒNG BỘ CÂU LỆNH TRUYỀN TẢI (SYNCHRONIZED COMMAND PREVIEW)
+        # -------------------------------------------------------------
+        if selected_target and selected_target != "all":
+            if selected_target.endswith(".zip"):
+                preview_text = (
+                    f"# [CÁCH 1: KHUYÊN DÙNG - 1 DÒNG TRỌN GÓI: TẢI & BUNG NÉN VÀO C:\\Light-Weight]\n"
+                    f'Invoke-WebRequest -Uri "http://{primary_ip}:{cur_port}/{selected_target}" -OutFile "C:\\Light-Weight\\{selected_target}" -UseBasicParsing; '
+                    f'Expand-Archive -Path "C:\\Light-Weight\\{selected_target}" -DestinationPath "C:\\Light-Weight" -Force\n\n'
+                    f"# [CÁCH 2: CHỈ TẢI TỆP ZIP VỀ MÁY ẢO]\n"
+                    f'Invoke-WebRequest -Uri "http://{primary_ip}:{cur_port}/{selected_target}" -OutFile "C:\\Light-Weight\\{selected_target}" -UseBasicParsing\n\n'
+                    f"# [CÁCH 3: TẢI SIÊU TỐC QUA .NET WEBCLIENT (NÉ LỖI IE / POWERSHELL CŨ)]\n"
+                    f'(New-Object System.Net.WebClient).DownloadFile("http://{primary_ip}:{cur_port}/{selected_target}", "C:\\Light-Weight\\{selected_target}")'
+                )
+            else:
+                preview_text = (
+                    f"# [LỆNH POWERSHELL TẢI TRỰC TIẾP TỆP VÀO C:\\Light-Weight]\n"
+                    f'Invoke-WebRequest -Uri "http://{primary_ip}:{cur_port}/{selected_target}" -OutFile "C:\\Light-Weight\\{selected_target}" -UseBasicParsing'
+                )
+            preview_title = f"[bold green]3. ĐỒNG BỘ CÂU LỆNH XEM TRƯỚC SẼ CHẠY TRONG VM (Tệp: {selected_target})[/]"
+        else:
+            preview_text = (
+                f"# Mở trình duyệt web trong máy ảo truy cập để tải file bất kỳ:\n"
+                f"Start-Process \"http://{primary_ip}:{cur_port}/\""
+            )
+            preview_title = "[bold green]3. ĐỒNG BỘ CÂU LỆNH XEM TRƯỚC (Chế độ duyệt web toàn bộ thư mục)[/]"
 
         console.print(Panel(
-            Syntax(preview_cmd, "powershell", theme="monokai", line_numbers=False),
+            Syntax(preview_text, "powershell", theme="monokai", line_numbers=False),
             title=preview_title,
             border_style="green"
         ))
 
-        # 3. Action Menu
+        # -------------------------------------------------------------
+        # 4. BẢNG ĐIỀU KHIỂN & LỰA CHỌN THAO TÁC
+        # -------------------------------------------------------------
         menu_text = (
             "[bold yellow]BẢNG ĐIỀU KHIỂN & LỰA CHỌN THAO TÁC:[/]\n"
             "  [bold green]1[/] hoặc [bold green]start[/]   : [bold green]BẬT KẾT NỐI WEB SERVER (Khởi động kết nối để máy ảo tải về)[/]\n"
-            "  [bold white]2[/] hoặc [bold white]file[/]    : [bold white]Chọn tệp khác[/] [dim](Hiển thị bảng danh sách đầy đủ các tệp kèm kích thước)[/]\n"
+            "  [bold cyan]f1, f2.../fa[/]   : [bold cyan]Đổi tệp chia sẻ ngay lập tức[/] [dim](Gõ trực tiếp mã tệp từ bảng trên)[/]\n"
+            + ("  [bold yellow]pack[/]          : [bold yellow]ĐÓNG GÓI TỰ ĐỘNG gói vm_pilot_package.zip[/] [dim](Nếu đang thiếu file)[/]\n" if not has_zip else "")
+            + "  [bold white]2[/] hoặc [bold white]file[/]    : [bold white]Chọn tệp khác hoặc nạp đường dẫn file ngoài[/]\n"
             "  [bold white]3[/] hoặc [bold white]port[/]    : [bold white]Đổi cổng Port[/] [dim](Hiện tại: " + str(cur_port) + ")[/]\n"
             "  [bold cyan]4[/] hoặc [bold cyan]builder[/] : [bold cyan]Tập điền tham số vào khuôn lệnh[/] [dim](Slot Filler có gợi ý sẵn)[/]\n"
             "  [bold magenta]5[/] hoặc [bold magenta]syntax[/]  : [bold magenta]Khám phá & giải thích cú pháp[/] [dim](Bóc tách PowerShell & HTTP)[/]\n"
@@ -1408,7 +1494,7 @@ def cmd_serve(port: int = 8080, directory: Optional[str] = None):
             + (f"  [bold red]del-zip[/]        : [bold red]Xóa file {os.path.basename(zip_path)}[/] [dim](Dọn dẹp ổ đĩa)[/]\n" if has_zip else "")
             + "  [bold white]0[/]              : Quay lại menu chính"
         )
-        console.print(Panel(menu_text, title="[bold cyan]Bảng điều khiển Web Server (Trạng thái: Offline)[/]", box=box.ROUNDED, border_style="cyan"))
+        console.print(Panel(menu_text, title="[bold cyan]Bảng điều khiển Web Server (Trạng thái: Offline - Chưa mở Socket)[/]", box=box.ROUNDED, border_style="cyan"))
 
         choice = Prompt.ask("\n[bold cyan]serve[/] [bold bright_white]❯[/]", default="1").strip().lower()
 
@@ -1419,68 +1505,29 @@ def cmd_serve(port: int = 8080, directory: Optional[str] = None):
             # Bắt đầu kết nối sau khi người dùng đã nhập xong
             break
 
+        elif choice in file_key_map:
+            selected_target = file_key_map[choice]
+            console.print(f"[bold green]✔ Đã chuyển mục tiêu chia sẻ sang:[/] {selected_target}")
+            time.sleep(0.5)
+
+        elif choice == "pack":
+            cmd_pack_vm()
+            if os.path.exists(zip_path):
+                selected_target = "vm_pilot_package.zip"
+
         elif choice in ["2", "file"]:
-            # DEDICATED FILE PICKER DIALOG (Hiển thị danh sách tệp trực quan, rõ ràng)
-            render_header()
-            files = [f for f in sorted(os.listdir(serve_dir)) if os.path.isfile(os.path.join(serve_dir, f))]
-            subdirs = [d for d in sorted(os.listdir(serve_dir)) if os.path.isdir(os.path.join(serve_dir, d))]
-
-            picker_tbl = Table(title="[bold yellow]DANH SÁCH TỆP VÀ THƯ MỤC KHẢ DỤNG ĐỂ BẠN CHỌN[/]", box=box.ROUNDED)
-            picker_tbl.add_column("STT", style="bold cyan", width=6)
-            picker_tbl.add_column("Tên tệp / Thư mục", style="bold white")
-            picker_tbl.add_column("Kích thước", style="dim magenta", justify="right")
-            picker_tbl.add_column("Trạng thái", style="yellow")
-
-            picker_list = []
-            idx = 1
-            for fn in files:
-                fpath = os.path.join(serve_dir, fn)
-                sz = os.path.getsize(fpath)
-                sz_str = f"{sz/1024:.1f} KB" if sz < 1024*1024 else f"{sz/(1024*1024):.2f} MB"
-                is_sel = (fn == selected_target)
-                status = "[bold green]✔ ĐANG CHỌN[/]" if is_sel else ("📦 Gói Pilot VMware" if fn == "vm_pilot_package.zip" else "📄 Script")
-                picker_tbl.add_row(str(idx), fn, sz_str, status)
-                picker_list.append((str(idx), fn))
-                idx += 1
-
-            for dn in subdirs:
-                dpath = os.path.join(serve_dir, dn)
-                sub_cnt = len(os.listdir(dpath))
-                picker_tbl.add_row(str(idx), f"📁 {dn}/", f"{sub_cnt} mục con", "Thư mục phân cấp")
-                picker_list.append((str(idx), dn))
-                idx += 1
-
-            # Option for all
-            picker_tbl.add_row("all", "[bold green]Chia sẻ TOÀN BỘ thư mục results/[/]", "—", "Duyệt web tự do")
-            console.print(picker_tbl)
-
-            console.print("[yellow]Hướng dẫn chọn tệp:[/]")
-            console.print("  • Gõ số STT ([bold cyan]1, 2, ...[/]) để chọn tệp cụ thể.")
-            console.print("  • Gõ [bold green]all[/] để chia sẻ toàn bộ thư mục (duyệt tải file bất kỳ trên web).")
-            console.print("  • Gõ [bold cyan]custom[/] để nạp đường dẫn tệp bất kỳ ngoài máy bạn.")
-            console.print("  • Gõ [bold white]0[/] để giữ nguyên.")
-
-            sel = Prompt.ask("\n[bold cyan]chọn tệp[/] [bold bright_white]❯[/]", default="1" if picker_list else "all").strip().lower()
-            if sel in ["0", "back", "b"]:
-                pass
-            elif sel == "all":
+            c_path = Prompt.ask("Nhập đường dẫn file ngoài muốn chia sẻ (hoặc gõ 'all' để chia sẻ thư mục)", default=selected_target).strip().strip('"\'')
+            if c_path.lower() == "all":
                 selected_target = "all"
-                console.print("[bold green]✔ Đã chuyển sang chế độ: Chia sẻ toàn bộ thư mục[/]")
-            elif sel == "custom":
-                c_path = Prompt.ask("Nhập đường dẫn file tùy chọn").strip().strip('"\'')
-                if os.path.isfile(c_path):
-                    shutil.copy2(c_path, os.path.join(serve_dir, os.path.basename(c_path)))
-                    selected_target = os.path.basename(c_path)
-                    console.print(f"[bold green]✔ Đã nạp file tùy chọn:[/] {selected_target}")
-                else:
-                    console.print(f"[red]File không tồn tại: {c_path}[/]")
+            elif os.path.isfile(c_path):
+                shutil.copy2(c_path, os.path.join(serve_dir, os.path.basename(c_path)))
+                selected_target = os.path.basename(c_path)
+                console.print(f"[bold green]✔ Đã nạp file ngoài:[/] {selected_target}")
+            elif os.path.isfile(os.path.join(serve_dir, c_path)):
+                selected_target = c_path
+                console.print(f"[bold green]✔ Đã chọn:[/] {selected_target}")
             else:
-                matched = [it for it in picker_list if it[0] == sel or it[1].lower() == sel]
-                if matched:
-                    selected_target = matched[0][1]
-                    console.print(f"[bold green]✔ Đã chọn:[/] {selected_target}")
-                else:
-                    console.print(f"[yellow]Không tìm thấy STT {sel}[/]")
+                console.print(f"[yellow]Không tìm thấy file: {c_path}[/]")
 
         elif choice in ["3", "port"]:
             p_in = Prompt.ask("Nhập cổng Port muốn mở", default=str(cur_port)).strip()
@@ -1512,9 +1559,8 @@ def cmd_serve(port: int = 8080, directory: Optional[str] = None):
                 console.print("[yellow]File zip không tồn tại trên đĩa.[/]\n")
 
     # -------------------------------------------------------------
-    # GIAI ĐOẠN BẬT SERVER & HIỂN THỊ STATUS ĐANG KẾT NỐI
+    # GIAI ĐOẠN BẬT SERVER & HIỂN THỊ STATUS ĐANG KẾT NỐI (SERVER ONLINE)
     # -------------------------------------------------------------
-    # Detect local IP addresses
     detected_ips = []
     try:
         _, _, ips = socket.gethostbyname_ex(socket.gethostname())
@@ -1568,12 +1614,23 @@ def cmd_serve(port: int = 8080, directory: Optional[str] = None):
             ip_rows.append(f"  • [bold yellow]http://{ip}:{actual_port}/[/]  ({tag}) [dim](Duyệt danh sách file)[/]")
     ip_list_text = "\n".join(ip_rows)
 
+    # ĐỒNG BỘ CÂU LỆNH TẢI & GIẢI NÉN TRONG MÁY ẢO
     if selected_target and selected_target != "all":
-        ps_download_cmd = f'Invoke-WebRequest -Uri "http://{primary_ip}:{actual_port}/{selected_target}" -OutFile "C:\\Light-Weight\\{selected_target}" -UseBasicParsing'
-        ps_section = (
-            f"[bold cyan]⚡ Lệnh PowerShell tải trực tiếp trong máy ảo Win10:[/]\n"
-            f"  [bold white]{ps_download_cmd}[/]\n\n"
-        )
+        if selected_target.endswith(".zip"):
+            ps_section = (
+                f"[bold cyan]⚡ CÁCH 1: LỆNH ONE-LINER TRỌN GÓI (Tải về + Tự động giải nén vào C:\\Light-Weight):[/]\n"
+                f'  [bold white]Invoke-WebRequest -Uri "http://{primary_ip}:{actual_port}/{selected_target}" -OutFile "C:\\Light-Weight\\{selected_target}" -UseBasicParsing; '
+                f'Expand-Archive -Path "C:\\Light-Weight\\{selected_target}" -DestinationPath "C:\\Light-Weight" -Force[/]\n\n'
+                f"[bold cyan]⚡ CÁCH 2: LỆNH CHỈ TẢI TỆP ZIP VỀ MÁY ẢO:[/]\n"
+                f'  [bold white]Invoke-WebRequest -Uri "http://{primary_ip}:{actual_port}/{selected_target}" -OutFile "C:\\Light-Weight\\{selected_target}" -UseBasicParsing[/]\n\n'
+                f"[bold cyan]⚡ CÁCH 3: TẢI QUA .NET WEBCLIENT (NÉ LỖI IE / POWERSHELL CŨ):[/]\n"
+                f'  [bold white](New-Object System.Net.WebClient).DownloadFile("http://{primary_ip}:{actual_port}/{selected_target}", "C:\\Light-Weight\\{selected_target}")[/]\n\n'
+            )
+        else:
+            ps_section = (
+                f"[bold cyan]⚡ LỆNH POWERSHELL TẢI TRỰC TIẾP TRONG MÁY ẢO WIN10:[/]\n"
+                f'  [bold white]Invoke-WebRequest -Uri "http://{primary_ip}:{actual_port}/{selected_target}" -OutFile "C:\\Light-Weight\\{selected_target}" -UseBasicParsing[/]\n\n'
+            )
     else:
         ps_section = (
             f"[bold cyan]🌐 Duyệt web trong máy ảo:[/]\n"
