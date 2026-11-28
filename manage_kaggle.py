@@ -262,13 +262,19 @@ def watch_kernel(kernel_id: str = None, poll_interval: int = 15):
 
             progress.update(task, description=f"[bold cyan]Trạng thái:[/] [yellow]{status_text}[/] | Thời gian chạy: [green]{time_str}[/]")
 
+            if res.returncode != 0 and ("403" in status_text or "404" in status_text):
+                progress.update(task, description="[bold yellow]Chưa tìm thấy Kernel trên Kaggle[/]")
+                console.print(f"\n[bold yellow]⚠ Chưa tìm thấy Kernel '{kernel_id}' trên Kaggle![/]")
+                console.print("[dim]Hãy chọn 1 (push) để tải notebook lên tài khoản Kaggle của bạn trước khi theo dõi.[/]")
+                return False
+
             if "complete" in status_text.lower():
                 progress.update(task, description="[bold green]✔ Kaggle đã chạy hoàn tất (Complete)![/]")
                 console.print(f"\n[bold green]✔ Kernel kết thúc thành công sau {time_str}![/] Bạn có thể tải kết quả ngay.")
                 return True
             elif "error" in status_text.lower() or "cancel" in status_text.lower():
                 progress.update(task, description=f"[bold red]✘ Thất bại: {status_text}[/]")
-                console.print(f"\n[bold red]✘ Quá trình chạy trên Kaggle kết thúc với lỗi: {status_text}[/]")
+                console.print(f"\n[bold red]✘ Quá trình chạy trên Kaggle kết thúc với trạng thái: {status_text}[/]")
                 return False
 
             time.sleep(poll_interval)
@@ -300,6 +306,15 @@ def pull_results(kernel_id: str = None, destination: str = None) -> bool:
     if res.returncode != 0:
         err = res.stderr.strip() or res.stdout.strip() or f"Mã thoát {res.returncode}"
         console.print(f"[bold red]✘ Lỗi khi tải kết quả:[/] {err}")
+        if "403" in err or "404" in err or "forbidden" in err.lower():
+            console.print(Panel(
+                "[bold yellow]GỢI Ý KHẮC PHỤC:[/]\n"
+                f"1. Mở link Web Kaggle: [cyan link=https://www.kaggle.com/code/{kernel_id}]https://www.kaggle.com/code/{kernel_id}[/]\n"
+                "2. Kiểm tra xem notebook đã được chạy xong chưa (Trạng thái Complete).\n"
+                "3. Nếu chưa chạy, bấm nút [bold green]Run All[/] trên thanh công cụ web.\n"
+                "4. Sau khi chạy xong trên web, hãy quay lại đây và chọn lại [bold cyan]4 (pull)[/] để tải file!",
+                border_style="yellow"
+            ))
         return False
 
     if res.stdout.strip():

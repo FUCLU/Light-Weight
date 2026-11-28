@@ -1338,26 +1338,25 @@ def cmd_serve_guide():
         "• [bold green]Chiều đi (Host ➔ VM):[/] Máy thật mở socket HTTP để máy ảo tải gói dữ liệu [cyan]vm_pilot_package.zip[/] và script tự động.\n"
         "• [bold green]Chiều về (VM ➔ Host):[/] Sau khi giải rối xong, máy ảo tự nén và gửi kết quả về máy thật qua [bold yellow]POST /upload[/].\n"
         "• [bold white]Ưu điểm:[/][dim] Không cần cài driver VMware Tools, không bị lỗi clipboard hay kéo thả file giữa máy thật và máy ảo.[/]\n\n"
-        "[bold yellow]2. Quy trình thực hiện trọn gói 3 bước (Khuyên dùng):[/]\n"
-        "  [bold white]Bước 1 (Máy thật):[/] Bấm [bold green]1[/] (start) để kích hoạt Web Server lắng nghe trên máy thật.\n"
-        "  [bold white]Bước 2 (Máy ảo):[/] Mở PowerShell trong VMware Win10, dán duy nhất câu lệnh 1 dòng:\n"
+        "[bold yellow]2. Quy trình thực hiện chuẩn 3 bước:[/]\n"
+        "  [bold white]Bước 1 (Máy thật):[/] Bấm [bold green]1[/] (hoặc gõ [bold green]start[/]) để kích hoạt Web Server lắng nghe trên máy thật.\n"
+        "  [bold white]Bước 2 (Máy ảo):[/] Mở PowerShell (Run as Administrator) trong VMware Win10, dán duy nhất câu lệnh 1 dòng:\n"
         "       [bold green]irm http://192.168.200.1:8080/vm_run_pipeline.ps1 | iex[/]\n"
-        "  [bold white]Bước 3 (Tự động hoàn toàn):[/] Máy ảo sẽ tự động chạy 4 bước tuần tự:\n"
-        "       [dim]• [1/4] Tải và giải nén gói Pilot vào C:\\Light-Weight[/]\n"
-        "       [dim]• [2/4] Chạy làm rối 200 script với Invoke-Obfuscation (có thanh tiến trình ETA)[/]\n"
-        "       [dim]• [3/4] Chạy giải rối bằng PowershellDeobfuscation.exe (có thanh tiến trình ETA)[/]\n"
-        "       [dim]• [4/4] Nén và tự động đẩy file kết quả về máy thật qua POST /upload[/]\n"
-        "  [bold white]Bước 4 (Thu hoạch):[/] Máy thật tự động bung nén vào thư mục [bold cyan]data/obfuscated[/]! Xong giai đoạn 2.\n\n"
-        "[bold yellow]3. Xử lý sự cố thường gặp (Troubleshooting):[/]\n"
+        "  [bold white]Bước 3 (Tự động hoàn toàn & Nhận kết quả):[/]\n"
+        "       • Máy ảo tự động thực thi 4 khâu: [Tải gói] ➔ [Làm rối S1-S3] ➔ [Giải rối C#] ➔ [Tự gửi kết quả về].\n"
+        "       • Máy thật tự động nhận file và tự giải nén vào thư mục [bold cyan]data/obfuscated[/]!\n\n"
+        "[bold yellow]3. Kết thúc Stage 2 & Trở về Menu chính:[/]\n"
+        "• Sau khi máy thật báo nhận và bung nén file kết quả thành công, nhấn [bold green]Enter[/] trên máy thật để dừng Web Server.\n"
+        "• Gõ [bold cyan]0[/] (hoặc [bold cyan]back[/]) để quay lại [bold white]Menu chính của CLI[/] và xem bảng trợ giúp ([bold yellow]help[/]).\n"
+        "• Tại Menu chính, bạn có thể kiểm tra dữ liệu vừa thu được, đối chiếu các bước, rồi mới chủ động quyết định bước tiếp theo!\n\n"
+        "[bold yellow]4. Xử lý sự cố thường gặp (Troubleshooting):[/]\n"
         "• [bold white]Máy ảo không kết nối được tới Web Server?[/]\n"
         "  - Kiểm tra card mạng máy ảo: Chuyển sang chế độ [bold cyan]NAT[/] (dải IP máy thật là [bold cyan]192.168.200.1[/]).\n"
         "  - Thử mở trình duyệt trong VM và gõ: [cyan]http://192.168.200.1:8080[/] xem có mở được danh sách file không.\n"
         "• [bold white]Windows Defender trong máy ảo tự xóa file?[/]\n"
         "  - Vào [italic]Windows Security ➔ Virus & threat protection ➔ Manage settings ➔ Tắt Real-time protection[/].\n"
         "• [bold white]Muốn chạy thủ công từng bước để quan sát?[/]\n"
-        "  - Tại menu Web Server, gõ [bold green]copy[/] để lấy đầy đủ lệnh 4 bước thủ công dạng text thuần không viền.\n\n"
-        "[bold yellow]4. Bước tiếp theo sau khi có kết quả giải rối:[/]\n"
-        "• Quay lại menu chính của CLI, chọn [bold yellow]10 (kaggle)[/] để đẩy notebook và huấn luyện mô hình phân loại trên Cloud!"
+        "  - Tại menu Web Server, gõ [bold green]copy[/] để lấy đầy đủ lệnh 4 bước thủ công dạng text thuần không viền."
     )
     console.print(Panel(guide_text, title="[bold cyan]Hướng dẫn Quy trình 2 Chiều & Xử lý sự cố từ A-Z[/]", box=box.ROUNDED, border_style="cyan"))
     Prompt.ask("\n[dim]Nhấn Enter để quay lại bảng điều khiển Web Server...[/]", default="")
@@ -1979,50 +1978,6 @@ def cmd_cleanup():
         console.print("[bold green]✔ Đã dọn dẹp xong! Ổ đĩa của bạn đã được giải phóng hoàn toàn.[/]")
 
 
-def cmd_kaggle_syntax():
-    """Bóc tách cú pháp, tham số và mục đích của từng câu lệnh trong quy trình Kaggle Cloud."""
-    render_header()
-    console.print(Panel(
-        "[bold cyan]── BẢNG TRA CỨU CÚ PHÁP & MỤC ĐÍCH CÁC CÂU LỆNH KAGGLE CLOUD ─────[/]\n"
-        "Bóc tách chi tiết từng câu lệnh, ý nghĩa tham số, đầu vào và kết quả đầu ra trên Cloud.",
-        border_style="cyan"
-    ))
-
-    tbl = Table(box=box.ROUNDED, show_header=True, header_style="bold yellow", pad_edge=False)
-    tbl.add_column("Bước / Lệnh", style="bold cyan", width=18)
-    tbl.add_column("Cú pháp thực thi đầy đủ", style="bold white", width=36)
-    tbl.add_column("Mục đích thực hiện", style="bold green", width=34)
-    tbl.add_column("Đầu vào / Đầu ra tương ứng", style="dim magenta")
-
-    tbl.add_row(
-        "1. Đẩy Notebook\n[dim](kernels push)[/]",
-        "kaggle kernels push -p notebooks\n[dim]hoặc: python manage_kaggle.py push[/]",
-        "Tải file mã nguồn Notebook (.ipynb) và metadata cấu hình GPU/Internet lên tài khoản Kaggle của bạn.",
-        "• Vào: notebooks/kaggle_classifier.ipynb\n• Ra: Kernel mới trên Kaggle Cloud"
-    )
-    tbl.add_row(
-        "2. Khởi động chạy\n[dim](Manual Start)[/]",
-        "Mở link trên trình duyệt Web:\n[bold yellow]https://www.kaggle.com/code/...[/]\n➔ Nhấp nút [bold green]Run All[/]",
-        "Cấp phát GPU/CPU trên Cloud của Google để chạy huấn luyện 5-fold GroupKFold theo Repo (chống rò rỉ dữ liệu).",
-        "• Vào: 76 AST features / Dataset\n• Ra: table4_results.json, lr_weights.json"
-    )
-    tbl.add_row(
-        "3. Theo dõi tiến độ\n[dim](kernels status)[/]",
-        "kaggle kernels status luhngfuc/lightweight-classifier\n[dim]hoặc: python manage_kaggle.py watch[/]",
-        "Truy vấn liên tục trạng thái thực thi của kernel (queued ➔ running ➔ complete) theo thời gian thực.",
-        "• Vào: Kernel ID\n• Ra: Trạng thái & Thời gian chạy (giây/phút)"
-    )
-    tbl.add_row(
-        "4. Kéo kết quả về\n[dim](kernels output)[/]",
-        "kaggle kernels output luhngfuc/lightweight-classifier -p results/kaggle\n[dim]hoặc: python manage_kaggle.py pull[/]",
-        "Tải toàn bộ file kết quả đánh giá (Table 4) và trọng số mô hình đã huấn luyện về máy thật, tự động giải nén.",
-        "• Vào: Output artifacts trên Kaggle\n• Ra: results/table4_results.json & lr_weights.json"
-    )
-
-    console.print(tbl)
-    Prompt.ask("\n[dim]Nhấn Enter để quay lại bảng điều khiển Kaggle...[/]", default="")
-
-
 def cmd_kaggle_guide():
     """Hiển thị tài liệu cẩm nang từ A-Z về quy trình phối hợp Kaggle Cloud."""
     render_header()
@@ -2109,9 +2064,6 @@ def cmd_train(subaction: Optional[str] = None):
         elif act in ["pull", "fetch"]:
             manage_kaggle.pull_results(kernel_id)
             return
-        elif act in ["syntax", "cú-pháp"]:
-            cmd_kaggle_syntax()
-            return
         elif act in ["run-all", "all"]:
             if manage_kaggle.push_notebook():
                 manage_kaggle.watch_kernel(kernel_id)
@@ -2156,14 +2108,13 @@ def cmd_train(subaction: Optional[str] = None):
         action_tbl.add_row("3 hoặc watch", "Theo dõi Kernel (Watch)", "Xem tiến độ và trạng thái thực thi trực tiếp trên Kaggle (Live)")
         action_tbl.add_row("4 hoặc pull", "Kéo kết quả (Pull / Fetch)", "Tự động tải bảng Table 4 và trọng số lr_weights.json về máy thật")
         action_tbl.add_row("5 hoặc local", "Huấn luyện cục bộ", "Chạy huấn luyện Logistic Regression trên máy thật (nếu có features.csv)")
-        action_tbl.add_row("6 hoặc syntax", "Cú pháp & Mục đích lệnh", "Bóc tách chi tiết từng tham số và ý nghĩa của các lệnh Kaggle")
-        action_tbl.add_row("7 hoặc guide", "Cẩm nang từ A-Z", "Toàn bộ kiến thức, lý thuyết và cách xử lý sự cố Stage 3")
-        action_tbl.add_row("8 hoặc all", "Chạy trọn gói (Push ➔ Pull)", "Tự động đẩy, chờ theo dõi và kéo kết quả khi hoàn tất")
+        action_tbl.add_row("6 hoặc guide", "Cẩm nang từ A-Z", "Toàn bộ kiến thức, lý thuyết và cách xử lý sự cố Stage 3")
+        action_tbl.add_row("7 hoặc all", "Chạy trọn gói (Push ➔ Pull)", "Tự động đẩy, chờ theo dõi và kéo kết quả khi hoàn tất")
         action_tbl.add_row("0 hoặc back", "Quay lại", "Trở về menu chính của CLI")
 
         console.print(action_tbl)
 
-        choice = Prompt.ask("\n[bold cyan]Lựa chọn thao tác (0-8 hoặc gõ tên lệnh)[/]", default="2").strip().lower()
+        choice = Prompt.ask("\n[bold cyan]Lựa chọn thao tác (0-7 hoặc gõ tên lệnh)[/]", default="2").strip().lower()
         if choice in ["0", "back", "b", "exit", "q"]:
             break
         elif choice in ["1", "push"]:
@@ -2180,11 +2131,9 @@ def cmd_train(subaction: Optional[str] = None):
             Prompt.ask("\n[dim]Nhấn Enter để tiếp tục...[/]", default="")
         elif choice in ["5", "local", "cuc-bo"]:
             run_local_training()
-        elif choice in ["6", "syntax", "cú-pháp"]:
-            cmd_kaggle_syntax()
-        elif choice in ["7", "guide", "doc"]:
+        elif choice in ["6", "guide", "doc"]:
             cmd_kaggle_guide()
-        elif choice in ["8", "all", "run-all"]:
+        elif choice in ["7", "all", "run-all"]:
             if manage_kaggle.push_notebook():
                 manage_kaggle.watch_kernel(kernel_id)
                 manage_kaggle.pull_results(kernel_id)
