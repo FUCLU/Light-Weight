@@ -1060,6 +1060,117 @@ def cmd_pack_vm():
         cmd_serve()
 
 
+def cmd_serve_syntax_interactive(default_ip: str = "192.168.200.1", default_port: int = 8080, default_file: str = "vm_pilot_package.zip"):
+    """Interactive Syntax Explorer specifically for Web Server transfer commands."""
+    render_header()
+    target_ip = default_ip
+    target_port = default_port
+    target_file = default_file or "vm_pilot_package.zip"
+
+    while True:
+        menu_text = (
+            f"[bold cyan]── KHÁM PHÁ TƯƠNG TÁC CÚ PHÁP TẢI FILE (POWERSHELL & HTTP) ──────[/]\n"
+            f"[dim]Cấu hình mẫu hiện tại:[/] IP=[yellow]{target_ip}[/] | Port=[yellow]{target_port}[/] | File=[yellow]{target_file}[/]\n\n"
+            f"  [bold yellow]1[/] : [bold white]Invoke-WebRequest[/] (Cú pháp Cmdlet chuẩn của PowerShell 5.1 & Core)\n"
+            f"  [bold yellow]2[/] : [bold white]Expand-Archive[/] (Cú pháp giải nén tự động cấu trúc thư mục)\n"
+            f"  [bold yellow]3[/] : [bold white]System.Net.WebClient[/] (Cú pháp đối tượng .NET / Download Cradle)\n"
+            f"  [bold yellow]4[/] : [bold white]Lệnh 1 dòng trọn gói[/] (One-Liner: Tải ➔ Giải nén ➔ Tự xóa zip)\n"
+            f"  [bold yellow]5[/] : [bold green]Bộ tạo lệnh tùy biến tương tác[/] (Tự đổi IP/Port/Thư mục để xem lệnh đổi theo)\n"
+            f"  [bold yellow]0[/] : [dim]Quay lại Web Server[/]"
+        )
+        console.print(Panel(menu_text, title="[bold cyan]Transfer Syntax Interactive Explorer[/]", box=box.ROUNDED, border_style="cyan"))
+
+        choice = Prompt.ask("\n[bold cyan]syntax[/] [bold bright_white]❯[/]", default="1").strip()
+        if choice in ["0", "back", "b", "q"]:
+            break
+
+        elif choice == "1":
+            cmd_str = f'Invoke-WebRequest -Uri "http://{target_ip}:{target_port}/{target_file}" -OutFile "C:\\Light-Weight\\{target_file}" -UseBasicParsing'
+            tbl = Table(title="[bold yellow]GIẢI PHẪU CÚ PHÁP: Invoke-WebRequest[/]", box=box.ROUNDED)
+            tbl.add_column("Thành phần cú pháp", style="bold cyan", width=22)
+            tbl.add_column("Giá trị mẫu", style="bold green", width=30)
+            tbl.add_column("Giải thích ngữ nghĩa & Cơ chế", style="white")
+
+            tbl.add_row("Cmdlet chính", "Invoke-WebRequest", "Lệnh tích hợp sẵn của PowerShell gửi HTTP GET request lên máy chủ Web Server. Viết tắt là 'iwr' hoặc 'curl'.")
+            tbl.add_row("-Uri", f'"http://{target_ip}:{target_port}/{target_file}"', "Uniform Resource Identifier. Gồm giao thức 'http://', IP máy host, port dịch vụ, và tên tài nguyên.")
+            tbl.add_row("-OutFile", f'"C:\\Light-Weight\\{target_file}"', "Chỉ thị ghi trực tiếp luồng byte nhị phân tải về vào tệp tin trên ổ cứng của máy ảo Windows.")
+            tbl.add_row("-UseBasicParsing", "-UseBasicParsing", "RẤT QUAN TRỌNG: Ngăn PowerShell 5.1 gọi DOM của trình duyệt Internet Explorer (tránh lỗi khi IE chưa mở lần đầu).")
+
+            console.print(Panel(Syntax(cmd_str, "powershell", theme="monokai", line_numbers=False), title="[bold green]Câu lệnh hoàn chỉnh (Copy chạy trong máy ảo)[/]", border_style="green"))
+            console.print(tbl)
+            Prompt.ask("\n[dim]Nhấn Enter để tiếp tục...[/]", default="")
+
+        elif choice == "2":
+            cmd_str = f'Expand-Archive -Path "C:\\Light-Weight\\{target_file}" -DestinationPath "C:\\Light-Weight" -Force'
+            tbl = Table(title="[bold yellow]GIẢI PHẪU CÚ PHÁP: Expand-Archive[/]", box=box.ROUNDED)
+            tbl.add_column("Thành phần cú pháp", style="bold cyan", width=22)
+            tbl.add_column("Giá trị mẫu", style="bold green", width=30)
+            tbl.add_column("Giải thích ngữ nghĩa & Cơ chế", style="white")
+
+            tbl.add_row("Cmdlet chính", "Expand-Archive", "Giải nén tệp zip bằng thư viện System.IO.Compression. Tái lập nguyên vẹn các thư mục con (data/, tools/, vm_scripts/).")
+            tbl.add_row("-Path", f'"C:\\Light-Weight\\{target_file}"', "Đường dẫn tuyệt đối đến tệp zip vừa tải về.")
+            tbl.add_row("-DestinationPath", '"C:\\Light-Weight"', "Thư mục đích nơi các file giải nén sẽ được đặt vào.")
+            tbl.add_row("-Force", "-Force", "Bỏ qua xác nhận ghi đè nếu các tệp cũ đã tồn tại từ trước.")
+
+            console.print(Panel(Syntax(cmd_str, "powershell", theme="monokai", line_numbers=False), title="[bold green]Câu lệnh hoàn chỉnh[/]", border_style="green"))
+            console.print(tbl)
+            Prompt.ask("\n[dim]Nhấn Enter để tiếp tục...[/]", default="")
+
+        elif choice == "3":
+            cmd_str = f'(New-Object System.Net.WebClient).DownloadFile("http://{target_ip}:{target_port}/{target_file}", "C:\\Light-Weight\\{target_file}")'
+            tbl = Table(title="[bold yellow]GIẢI PHẪU CÚ PHÁP: System.Net.WebClient (Kỹ thuật Red Team)[/]", box=box.ROUNDED)
+            tbl.add_column("Thành phần cú pháp", style="bold cyan", width=24)
+            tbl.add_column("Giá trị mẫu", style="bold green", width=28)
+            tbl.add_column("Giải thích ngữ nghĩa & Cơ chế", style="white")
+
+            tbl.add_row("New-Object", "New-Object", "Khởi tạo một thực thể đối tượng .NET CLR trực tiếp trong bộ nhớ tiến trình PowerShell.")
+            tbl.add_row("System.Net.WebClient", "System.Net.WebClient", "Lớp mạng nền tảng .NET chuyên xử lý HTTP request siêu nhẹ, không phụ thuộc vào cmdlet hay IE.")
+            tbl.add_row(".DownloadFile(url, dest)", 'DownloadFile(...)', "Phương thức đồng bộ (Synchronous) nhận URL nguồn và ghi byte trực tiếp ra file đích.")
+            tbl.add_row("Góc nhìn Obfuscation", "Download Cradle", "Kẻ tấn công rất thích cú pháp này vì dễ làm rối (ví dụ: băm chuỗi 'Net.'+'WebClient') để né Antivirus/YARA.")
+
+            console.print(Panel(Syntax(cmd_str, "powershell", theme="monokai", line_numbers=False), title="[bold green]Câu lệnh hoàn chỉnh[/]", border_style="green"))
+            console.print(tbl)
+            Prompt.ask("\n[dim]Nhấn Enter để tiếp tục...[/]", default="")
+
+        elif choice == "4":
+            cmd_str = f'iwr "http://{target_ip}:{target_port}/{target_file}" -OutFile "C:\\Light-Weight\\{target_file}" -UseBasicParsing; Expand-Archive "C:\\Light-Weight\\{target_file}" -DestinationPath "C:\\Light-Weight" -Force; Remove-Item "C:\\Light-Weight\\{target_file}"'
+            tbl = Table(title="[bold yellow]GIẢI PHẪU CÚ PHÁP: Lệnh 1 Dòng Trọn Gói (One-Liner Pipeline)[/]", box=box.ROUNDED)
+            tbl.add_column("Bước", style="bold cyan", width=8)
+            tbl.add_column("Cú pháp", style="bold green", width=36)
+            tbl.add_column("Ý nghĩa trong tiến trình", style="white")
+
+            tbl.add_row("1", f'iwr ... -OutFile "{target_file}"', "Tải file zip từ máy chủ Web Server về đĩa.")
+            tbl.add_row("Toán tử", "; (Chấm phẩy)", "Toán tử phân tách lệnh tuần tự trong PowerShell (thực hiện lệnh sau khi lệnh trước xong).")
+            tbl.add_row("2", 'Expand-Archive ... -Force', "Giải nén tệp zip bung cấu trúc thư mục ra C:\\Light-Weight.")
+            tbl.add_row("3", f'Remove-Item "{target_file}"', "Tự động xóa file zip sau khi đã giải nén xong để không để lại rác trên máy ảo.")
+
+            console.print(Panel(Syntax(cmd_str, "powershell", theme="monokai", line_numbers=False), title="[bold green]Chỉ cần dán duy nhất 1 dòng này vào PowerShell máy ảo là xong 100%![/]", border_style="green"))
+            console.print(tbl)
+            Prompt.ask("\n[dim]Nhấn Enter để tiếp tục...[/]", default="")
+
+        elif choice == "5":
+            console.print("[bold cyan]── TÙY BIẾN THAM SỐ ĐỂ SINH LỆNH TRỰC QUAN ──[/]")
+            c_ip = Prompt.ask("Nhập IP máy thật (Host IP)", default=target_ip)
+            c_port = Prompt.ask("Nhập Port Web Server", default=str(target_port))
+            c_file = Prompt.ask("Nhập tên file", default=target_file)
+            c_dest = Prompt.ask("Nhập thư mục đích trong máy ảo", default="C:\\Light-Weight")
+
+            target_ip = c_ip.strip()
+            try:
+                target_port = int(c_port.strip())
+            except ValueError:
+                pass
+            target_file = c_file.strip()
+
+            custom_cmd = f'iwr -Uri "http://{target_ip}:{target_port}/{target_file}" -OutFile "{c_dest}\\{target_file}" -UseBasicParsing; Expand-Archive "{c_dest}\\{target_file}" -DestinationPath "{c_dest}" -Force'
+            console.print(Panel(
+                Syntax(custom_cmd, "powershell", theme="monokai", line_numbers=False),
+                title="[bold green]Lệnh PowerShell tùy biến được sinh tự động[/]",
+                border_style="green"
+            ))
+            Prompt.ask("\n[dim]Nhấn Enter để tiếp tục...[/]", default="")
+
+
 def cmd_serve(port: int = 8080, directory: Optional[str] = None):
     """Khởi động Web Server HTTP nội bộ để chia sẻ file sang máy ảo VMware hoặc quản lý/xóa file zip."""
     render_header()
@@ -1113,6 +1224,7 @@ def cmd_serve(port: int = 8080, directory: Optional[str] = None):
     console.print("\n[yellow]Lựa chọn thao tác:[/]")
     console.print("  [bold white]<STT>[/]   : Chọn file cụ thể để lấy link tải nhanh (ví dụ: gõ 1)")
     console.print("  [bold green]all[/]     : Mở Server chia sẻ TOÀN BỘ thư mục (duyệt & tải file bất kỳ trên web)")
+    console.print("  [bold magenta]syntax[/]  : [bold magenta]Khám phá & Giải thích tương tác cú pháp tải file (PowerShell & HTTP)[/]")
     if has_zip:
         console.print("  [bold red]del-zip[/] : [bold red]Xóa file vm_pilot_package.zip để dọn dẹp ổ đĩa[/]")
     console.print("  [bold white]0[/]       : Quay lại menu chính")
@@ -1121,6 +1233,9 @@ def cmd_serve(port: int = 8080, directory: Optional[str] = None):
 
     if choice in ["0", "back", "b", "q"]:
         return
+    elif choice in ["syntax", "cú pháp", "cu-phap", "explain", "edu"]:
+        cmd_serve_syntax_interactive(default_file="vm_pilot_package.zip")
+        return cmd_serve(port, directory)
     elif choice in ["del-zip", "del", "delete", "rm"]:
         if has_zip:
             if Confirm.ask(f"[bold red]Bạn có chắc chắn muốn xóa file {zip_path} không?[/]", default=True):
@@ -1915,8 +2030,11 @@ def cmd_interactive():
             elif base_cmd in ["8", "pack-vm", "pack_vm", "pilot-vm", "pilot"]:
                 cmd_pack_vm()
             elif base_cmd in ["9", "serve", "server", "http", "share"]:
-                port = int(parts[1]) if len(parts) > 1 and parts[1].isdigit() else 8080
-                cmd_serve(port)
+                if len(parts) > 1 and parts[1] in ["syntax", "explain", "edu", "cu-phap"]:
+                    cmd_serve_syntax_interactive()
+                else:
+                    port = int(parts[1]) if len(parts) > 1 and parts[1].isdigit() else 8080
+                    cmd_serve(port)
             elif base_cmd in ["10", "train"]:
                 cmd_train()
             elif base_cmd in ["11", "detect", "eval"]:
@@ -2006,6 +2124,7 @@ def main():
     # serve / share
     srv_p = subparsers.add_parser("serve", aliases=["server", "http", "share"], help="Mở Web Server nội bộ chia sẻ gói vm_pilot_package.zip cho VMware")
     srv_p.add_argument("-p", "--port", type=int, default=8080, help="Cổng lắng nghe HTTP (mặc định: 8080)")
+    srv_p.add_argument("--syntax", action="store_true", help="Mở giao diện giải thích tương tác cú pháp lệnh tải file")
 
     args = parser.parse_args()
 
@@ -2032,7 +2151,10 @@ def main():
     elif args.subcommand == "pack-vm":
         cmd_pack_vm()
     elif args.subcommand in ["serve", "server", "http", "share"]:
-        cmd_serve(args.port)
+        if getattr(args, "syntax", False):
+            cmd_serve_syntax_interactive()
+        else:
+            cmd_serve(args.port)
     elif args.subcommand == "cleanup":
         cmd_cleanup()
     elif args.subcommand == "train":
