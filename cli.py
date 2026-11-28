@@ -423,6 +423,7 @@ def render_output_tree():
             ("s1_token", "🔴", "S1 Token-Level (Backticks, Concat, Case)"),
             ("s2_encoding", "🟠", "S2 Encoding (-f, [char] Array)"),
             ("s3_launcher", "🟡", "S3 Launcher (Environment Slicing gV)"),
+            ("s4_multilayer", "🟣", "S4 Multi-Layer / Hex Encoding (-Hex, -NoNewLines)"),
             ("deobfuscated", "🟢", "C# PowershellDeobfuscation.exe Output")
         ]:
             sub_p = os.path.join(obf_dir, sub)
@@ -964,9 +965,14 @@ foreach ($f in $files) {
         $s3 = Out-ObfuscatedStringCommand -ScriptPath $f.FullName -Launcher Rnd -NoNewLines
         Set-Content -Path (Join-Path $outSub "S3_launcher.ps1") -Value $s3 -Encoding UTF8
     } catch { }
+
+    try {
+        $s4 = Out-ObfuscatedStringCommand -ScriptPath $f.FullName -Hex -NoNewLines
+        Set-Content -Path (Join-Path $outSub "S4_multilayer.ps1") -Value $s4 -Encoding UTF8
+    } catch { }
 }
 
-Write-Host "Hoàn tất làm rối tập Pilot!" -ForegroundColor Green
+Write-Host "Hoàn tất làm rối tập Pilot (S1-S4)!" -ForegroundColor Green
 """
         try:
             with open(obf_ps1, "w", encoding="utf-8") as fp:
@@ -982,7 +988,7 @@ param(
     [string]$TargetDir = "C:\\Light-Weight\\data\\obfuscated"
 )
 
-$obfFiles = Get-ChildItem -Path $TargetDir -Recurse -Filter "S*.ps1"
+$obfFiles = Get-ChildItem -Path $TargetDir -Recurse -Filter "S*.ps1" | Where-Object { $_.Name -notlike "*_deob.ps1" }
 $total = $obfFiles.Count
 $idx = 0
 
@@ -1383,7 +1389,7 @@ def cmd_serve_guide():
         "  [bold white]Bước 2 (Máy ảo):[/] Mở PowerShell (Run as Administrator) trong VMware Win10, dán duy nhất câu lệnh 1 dòng:\n"
         "       [bold green]irm http://192.168.200.1:8080/vm_run_pipeline.ps1 | iex[/]\n"
         "  [bold white]Bước 3 (Tự động hoàn toàn & Nhận kết quả):[/]\n"
-        "       • Máy ảo tự động thực thi 4 khâu: [Tải gói] ➔ [Làm rối S1-S3] ➔ [Giải rối C#] ➔ [Tự gửi kết quả về].\n"
+        "       • Máy ảo tự động thực thi 4 khâu: [Tải gói] ➔ [Làm rối S1-S4] ➔ [Giải rối C#] ➔ [Tự gửi kết quả về].\n"
         "       • Máy thật tự động nhận file và tự giải nén vào thư mục [bold cyan]data/obfuscated[/]!\n\n"
         "[bold yellow]3. Kết thúc Stage 2 & Trở về Menu chính:[/]\n"
         "• Sau khi máy thật báo nhận và bung nén file kết quả thành công, nhấn [bold green]Enter[/] trên máy thật để dừng Web Server.\n"
@@ -1411,6 +1417,7 @@ def render_vm_upload_tree():
         ("s1_token", "🔴", "S1: Token-Level Obfuscation (Backticks, Concat, Case)"),
         ("s2_encoding", "🟠", "S2: Encoding Obfuscation (-f, [char] Array)"),
         ("s3_launcher", "🟡", "S3: Launcher & Dynamic Resolution (gV)"),
+        ("s4_multilayer", "🟣", "S4: Multi-Layer / Hex Encoding (-Hex, -NoNewLines)"),
         ("deobfuscated", "🟢", "C# PowershellDeobfuscation.exe Output")
     ]:
         sub_p = os.path.join(obf_dir, sub)
@@ -1476,7 +1483,7 @@ def generate_vm_pipeline_script(ip: str, port: int, target_file: str = "vm_pilot
     script_path = os.path.join(RESULTS_DIR, "vm_run_pipeline.ps1")
     content = f"""# ==============================================================
 # KỊCH BẢN TỰ ĐỘNG CHẠY TRỌN GÓI TRONG VMWARE WIN10 (CCS '19)
-# Tự động: Tải -> Làm rối S1-S3 -> Giải rối C# -> Đẩy ngược về Host
+# Tự động: Tải -> Làm rối S1-S4 -> Giải rối C# -> Đẩy ngược về Host
 # ==============================================================
 $ErrorActionPreference = "Continue"
 
@@ -1495,8 +1502,8 @@ if ("{target_file}".EndsWith(".zip")) {{
     Write-Host "✔ Da giai nen thanh cong vao C:\\Light-Weight" -ForegroundColor Green
 }}
 
-# [2/4] CHẠY LÀM RỐI VỚI INVOKE-OBFUSCATION (S1 Token, S2 Encoding, S3 Launcher)
-Write-Host "`n>>> [2/4] Dang chay lam roi 200 script voi Invoke-Obfuscation (S1-S3)..." -ForegroundColor Yellow
+# [2/4] CHẠY LÀM RỐI VỚI INVOKE-OBFUSCATION (S1 Token, S2 Encoding, S3 Launcher, S4 Hex)
+Write-Host "`n>>> [2/4] Dang chay lam roi 200 script voi Invoke-Obfuscation (S1-S4)..." -ForegroundColor Yellow
 cd C:\\Light-Weight
 powershell -ExecutionPolicy Bypass -File vm_scripts\\obfuscate.ps1
 
@@ -1548,7 +1555,7 @@ def cmd_serve_copy_plain(ip: str, port: int, target_file: str = "vm_pilot_packag
 
     full_plain_text = f"""# ==============================================================================
 # CÁCH 1: LỆNH 1 DÒNG TỰ ĐỘNG CHẠY TẤT CẢ (KHUYÊN DÙNG - SIÊU TỐC & TỰ ĐẨY VỀ MÁY)
-# Tự động: Tải -> Làm rối S1-S3 -> Giải rối C# -> Tự đẩy kết quả về Máy Thật qua Webserver
+# Tự động: Tải -> Làm rối S1-S4 -> Giải rối C# -> Tự đẩy kết quả về Máy Thật qua Webserver
 # ==============================================================================
 {oneliner_cmd}
 
@@ -1558,7 +1565,7 @@ def cmd_serve_copy_plain(ip: str, port: int, target_file: str = "vm_pilot_packag
 # [1/4] Tải và giải nén gói Pilot vào C:\\Light-Weight:
 {step1_cmd}
 
-# [2/4] Chạy làm rối 200 script với Invoke-Obfuscation (S1-S3):
+# [2/4] Chạy làm rối 200 script với Invoke-Obfuscation (S1-S4):
 {step2_cmd}
 
 # [3/4] Chạy giải rối AST bằng bộ C# PowershellDeobfuscation.exe:

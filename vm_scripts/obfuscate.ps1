@@ -13,8 +13,8 @@ $total = $files.Count
 $idx = 0
 $startTime = Get-Date
 
-Write-Host "`n=== BẮT ĐẦU LÀM RỐI $total SCRIPTS (INVOKE-OBFUSCATION S1-S3) ===" -ForegroundColor Cyan
-Write-Host "Mỗi script sẽ sinh ra 3 biến thể: S1 Token, S2 Encoding, S3 Launcher`n" -ForegroundColor DarkGray
+Write-Host "`n=== BẮT ĐẦU LÀM RỐI $total SCRIPTS (INVOKE-OBFUSCATION S1-S4) ===" -ForegroundColor Cyan
+Write-Host "Mỗi script sẽ sinh ra 4 biến thể: S1 Token, S2 Encoding, S3 Launcher, S4 Multi-Layer (Hex)`n" -ForegroundColor DarkGray
 
 foreach ($f in $files) {
     $idx++
@@ -57,6 +57,12 @@ foreach ($f in $files) {
         $s3 = Out-ObfuscatedStringCommand -ScriptPath $f.FullName -Launcher Rnd -NoNewLines
         Set-Content -Path (Join-Path $outSub "S3_launcher.ps1") -Value $s3 -Encoding UTF8
     } catch { }
+
+    # S4: Multi-Layer / Hex (CCS '19 S4)
+    try {
+        $s4 = Out-ObfuscatedStringCommand -ScriptPath $f.FullName -Hex -NoNewLines
+        Set-Content -Path (Join-Path $outSub "S4_multilayer.ps1") -Value $s4 -Encoding UTF8
+    } catch { }
 }
 
 Write-Progress -Activity "Đang làm rối Scripts Pilot (CCS '19)" -Completed
@@ -64,4 +70,4 @@ $totalElapsed = [math]::Round(((Get-Date) - $startTime).TotalSeconds)
 $totalMin = [int]($totalElapsed / 60)
 $totalSec = [int]($totalElapsed % 60)
 Write-Host "`n`n✔ HOÀN TẤT LÀM RỐI $total SCRIPTS TRONG {0:D2}:{1:D2}!" -f $totalMin, $totalSec -ForegroundColor Green
-Write-Host "Tổng số mẫu đã tạo tại $OutputDir (mỗi mẫu 3 biến thể rối + 1 bản gốc)." -ForegroundColor Cyan
+Write-Host "Tổng số mẫu đã tạo tại $OutputDir (mỗi mẫu 4 biến thể rối S1-S4 + 1 bản gốc)." -ForegroundColor Cyan

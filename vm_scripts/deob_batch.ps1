@@ -4,7 +4,7 @@ param(
     [string]$TargetDir = "C:\Light-Weight\data\obfuscated"
 )
 
-$obfFiles = Get-ChildItem -Path $TargetDir -Recurse -Filter "S*.ps1"
+$obfFiles = Get-ChildItem -Path $TargetDir -Recurse -Filter "S*.ps1" | Where-Object { $_.Name -notlike "*_deob.ps1" }
 $total = $obfFiles.Count
 $idx = 0
 $startTime = Get-Date
