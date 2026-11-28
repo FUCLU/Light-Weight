@@ -817,7 +817,7 @@ def do_restart_clean_and_repack():
 
     # Đóng gói lại VM
     console.print("[bold cyan]Đang đóng gói lại gói Pilot mới nhất...[/]")
-    cmd_pack_vm()
+    cmd_pack_vm(prompt_serve=False)
 
 
 def cmd_restart():
@@ -1232,6 +1232,7 @@ chcp 65001 | Out-Null
 [Console]::OutputEncoding = [System.Text.Encoding]::UTF8
 $OutputEncoding = [System.Text.Encoding]::UTF8
 $ErrorActionPreference = "SilentlyContinue"
+$ProgressPreference = "SilentlyContinue"
 
 function ConvertTo-S1Token([string]$code) {
     $res = [regex]::Replace($code, "'([^'\\r\\n]{6,})'", {
@@ -1364,6 +1365,7 @@ chcp 65001 | Out-Null
 [Console]::OutputEncoding = [System.Text.Encoding]::UTF8
 $OutputEncoding = [System.Text.Encoding]::UTF8
 $ErrorActionPreference = "SilentlyContinue"
+$ProgressPreference = "SilentlyContinue"
 
 $obfFiles = Get-ChildItem -Path $TargetDir -Recurse -Filter "S*.ps1" | Where-Object { $_.Name -notlike "*_deob.ps1" }
 $total = $obfFiles.Count
@@ -1437,7 +1439,7 @@ Write-Host "Tất cả các file *_deob.ps1 đã được tạo thành công!" -
             pass
 
 
-def cmd_pack_vm():
+def cmd_pack_vm(prompt_serve: bool = True):
     """Package pilot dataset and VM automation scripts into a portable zip package."""
     render_header()
     ensure_vm_scripts()
@@ -1501,7 +1503,7 @@ def cmd_pack_vm():
         border_style="green"
     ))
 
-    if Confirm.ask("\n[bold cyan]Bạn có muốn khởi động Web Server ngay bây giờ để tải gói này vào máy ảo không?[/]", default=True):
+    if prompt_serve and Confirm.ask("\n[bold cyan]Bạn có muốn khởi động Web Server ngay bây giờ để tải gói này vào máy ảo không?[/]", default=True):
         cmd_serve()
 
 
@@ -1918,6 +1920,7 @@ def generate_vm_pipeline_script(ip: str, port: int, target_file: str = "vm_pilot
 # Tự động: Dọn cũ -> Tải -> Làm rối S1-S4 -> Giải rối C# -> Đẩy ngược về Host
 # ==============================================================
 chcp 65001 | Out-Null
+$ProgressPreference = "SilentlyContinue"
 $ErrorActionPreference = "Continue"
 [Console]::OutputEncoding = [System.Text.Encoding]::UTF8
 $OutputEncoding = [System.Text.Encoding]::UTF8
@@ -1975,7 +1978,7 @@ try {{
 }}
 """
     try:
-        with open(script_path, "w", encoding="utf-8-sig") as f:
+        with open(script_path, "w", encoding="utf-8") as f:
             f.write(content)
     except Exception:
         pass

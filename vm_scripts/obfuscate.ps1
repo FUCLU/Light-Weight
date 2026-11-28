@@ -7,6 +7,7 @@ chcp 65001 | Out-Null
 [Console]::OutputEncoding = [System.Text.Encoding]::UTF8
 $OutputEncoding = [System.Text.Encoding]::UTF8
 $ErrorActionPreference = "SilentlyContinue"
+$ProgressPreference = "SilentlyContinue"
 
 # Định nghĩa các hàm biến đổi mã rối theo Li et al. (CCS '19): S1, S2, S3, S4
 function ConvertTo-S1Token([string]$code) {
