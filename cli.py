@@ -62,6 +62,7 @@ VM_SCRIPTS_DIR = os.path.join(BASE_DIR, "vm_scripts")
 RESULTS_DIR = os.path.join(BASE_DIR, "results")
 TOOLS_DIR = os.path.join(BASE_DIR, "tools")
 DEOB_DIR = os.path.join(TOOLS_DIR, "deobfuscator")
+NOTEBOOKS_DIR = os.path.join(BASE_DIR, "notebooks")
 
 # Official Windows Git detection (avoid MSYS2 shared memory collision)
 GIT_EXE = "git"
@@ -1867,16 +1868,53 @@ def cmd_kaggle_guide():
     Prompt.ask("\n[dim]Nhấn Enter để quay lại bảng điều khiển Kaggle...[/]", default="")
 
 
-def cmd_kaggle(subaction: Optional[str] = None):
-    """Bảng điều khiển Kaggle Cloud hỗ trợ đẩy notebook, hướng dẫn thao tác web, live watcher và kéo kết quả về máy."""
+def cmd_train(subaction: Optional[str] = None):
+    """Module for Stage 3: Unified Classifier Training & Kaggle Cloud Runner (CCS '19 Table 4)."""
     render_header()
     import manage_kaggle
     kernel_id = manage_kaggle.get_kernel_id()
     kaggle_url = f"https://www.kaggle.com/code/{kernel_id}"
+    feat_csv = os.path.join(DATA_DIR, "features.csv")
+
+    def run_local_training():
+        render_header()
+        console.print(Panel(
+            "[bold cyan]── HUẤN LUYỆN BỘ PHÂN LỚP LOGISTIC REGRESSION CỤC BỘ (TABLE 4) ──[/]\n"
+            "Tái lập bộ phân loại với 76 đặc trưng AST và kỹ thuật phân cụm GroupKFold theo Repo.",
+            border_style="cyan"
+        ))
+        if not os.path.exists(feat_csv):
+            console.print(Panel(
+                f"[bold yellow]Chưa tìm thấy file đặc trưng tại {feat_csv}.[/]\n\n"
+                f"Quy trình chuẩn:\n"
+                f"1. Chạy gói pilot trong VMware Win10-Lab ([bold]python cli.py pack-vm[/]).\n"
+                f"2. Trích xuất đặc trưng bằng script [italic]export_features.ps1[/] trong VM.\n"
+                f"3. Đặt file kết quả [italic]features.csv[/italic] vào [bold]data/[/].\n"
+                f"4. Chạy lại lệnh [bold]python cli.py train[/bold] để sinh bảng Table 4.\n\n"
+                f"[bold cyan]GỢI Ý TỐT NHẤT:[/] Hãy dùng [bold yellow]Kaggle Cloud[/] (đã tích hợp sẵn trong menu này) để train không tốn tài nguyên máy thật!",
+                border_style="yellow"
+            ))
+            Prompt.ask("\n[dim]Nhấn Enter để quay lại...[/]", default="")
+            return
+
+        from src.stage3_classifier.train_lr import train_and_evaluate
+        console.print("[bold green]Tìm thấy features.csv! Đang huấn luyện Logistic Regression với GroupKFold...[/]\n")
+        summary = train_and_evaluate(feat_csv, n_splits=5, output_dir=RESULTS_DIR)
+        t4 = summary.get("Table 4 Reproduction", {})
+        t4_table = Table(title="[bold green]Table 4 Reproduction Results (Li et al., CCS '19)[/]", box=box.ROUNDED)
+        t4_table.add_column("Chỉ số đánh giá (Metric)", style="bold cyan")
+        t4_table.add_column("Kết quả đạt được", style="bold green", justify="right")
+        for k, v in t4.items():
+            t4_table.add_row(k, f"{v*100:.2f}%" if isinstance(v, float) else str(v))
+        console.print(t4_table)
+        Prompt.ask("\n[dim]Nhấn Enter để tiếp tục...[/]", default="")
 
     if subaction:
         act = subaction.lower()
-        if act == "push":
+        if act in ["local", "cuc-bo"]:
+            run_local_training()
+            return
+        elif act == "push":
             manage_kaggle.push_notebook()
             return
         elif act in ["guide", "manual"]:
@@ -1902,47 +1940,47 @@ def cmd_kaggle(subaction: Optional[str] = None):
     has_key = bool(cfg.get("kaggle", {}).get("key"))
     nb_path = os.path.join(NOTEBOOKS_DIR, "kaggle_classifier.ipynb")
     has_nb = os.path.exists(nb_path)
+    nb_size_str = f"{os.path.getsize(nb_path)/1024:.1f} KB" if has_nb else "Chưa tạo"
+    has_feat = os.path.exists(feat_csv)
 
     while True:
         render_header()
-        status_badge = "[bold green]● SẴN SÀNG ĐẨY LÊN KAGGLE CLOUD[/]" if (has_key and has_nb) else "[bold red]● CHƯA ĐỦ THÔNG TIN CẤU HÌNH[/]"
-        
-        # 1. BẢNG TRẠNG THÁI TỔNG QUAN TINH GỌN (Dashboard)
+        cloud_badge = "[bold green]● SẴN SÀNG KẾT NỐI (READY)[/]" if (has_key and has_nb) else "[bold red]● CHƯA ĐỦ CẤU HÌNH[/]"
+        local_badge = "[bold green]● ĐÃ CÓ DATA (features.csv)[/]" if has_feat else "[dim yellow]○ Chưa có data cục bộ (Khuyên dùng Kaggle Cloud)[/]"
+
         overview_content = (
-            f" [bold white]Đánh giá[/]  : {status_badge}\n"
-            f" [bold white]Tài khoản[/] : [bold cyan]{k_user}[/] ({'[green]API Key Configured[/]' if has_key else '[red]Missing Key[/]'})\n"
-            f" [bold white]Đích đến[/]  : [bold yellow]{kernel_id}[/]\n"
-            f" [bold white]Đường dẫn[/] : [bold cyan link={kaggle_url}]{kaggle_url}[/]\n"
-            f" [bold white]Notebook[/]  : [bold green]notebooks/kaggle_classifier.ipynb[/] [dim]({os.path.getsize(nb_path)/1024:.1f} KB)[/]"
+            f" [bold white]Kaggle Cloud[/]    : {cloud_badge}  •  [bold cyan]{k_user}[/] ➔ [bold yellow]{kernel_id}[/]\n"
+            f" [bold white]Dữ liệu máy thật[/]: {local_badge}\n"
+            f" [bold white]Đường dẫn Web[/]   : [bold cyan link={kaggle_url}]{kaggle_url}[/]\n"
+            f" [bold white]Notebook nguồn[/]  : [bold green]notebooks/kaggle_classifier.ipynb[/] [dim]({nb_size_str})[/]"
         )
-        console.print(Panel(overview_content, title="[bold cyan]BẢNG ĐIỀU KHIỂN KAGGLE CLOUD (STAGE 3: CLOUD TRAINER & ARTIFACT BRIDGE)[/]", box=box.ROUNDED, border_style="cyan"))
+        console.print(Panel(overview_content, title="[bold cyan]BẢNG ĐIỀU KHIỂN STAGE 3: BỘ PHÂN LOẠI & KAGGLE CLOUD RUNNER (CCS '19 TABLE 4)[/]", box=box.ROUNDED, border_style="cyan"))
 
-        # 2. KHUNG XEM TRƯỚC CÂU LỆNH ĐỘNG
         preview_text = (
-            f"[bold green]LỆNH ĐẨY NOTEBOOK:[/]    [bold white]python manage_kaggle.py push[/]  [dim]➔ Tải mã nguồn lên Kaggle[/]\n"
-            f"[bold yellow]THAO TÁC WEB TRÌNH DUYỆT:[/] Mở [bold cyan link={kaggle_url}]{kaggle_url}[/] ➔ Nhấp [bold green]Run All[/]\n"
-            f"[bold green]LỆNH KÉO KẾT QUẢ VỀ:[/] [bold white]python manage_kaggle.py pull[/]  [dim]➔ Tải Table 4 & trọng số về máy thật[/]"
+            f"[bold green]1. ĐẨY LÊN KAGGLE:[/]   [bold white]python manage_kaggle.py push[/]  [dim]➔ Upload mã nguồn lên GPU/CPU Cloud[/]\n"
+            f"[bold yellow]2. CHẠY BẰNG TAY:[/]     Mở link web [bold cyan link={kaggle_url}]{kaggle_url}[/] ➔ Bấm [bold green]Run All[/]\n"
+            f"[bold green]3. KÉO KẾT QUẢ VỀ:[/]   [bold white]python manage_kaggle.py pull[/]  [dim]➔ Tải Table 4 & Trọng số về máy thật[/]"
         )
-        console.print(Panel(preview_text, title="[bold green]CÁC CÂU LỆNH CHÍNH TRONG QUY TRÌNH[/]", box=box.ROUNDED, border_style="green"))
+        console.print(Panel(preview_text, title="[bold green]CÁC CÂU LỆNH CHÍNH TRONG QUY TRÌNH (KHUYÊN DÙNG KAGGLE)[/]", box=box.ROUNDED, border_style="green"))
 
-        # 3. BẢNG LỰA CHỌN THAO TÁC (Có số thứ tự trước, tên lệnh sau)
         action_tbl = Table(box=box.ROUNDED, show_header=True, header_style="bold yellow")
         action_tbl.add_column("Số thứ tự / Phím", style="bold cyan", justify="center", width=18)
         action_tbl.add_column("Thao tác thực hiện", style="bold white", width=28)
         action_tbl.add_column("Mô tả chi tiết & Mục đích")
 
-        action_tbl.add_row("1 hoặc push", "Đẩy Notebook (Push)", "Upload notebook và metadata lên tài khoản Kaggle của bạn")
+        action_tbl.add_row("1 hoặc push", "Đẩy Notebook (Push)", "Upload notebook và metadata lên tài khoản Kaggle Cloud")
         action_tbl.add_row("2 hoặc manual", "Xem hướng dẫn chạy", "Chi tiết các bước mở Web Kaggle và bấm 'Run All' bằng tay")
         action_tbl.add_row("3 hoặc watch", "Theo dõi Kernel (Watch)", "Xem tiến độ và trạng thái thực thi trực tiếp trên Kaggle (Live)")
         action_tbl.add_row("4 hoặc pull", "Kéo kết quả (Pull / Fetch)", "Tự động tải bảng Table 4 và trọng số lr_weights.json về máy thật")
-        action_tbl.add_row("5 hoặc syntax", "Cú pháp & Mục đích lệnh", "Bóc tách chi tiết từng tham số và ý nghĩa của các lệnh Kaggle")
-        action_tbl.add_row("6 hoặc guide", "Cẩm nang từ A-Z", "Toàn bộ kiến thức, lý thuyết và cách xử lý sự cố Kaggle Cloud")
-        action_tbl.add_row("7 hoặc all", "Chạy trọn gói (Push ➔ Pull)", "Tự động đẩy, chờ theo dõi và kéo kết quả khi hoàn tất")
+        action_tbl.add_row("5 hoặc local", "Huấn luyện cục bộ", "Chạy huấn luyện Logistic Regression trên máy thật (nếu có features.csv)")
+        action_tbl.add_row("6 hoặc syntax", "Cú pháp & Mục đích lệnh", "Bóc tách chi tiết từng tham số và ý nghĩa của các lệnh Kaggle")
+        action_tbl.add_row("7 hoặc guide", "Cẩm nang từ A-Z", "Toàn bộ kiến thức, lý thuyết và cách xử lý sự cố Stage 3")
+        action_tbl.add_row("8 hoặc all", "Chạy trọn gói (Push ➔ Pull)", "Tự động đẩy, chờ theo dõi và kéo kết quả khi hoàn tất")
         action_tbl.add_row("0 hoặc back", "Quay lại", "Trở về menu chính của CLI")
 
         console.print(action_tbl)
 
-        choice = Prompt.ask("\n[bold cyan]Lựa chọn thao tác (0-7 hoặc gõ tên lệnh)[/]", default="2").strip().lower()
+        choice = Prompt.ask("\n[bold cyan]Lựa chọn thao tác (0-8 hoặc gõ tên lệnh)[/]", default="2").strip().lower()
         if choice in ["0", "back", "b", "exit", "q"]:
             break
         elif choice in ["1", "push"]:
@@ -1957,48 +1995,21 @@ def cmd_kaggle(subaction: Optional[str] = None):
         elif choice in ["4", "pull", "fetch"]:
             manage_kaggle.pull_results(kernel_id)
             Prompt.ask("\n[dim]Nhấn Enter để tiếp tục...[/]", default="")
-        elif choice in ["5", "syntax", "cú-pháp"]:
+        elif choice in ["5", "local", "cuc-bo"]:
+            run_local_training()
+        elif choice in ["6", "syntax", "cú-pháp"]:
             cmd_kaggle_syntax()
-        elif choice in ["6", "guide", "doc"]:
+        elif choice in ["7", "guide", "doc"]:
             cmd_kaggle_guide()
-        elif choice in ["7", "all", "run-all"]:
+        elif choice in ["8", "all", "run-all"]:
             if manage_kaggle.push_notebook():
                 manage_kaggle.watch_kernel(kernel_id)
                 manage_kaggle.pull_results(kernel_id)
             Prompt.ask("\n[dim]Nhấn Enter để tiếp tục...[/]", default="")
 
 
-def cmd_train():
-    """Module for Stage 3: Train Logistic Regression model with GroupKFold."""
-    render_header()
-    console.print(Panel(
-        "[bold cyan]── HUẤN LUYỆN BỘ PHÂN LỚP LOGISTIC REGRESSION (TABLE 4) ──[/]\n"
-        "Tái lập bộ phân loại với 76 đặc trưng AST và kỹ thuật phân cụm GroupKFold theo Repo.",
-        border_style="cyan"
-    ))
-    feat_csv = os.path.join(DATA_DIR, "features.csv")
-    if not os.path.exists(feat_csv):
-        console.print(Panel(
-            f"[bold yellow]Chưa tìm thấy file đặc trưng tại {feat_csv}.[/]\n\n"
-            f"Quy trình chuẩn:\n"
-            f"1. Chạy gói pilot trong VMware Win10-Lab ([bold]python cli.py pack-vm[/]).\n"
-            f"2. Trích xuất đặc trưng bằng script [italic]export_features.ps1[/] trong VM.\n"
-            f"3. Đặt file kết quả [italic]features.csv[/italic] vào [bold]data/[/].\n"
-            f"4. Chạy lại lệnh [bold]python cli.py train[/bold] để sinh bảng Table 4.",
-            border_style="yellow"
-        ))
-        return
-
-    from src.stage3_classifier.train_lr import train_and_evaluate
-    console.print("[bold green]Tìm thấy features.csv! Đang huấn luyện Logistic Regression với GroupKFold...[/]\n")
-    summary = train_and_evaluate(feat_csv, n_splits=5, output_dir=RESULTS_DIR)
-    t4 = summary.get("Table 4 Reproduction", {})
-    t4_table = Table(title="[bold green]Table 4 Reproduction Results (Li et al., CCS '19)[/]", box=box.ROUNDED)
-    t4_table.add_column("Chỉ số đánh giá (Metric)", style="bold cyan")
-    t4_table.add_column("Kết quả đạt được", style="bold green", justify="right")
-    for k, v in t4.items():
-        t4_table.add_row(k, f"{v*100:.2f}%" if isinstance(v, float) else str(v))
-    console.print(t4_table)
+# Backward-compatible alias
+cmd_kaggle = cmd_train
 
 
 def cmd_detect():
@@ -2543,18 +2554,17 @@ def cmd_interactive():
         "[bold cyan]BƯỚC 3: CHẠY THỰC NGHIỆM TIẾP THEO (STAGE 2 ➔ 4)[/]\n"
         "  [bold yellow]8[/] hoặc [bold white]pack-vm[/]       : [Stage 2] Đóng gói Pilot (200 script) & Script tự động cho VM\n"
         "  [bold yellow]9[/] hoặc [bold white]serve[/]         : [Stage 2] [bold green]Mở Web Server chia sẻ gói pilot zip cho máy ảo VMware[/]\n"
-        " [bold yellow]10[/] hoặc [bold white]kaggle[/]        : [Stage 3] Quản lý Kaggle Cloud (Push notebook, Hướng dẫn chạy tay, Kéo kết quả)\n"
-        " [bold yellow]11[/] hoặc [bold white]train[/]         : [Stage 3] Huấn luyện Logistic Regression cục bộ (Table 4)\n"
-        " [bold yellow]12[/] hoặc [bold white]detect[/]        : [Stage 4] Algorithm 1 AST Similarity & FP-Growth (Table 5 & 6)\n\n"
+        " [bold yellow]10[/] hoặc [bold white]train[/]         : [Stage 3] Huấn luyện Mô hình Phân loại (Table 4) & Kaggle Cloud Runner\n"
+        " [bold yellow]11[/] hoặc [bold white]detect[/]        : [Stage 4] Algorithm 1 AST Similarity & FP-Growth (Table 5 & 6)\n\n"
         "[bold cyan]CÔNG CỤ KHÁM PHÁ OUTPUT & DỌN DẸP[/]\n"
-        " [bold yellow]13[/] hoặc [bold white]inspect[/]       : [bold magenta][Khám phá] Trực quan hóa 4 kiểu làm rối & Cơ chế giải mã AST (CCS '19)[/]\n"
-        " [bold yellow]14[/] hoặc [bold white]tree[/]          : [bold green][Khám phá] Cây thư mục Output 5 tầng phân cấp (Tree Explorer)[/]\n"
-        " [bold yellow]15[/] hoặc [bold white]clean-results[/] : [bold yellow][Dọn dẹp] Quản lý & Xóa kết quả deobfuscated theo ngày tháng (chạy lại sạch sẽ)[/]\n\n"
+        " [bold yellow]12[/] hoặc [bold white]inspect[/]       : [bold magenta][Khám phá] Trực quan hóa 4 kiểu làm rối & Cơ chế giải mã AST (CCS '19)[/]\n"
+        " [bold yellow]13[/] hoặc [bold white]tree[/]          : [bold green][Khám phá] Cây thư mục Output 5 tầng phân cấp (Tree Explorer)[/]\n"
+        " [bold yellow]14[/] hoặc [bold white]clean-results[/] : [bold yellow][Dọn dẹp] Quản lý & Xóa kết quả deobfuscated theo ngày tháng (chạy lại sạch sẽ)[/]\n\n"
         "[dim]TIỆN ÍCH:[/] [cyan]menu[/] (hiện lại menu)  |  [cyan]clear[/] (xóa màn hình)  |  [cyan]exit[/] (thoát)"
     )
     console.print(Panel(
         menu_text,
-        title="[bold cyan]Interactive Shell (REPL) - Chọn số 1-15 hoặc gõ tên lệnh[/]",
+        title="[bold cyan]Interactive Shell (REPL) - Chọn số 1-14 hoặc gõ tên lệnh[/]",
         box=box.ROUNDED,
         border_style="cyan"
     ))
@@ -2606,19 +2616,17 @@ def cmd_interactive():
                 else:
                     port = int(parts[1]) if len(parts) > 1 and parts[1].isdigit() else 8080
                     cmd_serve(port)
-            elif base_cmd in ["10", "kaggle", "cloud"]:
+            elif base_cmd in ["10", "train", "kaggle", "cloud"]:
                 sub = parts[1] if len(parts) > 1 else None
-                cmd_kaggle(sub)
-            elif base_cmd in ["11", "train"]:
-                cmd_train()
-            elif base_cmd in ["12", "detect", "eval"]:
+                cmd_train(sub)
+            elif base_cmd in ["11", "detect", "eval"]:
                 cmd_detect()
-            elif base_cmd in ["13", "inspect", "demo", "deobf", "ast"]:
+            elif base_cmd in ["12", "inspect", "demo", "deobf", "ast"]:
                 target_sample = parts[1] if len(parts) > 1 else None
                 cmd_inspect(target_sample)
-            elif base_cmd in ["14", "tree", "output-tree", "explorer"]:
+            elif base_cmd in ["13", "tree", "output-tree", "explorer"]:
                 cmd_tree()
-            elif base_cmd in ["15", "clean-results", "results-clean", "reset-results", "del-results"]:
+            elif base_cmd in ["14", "clean-results", "results-clean", "reset-results", "del-results"]:
                 cmd_clean_results()
             elif base_cmd in ["builder", "fill", "build-cmd", "slot"]:
                 cmd_interactive_command_builder()
