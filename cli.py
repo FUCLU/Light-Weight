@@ -1061,11 +1061,85 @@ def cmd_pack_vm():
 
 
 def cmd_serve(port: int = 8080, directory: Optional[str] = None):
-    """Khởi động Web Server HTTP nội bộ để chia sẻ gói thử nghiệm sang máy ảo VMware."""
+    """Khởi động Web Server HTTP nội bộ để chia sẻ file sang máy ảo VMware hoặc quản lý/xóa file zip."""
     render_header()
     serve_dir = os.path.abspath(directory or RESULTS_DIR)
     if not os.path.exists(serve_dir):
         os.makedirs(serve_dir, exist_ok=True)
+
+    zip_path = os.path.join(serve_dir, "vm_pilot_package.zip")
+    has_zip = os.path.exists(zip_path)
+
+    # Scan available files and folders in serve_dir
+    files = [f for f in sorted(os.listdir(serve_dir)) if os.path.isfile(os.path.join(serve_dir, f))]
+    subdirs = [d for d in sorted(os.listdir(serve_dir)) if os.path.isdir(os.path.join(serve_dir, d))]
+
+    file_tbl = Table(title="[bold cyan]CÁC TỆP KHẢ DỤNG TRONG THƯ MỤC CHIA SẺ (RESULTS/)[/]", box=box.ROUNDED)
+    file_tbl.add_column("STT", style="bold cyan", width=5)
+    file_tbl.add_column("Tên tệp / Thư mục", style="bold white")
+    file_tbl.add_column("Kích thước", style="dim magenta", justify="right")
+    file_tbl.add_column("Mô tả / Loại", style="yellow")
+
+    item_list = []
+    idx = 1
+    for fn in files:
+        fpath = os.path.join(serve_dir, fn)
+        sz = os.path.getsize(fpath)
+        sz_str = f"{sz/1024:.1f} KB" if sz < 1024*1024 else f"{sz/(1024*1024):.2f} MB"
+        desc = "📦 Gói VMware Pilot (Scripts + Tool)" if fn == "vm_pilot_package.zip" else ("📄 Script vừa giải mã" if fn.endswith(".ps1") else "Artifact kết quả")
+        file_tbl.add_row(str(idx), fn, sz_str, desc)
+        item_list.append((str(idx), fn, False))
+        idx += 1
+
+    for dn in subdirs:
+        dpath = os.path.join(serve_dir, dn)
+        sub_cnt = len(os.listdir(dpath))
+        file_tbl.add_row(str(idx), f"📁 {dn}/", f"{sub_cnt} mục con", "Thư mục phân cấp")
+        item_list.append((str(idx), dn, True))
+        idx += 1
+
+    console.print(Panel(
+        "[bold cyan]── TRUNG TÂM CHIA SẺ FILE (WEB SERVER) & QUẢN LÝ GÓI ZIP ─────────[/]\n"
+        "• Chọn file cụ thể để tạo link tải trực tiếp trong máy ảo VMware.\n"
+        "• Hoặc mở web server cho toàn bộ thư mục (trình duyệt máy ảo tự duyệt & bấm tải bất kỳ file nào).\n"
+        "• Hoặc xóa file zip (vm_pilot_package.zip) để giải phóng ổ cứng nếu không cần nữa.",
+        border_style="cyan"
+    ))
+    if item_list:
+        console.print(file_tbl)
+    else:
+        console.print("[dim yellow](Thư mục results/ hiện chưa có file nào)[/]")
+
+    console.print("\n[yellow]Lựa chọn thao tác:[/]")
+    console.print("  [bold white]<STT>[/]   : Chọn file cụ thể để lấy link tải nhanh (ví dụ: gõ 1)")
+    console.print("  [bold green]all[/]     : Mở Server chia sẻ TOÀN BỘ thư mục (duyệt & tải file bất kỳ trên web)")
+    if has_zip:
+        console.print("  [bold red]del-zip[/] : [bold red]Xóa file vm_pilot_package.zip để dọn dẹp ổ đĩa[/]")
+    console.print("  [bold white]0[/]       : Quay lại menu chính")
+
+    choice = Prompt.ask("\n[bold cyan]serve[/] [bold bright_white]❯[/]", default="1" if has_zip else "all").strip().lower()
+
+    if choice in ["0", "back", "b", "q"]:
+        return
+    elif choice in ["del-zip", "del", "delete", "rm"]:
+        if has_zip:
+            if Confirm.ask(f"[bold red]Bạn có chắc chắn muốn xóa file {zip_path} không?[/]", default=True):
+                try:
+                    os.remove(zip_path)
+                    console.print("[bold green]✔ Đã xóa file vm_pilot_package.zip thành công! Ổ cứng đã được giải phóng.[/]\n")
+                except Exception as e:
+                    console.print(f"[bold red]✘ Lỗi khi xóa: {e}[/]\n")
+        else:
+            console.print("[yellow]File vm_pilot_package.zip không tồn tại trên đĩa.[/]\n")
+        return
+
+    target_file = None
+    if choice != "all":
+        matched = [item for item in item_list if item[0] == choice]
+        if matched:
+            target_file = matched[0][1]
+        elif any(item[1] == choice for item in item_list):
+            target_file = choice
 
     # Detect local IP addresses
     detected_ips = []
@@ -1080,7 +1154,6 @@ def cmd_serve(port: int = 8080, directory: Optional[str] = None):
     if not detected_ips:
         detected_ips = ["127.0.0.1"]
 
-    # Sort IPs so VMware VMnet (192.168.200.x, etc.) and private LANs come first
     def ip_prio(ip):
         if "192.168.200." in ip:
             return 0
@@ -1094,9 +1167,6 @@ def cmd_serve(port: int = 8080, directory: Optional[str] = None):
 
     detected_ips.sort(key=ip_prio)
     primary_ip = detected_ips[0]
-
-    zip_name = "vm_pilot_package.zip"
-    has_zip = os.path.exists(os.path.join(serve_dir, zip_name))
 
     handler = functools.partial(SimpleHTTPRequestHandler, directory=serve_dir)
     httpd = None
@@ -1119,31 +1189,51 @@ def cmd_serve(port: int = 8080, directory: Optional[str] = None):
     ip_rows = []
     for ip in detected_ips:
         tag = "[bold cyan]Khuyên dùng cho VMware VMnet[/]" if ("192.168.200." in ip or ip == primary_ip) else "[dim]Mạng LAN / Host[/]"
-        ip_rows.append(f"  • [bold yellow]http://{ip}:{actual_port}/{zip_name}[/]  ({tag})")
+        if target_file:
+            ip_rows.append(f"  • [bold yellow]http://{ip}:{actual_port}/{target_file}[/]  ({tag})")
+        else:
+            ip_rows.append(f"  • [bold yellow]http://{ip}:{actual_port}/[/]  ({tag}) [dim](Duyệt danh sách file)[/]")
     ip_list_text = "\n".join(ip_rows)
 
-    ps_download_cmd = f'Invoke-WebRequest -Uri "http://{primary_ip}:{actual_port}/{zip_name}" -OutFile "C:\\Light-Weight\\{zip_name}"'
+    if target_file:
+        ps_download_cmd = f'Invoke-WebRequest -Uri "http://{primary_ip}:{actual_port}/{target_file}" -OutFile "C:\\Light-Weight\\{target_file}"'
+        ps_section = (
+            f"[bold cyan]2. Hoặc tải tự động bằng 1 dòng PowerShell trong máy ảo Win10:[/]\n"
+            f"  [bold white]{ps_download_cmd}[/]\n\n"
+        )
+    else:
+        ps_section = (
+            f"[bold cyan]2. Duyệt web trong máy ảo:[/]\n"
+            f"  Mở trình duyệt trong VM gõ [bold yellow]http://{primary_ip}:{actual_port}/[/] và click vào file bất kỳ để tải!\n\n"
+        )
 
     panel_content = (
         f"[bold green]✔ Web Server nội bộ đang hoạt động tại cổng[/] [bold yellow]{actual_port}[/]\n"
-        f"Thư mục chia sẻ: [cyan]{serve_dir}[/]\n\n"
-        f"[bold cyan]1. Link tải trực tiếp từ máy ảo VMware (Trình duyệt Edge/Chrome):[/]\n"
+        f"Thư mục chia sẻ: [cyan]{serve_dir}[/]\n"
+        f"Mục tiêu chia sẻ: [bold green]{target_file or 'TOÀN BỘ THƯ MỤC RESULTS/'}[/]\n\n"
+        f"[bold cyan]1. Địa chỉ truy cập từ máy ảo VMware (Trình duyệt Edge/Chrome):[/]\n"
         f"{ip_list_text}\n\n"
-        f"[bold cyan]2. Hoặc tải tự động bằng 1 dòng PowerShell trong máy ảo Win10:[/]\n"
-        f"  [bold white]{ps_download_cmd}[/]\n\n"
-        f"[dim yellow]Trạng thái file:[/] [bold]{zip_name}[/] ({'[green]Đã sẵn sàng trên đĩa[/]' if has_zip else '[red]Chưa có file - hãy chạy lệnh pack-vm trước[/]'})\n\n"
+        f"{ps_section}"
         f"[bold green]Nhấn [Enter] để dừng Web Server và quay lại menu chính.[/]"
     )
 
-    console.print(Panel(panel_content, title="[bold cyan]VMware HTTP File Server (Chia sẻ sang Máy ảo)[/]", box=box.ROUNDED, border_style="cyan"))
+    console.print(Panel(panel_content, title="[bold cyan]VMware HTTP File Server[/]", box=box.ROUNDED, border_style="cyan"))
 
     try:
-        Prompt.ask("\n[bold green]Server đang lắng nghe kết nối... Nhấn Enter để dừng[/]", default="")
+        Prompt.ask("\n[bold green]Server đang hoạt động... Nhấn Enter để dừng[/]", default="")
     except (KeyboardInterrupt, EOFError):
         pass
     finally:
         httpd.shutdown()
-        console.print("[bold yellow]✔ Web Server đã dừng an toàn.[/]\n")
+        console.print("[bold yellow]✔ Web Server đã dừng an toàn.[/]")
+
+    if target_file == "vm_pilot_package.zip" and os.path.exists(zip_path):
+        if Confirm.ask("\nBạn đã tải xong sang máy ảo chưa? Có muốn [bold red]XÓA FILE ZIP NÀY[/] để giải phóng ổ cứng không?", default=False):
+            try:
+                os.remove(zip_path)
+                console.print("[bold green]✔ Đã xóa file zip vm_pilot_package.zip thành công![/]\n")
+            except Exception as e:
+                console.print(f"[bold red]✘ Lỗi khi xóa: {e}[/]\n")
 
 
 def cmd_cleanup():
