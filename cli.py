@@ -1066,8 +1066,8 @@ def cmd_interactive_command_builder(default_ip: str = "192.168.200.1", default_p
     render_header()
     console.print(Panel(
         "[bold cyan]── BỘ TƯƠNG TÁC ĐIỀN THAM SỐ VÀO KHUÔN LỆNH (COMMAND SLOT FILLER) ────[/]\n"
-        "CLI hiện sẵn khuôn mẫu câu lệnh. Bạn chỉ cần điền (hoặc nhận gợi ý bằng Enter) từng vị trí\n"
-        "để xem câu lệnh biến đổi trực tiếp, giúp bạn hiểu sâu và ghi nhớ cấu trúc lệnh PowerShell.",
+        "CLI hiển thị sẵn khuôn mẫu câu lệnh. Bạn chỉ cần điền (hoặc nhấn Enter để nhận giá trị gợi ý)\n"
+        "để xem câu lệnh biến đổi trực tiếp, giúp bạn hiểu rõ từng tham số và tự tin thao tác.",
         border_style="cyan"
     ))
 
@@ -1094,129 +1094,140 @@ def cmd_interactive_command_builder(default_ip: str = "192.168.200.1", default_p
     rec_ip = detected_ips[0]
 
     console.print("[yellow]Chọn khuôn mẫu câu lệnh bạn muốn tập điền tham số:[/]")
-    console.print("  [bold white]1[/] : [bold cyan]Invoke-WebRequest[/] (Lệnh tải file từ Web Server vào máy ảo)")
-    console.print("  [bold white]2[/] : [bold cyan]Expand-Archive[/] (Lệnh giải nén gói file zip)")
-    console.print("  [bold white]3[/] : [bold cyan]One-Liner Pipeline[/] (Lệnh 1 dòng trọn gói: Tải ➔ Giải nén ➔ Tự xóa zip)")
+    console.print("  [bold white]1[/] : [bold green]Lệnh 1 dòng Auto-Runner[/] (irm ... | iex - Tự động tải, chạy 4 bước & gửi kết quả về)")
+    console.print("  [bold white]2[/] : [bold cyan]Lệnh tải & giải nén thủ công[/] (Invoke-WebRequest + Expand-Archive)")
+    console.print("  [bold white]3[/] : [bold magenta]Lệnh đẩy kết quả ngược về Host[/] (Invoke-RestMethod -Method Post lên /upload)")
     console.print("  [bold white]0[/] : Quay lại")
 
     tmpl_choice = Prompt.ask("\n[bold cyan]builder[/] [bold bright_white]❯[/]", default="1").strip()
     if tmpl_choice in ["0", "back", "b", "q"]:
         return
 
-    if tmpl_choice == "2":
-        # Template 2: Expand-Archive
-        console.print("\n[bold magenta]1. KHUÔN MẪU BAN ĐẦU:[/]")
+    # Template 1: Auto-runner One-Liner (irm ... | iex)
+    if tmpl_choice == "1":
+        console.print("\n[bold magenta]1. KHUÔN MẪU BAN ĐẦU (AUTO-RUNNER ONE-LINER):[/]")
         console.print(Panel(
-            '[bold white]Expand-Archive[/] -Path "[bold yellow]<ZIP_PATH>[/]" -DestinationPath "[bold yellow]<DEST_DIR>[/]" -Force',
+            'irm http://[bold yellow]<HOST_IP>[/]:[bold yellow]<PORT>[/]/vm_run_pipeline.ps1 | iex',
             border_style="dim"
         ))
 
-        # Slot 1: ZIP_PATH
-        console.print("[bold yellow]Bước 1/2: Điền tham số [ -Path <ZIP_PATH> ][/]")
-        console.print(f"  [dim]• Gợi ý file vừa tải về:[/] [cyan]C:\\Light-Weight\\{default_file}[/]")
-        zip_path = Prompt.ask("  Nhập đường dẫn file zip (Enter để nhận gợi ý)", default=f"C:\\Light-Weight\\{default_file}").strip()
+        # Slot 1: HOST_IP
+        ip_suggestions = ", ".join([f"[cyan]{i+1}[/] = {ip}" for i, ip in enumerate(detected_ips[:3])])
+        console.print(f"\n[bold yellow]Bước 1/2: Điền [ <HOST_IP> ][/] [dim](Địa chỉ IP card mạng máy thật kết nối với VM)[/]")
+        console.print(f"  [dim]• Gợi ý IP:[/] {ip_suggestions}")
+        raw_ip = Prompt.ask("  Nhập số gợi ý hoặc gõ IP (Enter để nhận gợi ý)", default=rec_ip).strip()
+        if raw_ip.isdigit() and 1 <= int(raw_ip) <= len(detected_ips):
+            cur_ip = detected_ips[int(raw_ip) - 1]
+        else:
+            cur_ip = raw_ip
 
-        console.print("\n[bold green]✔ Tiến trình câu lệnh sau Bước 1:[/]")
+        console.print(f"\n[bold green]✔ Tiến trình câu lệnh sau Bước 1 (<HOST_IP> = {cur_ip}):[/]")
         console.print(Panel(
-            f'[bold white]Expand-Archive[/] -Path "[bold green]{zip_path}[/]" -DestinationPath "[bold yellow]<DEST_DIR>[/]" -Force',
+            f'irm http://[bold green]{cur_ip}[/]:[bold yellow]<PORT>[/]/vm_run_pipeline.ps1 | iex',
             border_style="yellow"
         ))
 
-        # Slot 2: DEST_DIR
-        console.print("[bold yellow]Bước 2/2: Điền tham số [ -DestinationPath <DEST_DIR> ][/]")
-        console.print("  [dim]• Gợi ý thư mục đích giải nén:[/] [cyan]C:\\Light-Weight[/]")
-        dest_dir = Prompt.ask("  Nhập thư mục đích (Enter để nhận gợi ý)", default="C:\\Light-Weight").strip()
+        # Slot 2: PORT
+        console.print("[bold yellow]Bước 2/2: Điền [ <PORT> ][/] [dim](Cổng TCP Web Server đang lắng nghe)[/]")
+        console.print(f"  [dim]• Gợi ý cổng mặc định:[/] [cyan]{default_port}[/]")
+        cur_port = Prompt.ask("  Nhập cổng Port (Enter để nhận gợi ý)", default=str(default_port)).strip()
 
-        final_cmd = f'Expand-Archive -Path "{zip_path}" -DestinationPath "{dest_dir}" -Force'
-        console.print("\n[bold green]🎉 HOÀN THÀNH CÂU LỆNH! (Copy dán vào PowerShell trong máy ảo):[/]")
+        final_cmd = f"irm http://{cur_ip}:{cur_port}/vm_run_pipeline.ps1 | iex"
+        console.print("\n[bold green]🎉 HOÀN THÀNH CÂU LỆNH! (Dán dòng này vào PowerShell máy ảo):[/]")
         console.print(Panel(Syntax(final_cmd, "powershell", theme="monokai", line_numbers=False), border_style="green"))
+
+        # Summary table
+        summary_tbl = Table(title="[bold yellow]GIẢI THÍCH THAM SỐ VÀ CƠ CHẾ HOẠT ĐỘNG[/]", box=box.ROUNDED)
+        summary_tbl.add_column("Thành phần", style="bold cyan", width=16)
+        summary_tbl.add_column("Giá trị điền", style="bold green", width=22)
+        summary_tbl.add_column("Cơ chế kỹ thuật", style="white")
+        summary_tbl.add_row("<HOST_IP>", cur_ip, "IP của máy thật (card NAT 192.168.200.1 hoặc Host-Only 192.168.1.1).")
+        summary_tbl.add_row("<PORT>", cur_port, "Cổng socket máy thật mở để truyền file và nhận dữ liệu ngược về.")
+        summary_tbl.add_row("irm", "Invoke-RestMethod", "Tải nội dung script vm_run_pipeline.ps1 từ Web Server về RAM.")
+        summary_tbl.add_row("iex", "Invoke-Expression", "Thực thi trực tiếp script trong bộ nhớ, tự động chạy cả 4 bước và đẩy kết quả về máy thật.")
+        console.print(summary_tbl)
         Prompt.ask("\n[dim]Nhấn Enter để tiếp tục...[/]", default="")
         return
 
-    # Template 1 (Invoke-WebRequest) or Template 3 (One-Liner)
-    is_oneliner = (tmpl_choice == "3")
+    # Template 3: Return Upload back to Host (Invoke-RestMethod POST)
+    elif tmpl_choice == "3":
+        console.print("\n[bold magenta]1. KHUÔN MẪU BAN ĐẦU (GỬI KẾT QUẢ VỀ HOST):[/]")
+        console.print(Panel(
+            'Invoke-RestMethod -Uri "http://[bold yellow]<HOST_IP>[/]:[bold yellow]<PORT>[/]/upload" -Method Post -InFile "[bold yellow]<ZIP_PATH>[/]" -ContentType "application/zip"',
+            border_style="dim"
+        ))
 
-    if is_oneliner:
-        console.print("\n[bold magenta]1. KHUÔN MẪU BAN ĐẦU (ONE-LINER PIPELINE):[/]")
-        console.print(Panel(
-            '[bold white]Invoke-WebRequest[/] -Uri "http://[bold yellow]<IP>[/]:[bold yellow]<PORT>[/]/[bold yellow]<FILE>[/]" -OutFile "[bold yellow]<DEST_DIR>[/]\\[bold yellow]<FILE>[/]" -UseBasicParsing;\n'
-            '[bold white]Expand-Archive[/] -Path "[bold yellow]<DEST_DIR>[/]\\[bold yellow]<FILE>[/]" -DestinationPath "[bold yellow]<DEST_DIR>[/]" -Force;\n'
-            '[bold white]Remove-Item[/] "[bold yellow]<DEST_DIR>[/]\\[bold yellow]<FILE>[/]"',
-            border_style="dim"
-        ))
-    else:
-        console.print("\n[bold magenta]1. KHUÔN MẪU BAN ĐẦU (INVOKE-WEBREQUEST):[/]")
-        console.print(Panel(
-            '[bold white]Invoke-WebRequest[/] -Uri "http://[bold yellow]<HOST_IP>[/]:[bold yellow]<PORT>[/]/[bold yellow]<FILE_NAME>[/]" -OutFile "[bold yellow]<DEST_DIR>[/]\\[bold yellow]<FILE_NAME>[/]" -UseBasicParsing',
-            border_style="dim"
-        ))
+        # Slot 1: HOST_IP
+        raw_ip = Prompt.ask("\n[bold yellow]Bước 1/3:[/] Nhập <HOST_IP> (Enter nhận gợi ý)", default=rec_ip).strip()
+        cur_ip = detected_ips[int(raw_ip) - 1] if (raw_ip.isdigit() and 1 <= int(raw_ip) <= len(detected_ips)) else raw_ip
+
+        # Slot 2: PORT
+        cur_port = Prompt.ask("[bold yellow]Bước 2/3:[/] Nhập <PORT> (Enter nhận gợi ý)", default=str(default_port)).strip()
+
+        # Slot 3: ZIP_PATH
+        default_zip = "C:\\Light-Weight\\obfuscated_results.zip"
+        cur_zip = Prompt.ask(f"[bold yellow]Bước 3/3:[/] Nhập đường dẫn file kết quả <ZIP_PATH> (Enter nhận gợi ý)", default=default_zip).strip()
+
+        final_cmd = f'Invoke-RestMethod -Uri "http://{cur_ip}:{cur_port}/upload" -Method Post -InFile "{cur_zip}" -ContentType "application/zip"'
+        console.print("\n[bold green]🎉 HOÀN THÀNH CÂU LỆNH! (Dán vào PowerShell máy ảo để đẩy kết quả về):[/]")
+        console.print(Panel(Syntax(final_cmd, "powershell", theme="monokai", line_numbers=False), border_style="green"))
+
+        summary_tbl = Table(title="[bold yellow]GIẢI THÍCH LỆNH ĐẨY KẾT QUẢ VỀ MÁY THẬT[/]", box=box.ROUNDED)
+        summary_tbl.add_column("Thành phần", style="bold cyan", width=18)
+        summary_tbl.add_column("Giá trị", style="bold green", width=26)
+        summary_tbl.add_column("Ý nghĩa kỹ thuật", style="white")
+        summary_tbl.add_row("-Uri", f"http://{cur_ip}:{cur_port}/upload", "Endpoint tiếp nhận upload file trên Web Server 2 chiều.")
+        summary_tbl.add_row("-Method Post", "Post", "Phương thức HTTP POST truyền file nhị phân ngược về máy thật.")
+        summary_tbl.add_row("-InFile", cur_zip, "Tệp zip chứa toàn bộ kết quả đã giải rối trong máy ảo.")
+        summary_tbl.add_row("Phía máy thật", "Auto-Extract", "Web Server máy thật tự nhận file và tự giải nén vào data/obfuscated!")
+        console.print(summary_tbl)
+        Prompt.ask("\n[dim]Nhấn Enter để tiếp tục...[/]", default="")
+        return
+
+    # Template 2: Manual Download & Unzip (Invoke-WebRequest + Expand-Archive)
+    console.print("\n[bold magenta]1. KHUÔN MẪU BAN ĐẦU (TẢI & GIẢI NÉN THỦ CÔNG):[/]")
+    console.print(Panel(
+        'Invoke-WebRequest -Uri "http://[bold yellow]<HOST_IP>[/]:[bold yellow]<PORT>[/]/[bold yellow]<FILE_NAME>[/]" -OutFile "[bold yellow]<DEST_DIR>[/]\\[bold yellow]<FILE_NAME>[/]" -UseBasicParsing;\n'
+        'Expand-Archive -Path "[bold yellow]<DEST_DIR>[/]\\[bold yellow]<FILE_NAME>[/]" -DestinationPath "[bold yellow]<DEST_DIR>[/]" -Force',
+        border_style="dim"
+    ))
 
     # Slot 1: IP
     ip_suggestions = ", ".join([f"[cyan]{i+1}[/] = {ip}" for i, ip in enumerate(detected_ips[:3])])
-    console.print(f"\n[bold yellow]Bước 1/4: Điền [ <HOST_IP> ][/] [dim](IP của máy Host cung cấp Web Server)[/]")
-    console.print(f"  [dim]• Gợi ý IP phát hiện tự động:[/] {ip_suggestions}")
-    raw_ip = Prompt.ask("  Nhập số gợi ý hoặc tự gõ IP (Enter để nhận gợi ý)", default=rec_ip).strip()
-    if raw_ip.isdigit() and 1 <= int(raw_ip) <= len(detected_ips):
-        cur_ip = detected_ips[int(raw_ip) - 1]
-    else:
-        cur_ip = raw_ip
-
-    console.print(f"\n[bold green]✔ Tiến trình câu lệnh sau Bước 1 (<HOST_IP> = {cur_ip}):[/]")
-    console.print(Panel(
-        f'[bold white]Invoke-WebRequest[/] -Uri "http://[bold green]{cur_ip}[/]:[bold yellow]<PORT>[/]/[bold yellow]<FILE_NAME>[/]" -OutFile "[bold yellow]<DEST_DIR>[/]\\[bold yellow]<FILE_NAME>[/]" -UseBasicParsing',
-        border_style="yellow"
-    ))
+    console.print(f"\n[bold yellow]Bước 1/4: Điền [ <HOST_IP> ][/] [dim](IP của máy thật)[/]")
+    console.print(f"  [dim]• Gợi ý IP:[/] {ip_suggestions}")
+    raw_ip = Prompt.ask("  Nhập số gợi ý hoặc gõ IP (Enter để nhận gợi ý)", default=rec_ip).strip()
+    cur_ip = detected_ips[int(raw_ip) - 1] if (raw_ip.isdigit() and 1 <= int(raw_ip) <= len(detected_ips)) else raw_ip
 
     # Slot 2: Port
-    console.print("[bold yellow]Bước 2/4: Điền [ <PORT> ][/] [dim](Cổng mạng Web Server đang lắng nghe)[/]")
-    console.print(f"  [dim]• Gợi ý cổng mặc định:[/] [cyan]{default_port}[/]")
+    console.print("[bold yellow]Bước 2/4: Điền [ <PORT> ][/] [dim](Cổng Web Server)[/]")
     cur_port = Prompt.ask("  Nhập cổng Port (Enter để nhận gợi ý)", default=str(default_port)).strip()
 
-    console.print(f"\n[bold green]✔ Tiến trình câu lệnh sau Bước 2 (<PORT> = {cur_port}):[/]")
-    console.print(Panel(
-        f'[bold white]Invoke-WebRequest[/] -Uri "http://[bold green]{cur_ip}[/]:[bold green]{cur_port}[/]/[bold yellow]<FILE_NAME>[/]" -OutFile "[bold yellow]<DEST_DIR>[/]\\[bold yellow]<FILE_NAME>[/]" -UseBasicParsing',
-        border_style="yellow"
-    ))
-
     # Slot 3: File name
-    console.print("[bold yellow]Bước 3/4: Điền [ <FILE_NAME> ][/] [dim](Tên gói dữ liệu cần truyền)[/]")
-    console.print(f"  [dim]• Gợi ý gói chuẩn bị sẵn:[/] [cyan]{default_file}[/]")
+    console.print("[bold yellow]Bước 3/4: Điền [ <FILE_NAME> ][/] [dim](Tên file zip tải về)[/]")
     cur_file = Prompt.ask("  Nhập tên file (Enter để nhận gợi ý)", default=default_file).strip()
 
-    console.print(f"\n[bold green]✔ Tiến trình câu lệnh sau Bước 3 (<FILE_NAME> = {cur_file}):[/]")
-    console.print(Panel(
-        f'[bold white]Invoke-WebRequest[/] -Uri "http://[bold green]{cur_ip}[/]:[bold green]{cur_port}[/]/[bold green]{cur_file}[/]" -OutFile "[bold yellow]<DEST_DIR>[/]\\[bold green]{cur_file}[/]" -UseBasicParsing',
-        border_style="yellow"
-    ))
-
     # Slot 4: Destination Directory
-    console.print("[bold yellow]Bước 4/4: Điền [ <DEST_DIR> ][/] [dim](Thư mục lưu trữ trong máy ảo Windows)[/]")
-    console.print("  [dim]• Gợi ý thư mục nghiên cứu chuẩn:[/] [cyan]C:\\Light-Weight[/]")
+    console.print("[bold yellow]Bước 4/4: Điền [ <DEST_DIR> ][/] [dim](Thư mục lưu trữ trong máy ảo)[/]")
     cur_dest = Prompt.ask("  Nhập thư mục đích trong VM (Enter để nhận gợi ý)", default="C:\\Light-Weight").strip()
 
-    console.print("\n[bold green]🎉 XONG! TẤT CẢ CÁC VỊ TRÍ ĐÃ ĐƯỢC ĐIỀN ĐẦY ĐỦ VÀO KHUÔN LỆNH:[/]")
-    if is_oneliner:
-        final_cmd = (
-            f'Invoke-WebRequest -Uri "http://{cur_ip}:{cur_port}/{cur_file}" -OutFile "{cur_dest}\\{cur_file}" -UseBasicParsing; '
-            f'Expand-Archive -Path "{cur_dest}\\{cur_file}" -DestinationPath "{cur_dest}" -Force; '
-            f'Remove-Item "{cur_dest}\\{cur_file}"'
-        )
-    else:
-        final_cmd = f'Invoke-WebRequest -Uri "http://{cur_ip}:{cur_port}/{cur_file}" -OutFile "{cur_dest}\\{cur_file}" -UseBasicParsing'
+    final_cmd = (
+        f'Invoke-WebRequest -Uri "http://{cur_ip}:{cur_port}/{cur_file}" -OutFile "{cur_dest}\\{cur_file}" -UseBasicParsing; '
+        f'Expand-Archive -Path "{cur_dest}\\{cur_file}" -DestinationPath "{cur_dest}" -Force'
+    )
 
-    console.print(Panel(Syntax(final_cmd, "powershell", theme="monokai", line_numbers=False), title="[bold green]Câu lệnh hoàn chỉnh (Copy dán vào PowerShell trong máy ảo)[/]", border_style="green"))
+    console.print("\n[bold green]🎉 HOÀN THÀNH CÂU LỆNH! (Copy dán vào PowerShell trong máy ảo):[/]")
+    console.print(Panel(Syntax(final_cmd, "powershell", theme="monokai", line_numbers=False), border_style="green"))
 
     # Mapping summary table
-    summary_tbl = Table(title="[bold yellow]BẢNG ĐỐI CHIẾU CÁC THAM SỐ BẠN VỪA ĐIỀN VÀO KHUÔN MẪU[/]", box=box.ROUNDED)
-    summary_tbl.add_column("Vị trí trong khuôn mẫu", style="bold cyan", width=22)
-    summary_tbl.add_column("Giá trị bạn vừa điền", style="bold green", width=26)
-    summary_tbl.add_column("Vị trí trong câu lệnh", style="yellow", width=20)
+    summary_tbl = Table(title="[bold yellow]BẢNG ĐỐI CHIẾU CÁC THAM SỐ VỪA ĐIỀN[/]", box=box.ROUNDED)
+    summary_tbl.add_column("Khuôn mẫu", style="bold cyan", width=18)
+    summary_tbl.add_column("Giá trị điền", style="bold green", width=24)
     summary_tbl.add_column("Ý nghĩa kỹ thuật", style="white")
-
-    summary_tbl.add_row("<HOST_IP>", cur_ip, "Sau http://", "Địa chỉ IP socket của máy thật để máy ảo kết nối tới.")
-    summary_tbl.add_row("<PORT>", cur_port, "Sau dấu :", "Cổng dịch vụ Web Server đang mở.")
-    summary_tbl.add_row("<FILE_NAME>", cur_file, "Sau dấu / cuối", "Endpoint tài nguyên file cần tải về.")
-    summary_tbl.add_row("<DEST_DIR>", cur_dest, "Trong -OutFile & -Dest", "Thư mục ổ đĩa bên trong máy ảo nhận file.")
+    summary_tbl.add_row("<HOST_IP>", cur_ip, "Địa chỉ IP máy thật để máy ảo kết nối tới.")
+    summary_tbl.add_row("<PORT>", cur_port, "Cổng TCP Web Server đang mở.")
+    summary_tbl.add_row("<FILE_NAME>", cur_file, "Tên file zip chứa dữ liệu mẫu và công cụ C#.")
+    summary_tbl.add_row("<DEST_DIR>", cur_dest, "Thư mục làm việc bên trong máy ảo Windows.")
     console.print(summary_tbl)
 
     Prompt.ask("\n[dim]Nhấn Enter để tiếp tục...[/]", default="")
@@ -1231,14 +1242,14 @@ def cmd_serve_syntax_interactive(default_ip: str = "192.168.200.1", default_port
 
     while True:
         menu_text = (
-            f"[bold cyan]── KHÁM PHÁ TƯƠNG TÁC CÚ PHÁP TẢI FILE (POWERSHELL & HTTP) ──────[/]\n"
-            f"[dim]Cấu hình mẫu hiện tại:[/] IP=[yellow]{target_ip}[/] | Port=[yellow]{target_port}[/] | File=[yellow]{target_file}[/]\n\n"
-            f"  [bold yellow]1[/] : [bold white]Invoke-WebRequest[/] (Cú pháp Cmdlet chuẩn của PowerShell 5.1 & Core)\n"
-            f"  [bold yellow]2[/] : [bold white]Expand-Archive[/] (Cú pháp giải nén tự động cấu trúc thư mục)\n"
-            f"  [bold yellow]3[/] : [bold white]System.Net.WebClient[/] (Cú pháp đối tượng .NET / Download Cradle)\n"
-            f"  [bold yellow]4[/] : [bold white]Lệnh 1 dòng trọn gói[/] (One-Liner: Tải ➔ Giải nén ➔ Tự xóa zip)\n"
-            f"  [bold yellow]5[/] : [bold green]Bộ tạo lệnh tùy biến tương tác[/] (Tự đổi IP/Port/Thư mục để xem lệnh đổi theo)\n"
-            f"  [bold yellow]0[/] : [dim]Quay lại Web Server[/]"
+            f"[bold cyan]── KHÁM PHÁ CÚ PHÁP CÁC LỆNH CHẠY MÁY ẢO & WEB SERVER ────────[/]\n"
+            f"[dim]Cấu hình hiện tại:[/] IP=[yellow]{target_ip}[/] | Port=[yellow]{target_port}[/] | File=[yellow]{target_file}[/]\n\n"
+            f"  [bold green]1[/] : [bold green]irm ... | iex[/] [bold white](Lệnh 1 dòng Auto-Runner - Tải, chạy 4 bước & gửi về)[/]\n"
+            f"  [bold cyan]2[/] : [bold cyan]Invoke-RestMethod POST[/] [bold white](Lệnh tự động đẩy kết quả zip từ VM về máy thật)[/]\n"
+            f"  [bold yellow]3[/] : [bold yellow]Invoke-WebRequest & Expand-Archive[/] [bold white](Lệnh tải & giải nén thủ công)[/]\n"
+            f"  [bold magenta]4[/] : [bold magenta]Compress-Archive[/] [bold white](Lệnh đóng gói nén kết quả thành file zip)[/]\n"
+            f"  [bold blue]5[/] : [bold blue]Bộ tập điền câu lệnh (Builder)[/] [dim](Tập điền tham số trực quan)[/]\n"
+            f"  [bold white]0[/] : [dim]Quay lại Web Server[/]"
         )
         console.print(Panel(menu_text, title="[bold cyan]Transfer Syntax Interactive Explorer[/]", box=box.ROUNDED, border_style="cyan"))
 
@@ -1247,66 +1258,70 @@ def cmd_serve_syntax_interactive(default_ip: str = "192.168.200.1", default_port
             break
 
         elif choice == "1":
-            cmd_str = f'Invoke-WebRequest -Uri "http://{target_ip}:{target_port}/{target_file}" -OutFile "C:\\Light-Weight\\{target_file}" -UseBasicParsing'
-            tbl = Table(title="[bold yellow]GIẢI PHẪU CÚ PHÁP: Invoke-WebRequest[/]", box=box.ROUNDED)
+            cmd_str = f"irm http://{target_ip}:{target_port}/vm_run_pipeline.ps1 | iex"
+            tbl = Table(title="[bold green]GIẢI PHẪU CÚ PHÁP: LỆNH 1 DÒNG SIÊU TỐC (AUTO-RUNNER)[/]", box=box.ROUNDED)
             tbl.add_column("Thành phần cú pháp", style="bold cyan", width=22)
-            tbl.add_column("Giá trị mẫu", style="bold green", width=30)
-            tbl.add_column("Giải thích ngữ nghĩa & Cơ chế", style="white")
+            tbl.add_column("Tên đầy đủ / Ý nghĩa", style="bold green", width=26)
+            tbl.add_column("Giải thích chi tiết & Cơ chế kỹ thuật", style="white")
 
-            tbl.add_row("Cmdlet chính", "Invoke-WebRequest", "Lệnh tích hợp sẵn của PowerShell gửi HTTP GET request lên máy chủ Web Server. Viết tắt là 'iwr' hoặc 'curl'.")
-            tbl.add_row("-Uri", f'"http://{target_ip}:{target_port}/{target_file}"', "Uniform Resource Identifier. Gồm giao thức 'http://', IP máy host, port dịch vụ, và tên tài nguyên.")
-            tbl.add_row("-OutFile", f'"C:\\Light-Weight\\{target_file}"', "Chỉ thị ghi trực tiếp luồng byte nhị phân tải về vào tệp tin trên ổ cứng của máy ảo Windows.")
-            tbl.add_row("-UseBasicParsing", "-UseBasicParsing", "RẤT QUAN TRỌNG: Ngăn PowerShell 5.1 gọi DOM của trình duyệt Internet Explorer (tránh lỗi khi IE chưa mở lần đầu).")
+            tbl.add_row("irm", "Invoke-RestMethod", "Cmdlet gốc của PowerShell gửi HTTP GET tải nội dung script từ Web Server về RAM. Không cần IE engine, không lưu file rác.")
+            tbl.add_row("http://.../vm_run_pipeline.ps1", "Endpoint Script trên Host", "Tệp kịch bản tự động hóa 4 bước do máy thật sinh ra và chia sẻ qua Web Server.")
+            tbl.add_row("| (Pipeline)", "Dẫn truyền dữ liệu", "Chuyển toàn bộ nội dung kịch bản vừa tải trực tiếp sang cho lệnh tiếp theo mà không thông qua ổ đĩa.")
+            tbl.add_row("iex", "Invoke-Expression", "Thực thi chuỗi lệnh PowerShell ngay lập tức trong bộ nhớ RAM (Fileless Execution). VM tự động chạy cả 4 bước và gửi kết quả về!")
 
-            console.print(Panel(Syntax(cmd_str, "powershell", theme="monokai", line_numbers=False), title="[bold green]Câu lệnh hoàn chỉnh (Copy chạy trong máy ảo)[/]", border_style="green"))
+            console.print(Panel(Syntax(cmd_str, "powershell", theme="monokai", line_numbers=False), title="[bold green]Lệnh 1 dòng (Dán vào PowerShell máy ảo là chạy trọn gói 100%)[/]", border_style="green"))
             console.print(tbl)
             Prompt.ask("\n[dim]Nhấn Enter để tiếp tục...[/]", default="")
 
         elif choice == "2":
-            cmd_str = f'Expand-Archive -Path "C:\\Light-Weight\\{target_file}" -DestinationPath "C:\\Light-Weight" -Force'
-            tbl = Table(title="[bold yellow]GIẢI PHẪU CÚ PHÁP: Expand-Archive[/]", box=box.ROUNDED)
+            cmd_str = f'Invoke-RestMethod -Uri "http://{target_ip}:{target_port}/upload" -Method Post -InFile "C:\\Light-Weight\\obfuscated_results.zip" -ContentType "application/zip"'
+            tbl = Table(title="[bold cyan]GIẢI PHẪU CÚ PHÁP: TỰ ĐỘNG GỬI KẾT QUẢ VỀ MÁY THẬT (POST /upload)[/]", box=box.ROUNDED)
             tbl.add_column("Thành phần cú pháp", style="bold cyan", width=22)
-            tbl.add_column("Giá trị mẫu", style="bold green", width=30)
-            tbl.add_column("Giải thích ngữ nghĩa & Cơ chế", style="white")
+            tbl.add_column("Giá trị mẫu", style="bold green", width=28)
+            tbl.add_column("Giải thích chi tiết", style="white")
 
-            tbl.add_row("Cmdlet chính", "Expand-Archive", "Giải nén tệp zip bằng thư viện System.IO.Compression. Tái lập nguyên vẹn các thư mục con (data/, tools/, vm_scripts/).")
-            tbl.add_row("-Path", f'"C:\\Light-Weight\\{target_file}"', "Đường dẫn tuyệt đối đến tệp zip vừa tải về.")
-            tbl.add_row("-DestinationPath", '"C:\\Light-Weight"', "Thư mục đích nơi các file giải nén sẽ được đặt vào.")
-            tbl.add_row("-Force", "-Force", "Bỏ qua xác nhận ghi đè nếu các tệp cũ đã tồn tại từ trước.")
+            tbl.add_row("Invoke-RestMethod", "Cmdlet HTTP REST Client", "Dùng để giao tiếp REST API / HTTP 2 chiều giữa máy ảo và máy thật.")
+            tbl.add_row("-Uri", f'"http://{target_ip}:{target_port}/upload"', "Đường dẫn endpoint nhận file trên Web Server máy thật.")
+            tbl.add_row("-Method Post", "Post", "Phương thức HTTP POST truyền tải luồng byte nhị phân của tệp zip ngược về máy chủ.")
+            tbl.add_row("-InFile", '"C:\\...\\obfuscated_results.zip"', "Đường dẫn tệp zip kết quả đã giải rối được nén trong máy ảo.")
+            tbl.add_row("-ContentType", '"application/zip"', "Định dạng MIME chuẩn để máy chủ máy thật nhận biết và lưu thành file .zip nguyên vẹn.")
 
-            console.print(Panel(Syntax(cmd_str, "powershell", theme="monokai", line_numbers=False), title="[bold green]Câu lệnh hoàn chỉnh[/]", border_style="green"))
+            console.print(Panel(Syntax(cmd_str, "powershell", theme="monokai", line_numbers=False), title="[bold cyan]Câu lệnh đẩy file kết quả về máy thật[/]", border_style="cyan"))
             console.print(tbl)
             Prompt.ask("\n[dim]Nhấn Enter để tiếp tục...[/]", default="")
 
         elif choice == "3":
-            cmd_str = f'(New-Object System.Net.WebClient).DownloadFile("http://{target_ip}:{target_port}/{target_file}", "C:\\Light-Weight\\{target_file}")'
-            tbl = Table(title="[bold yellow]GIẢI PHẪU CÚ PHÁP: System.Net.WebClient (Kỹ thuật Red Team)[/]", box=box.ROUNDED)
-            tbl.add_column("Thành phần cú pháp", style="bold cyan", width=24)
+            cmd_str = (
+                f'Invoke-WebRequest -Uri "http://{target_ip}:{target_port}/{target_file}" -OutFile "C:\\Light-Weight\\{target_file}" -UseBasicParsing;\n'
+                f'Expand-Archive -Path "C:\\Light-Weight\\{target_file}" -DestinationPath "C:\\Light-Weight" -Force'
+            )
+            tbl = Table(title="[bold yellow]GIẢI PHẪU CÚ PHÁP: TẢI & GIẢI NÉN THỦ CÔNG[/]", box=box.ROUNDED)
+            tbl.add_column("Thành phần cú pháp", style="bold cyan", width=22)
             tbl.add_column("Giá trị mẫu", style="bold green", width=28)
-            tbl.add_column("Giải thích ngữ nghĩa & Cơ chế", style="white")
+            tbl.add_column("Giải thích chi tiết", style="white")
 
-            tbl.add_row("New-Object", "New-Object", "Khởi tạo một thực thể đối tượng .NET CLR trực tiếp trong bộ nhớ tiến trình PowerShell.")
-            tbl.add_row("System.Net.WebClient", "System.Net.WebClient", "Lớp mạng nền tảng .NET chuyên xử lý HTTP request siêu nhẹ, không phụ thuộc vào cmdlet hay IE.")
-            tbl.add_row(".DownloadFile(url, dest)", 'DownloadFile(...)', "Phương thức đồng bộ (Synchronous) nhận URL nguồn và ghi byte trực tiếp ra file đích.")
-            tbl.add_row("Góc nhìn Obfuscation", "Download Cradle", "Kẻ tấn công rất thích cú pháp này vì dễ làm rối (ví dụ: băm chuỗi 'Net.'+'WebClient') để né Antivirus/YARA.")
+            tbl.add_row("Invoke-WebRequest", "Tải file HTTP GET", "Cmdlet tải file từ Web Server về lưu vào ổ đĩa máy ảo.")
+            tbl.add_row("-UseBasicParsing", "-UseBasicParsing", "RẤT QUAN TRỌNG: Ngăn PowerShell 5.1 gọi IE engine, tránh lỗi trình duyệt trong máy ảo mới cài.")
+            tbl.add_row("Expand-Archive", "Giải nén tệp zip", "Bung cấu trúc thư mục ra C:\\Light-Weight (tái lập thư mục data/, tools/, vm_scripts/).")
+            tbl.add_row("-Force", "-Force", "Bỏ qua hộp thoại xác nhận ghi đè nếu các tệp cũ đã tồn tại.")
 
-            console.print(Panel(Syntax(cmd_str, "powershell", theme="monokai", line_numbers=False), title="[bold green]Câu lệnh hoàn chỉnh[/]", border_style="green"))
+            console.print(Panel(Syntax(cmd_str, "powershell", theme="monokai", line_numbers=False), title="[bold yellow]Câu lệnh tải & giải nén thủ công[/]", border_style="yellow"))
             console.print(tbl)
             Prompt.ask("\n[dim]Nhấn Enter để tiếp tục...[/]", default="")
 
         elif choice == "4":
-            cmd_str = f'Invoke-WebRequest -Uri "http://{target_ip}:{target_port}/{target_file}" -OutFile "C:\\Light-Weight\\{target_file}" -UseBasicParsing; Expand-Archive -Path "C:\\Light-Weight\\{target_file}" -DestinationPath "C:\\Light-Weight" -Force; Remove-Item "C:\\Light-Weight\\{target_file}"'
-            tbl = Table(title="[bold yellow]GIẢI PHẪU CÚ PHÁP: Lệnh 1 Dòng Trọn Gói (One-Liner Pipeline)[/]", box=box.ROUNDED)
-            tbl.add_column("Bước", style="bold cyan", width=8)
-            tbl.add_column("Cú pháp", style="bold green", width=36)
-            tbl.add_column("Ý nghĩa trong tiến trình", style="white")
+            cmd_str = 'Compress-Archive -Path "C:\\Light-Weight\\data\\obfuscated" -DestinationPath "C:\\Light-Weight\\obfuscated_results.zip" -Force'
+            tbl = Table(title="[bold magenta]GIẢI PHẪU CÚ PHÁP: ĐÓNG GÓI KẾT QUẢ (COMPRESS-ARCHIVE)[/]", box=box.ROUNDED)
+            tbl.add_column("Thành phần cú pháp", style="bold cyan", width=22)
+            tbl.add_column("Giá trị mẫu", style="bold green", width=28)
+            tbl.add_column("Giải thích chi tiết", style="white")
 
-            tbl.add_row("1", f'Invoke-WebRequest ... -OutFile "{target_file}"', "Tải file zip từ máy chủ Web Server về đĩa (có thể viết tắt là 'iwr').")
-            tbl.add_row("Toán tử", "; (Chấm phẩy)", "Toán tử phân tách lệnh tuần tự trong PowerShell (thực hiện lệnh sau khi lệnh trước xong).")
-            tbl.add_row("2", 'Expand-Archive ... -Force', "Giải nén tệp zip bung cấu trúc thư mục ra C:\\Light-Weight.")
-            tbl.add_row("3", f'Remove-Item "{target_file}"', "Tự động xóa file zip sau khi đã giải nén xong để không để lại rác trên máy ảo.")
+            tbl.add_row("Compress-Archive", "Cmdlet nén dữ liệu", "Đóng gói toàn bộ thư mục dữ liệu giải rối thành 1 tệp zip duy nhất để tiện truyền qua mạng.")
+            tbl.add_row("-Path", '"C:\\...\\data\\obfuscated"', "Thư mục chứa kết quả làm rối (S1, S2, S3) và kết quả giải rối C#.")
+            tbl.add_row("-DestinationPath", '"C:\\...\\obfuscated_results.zip"', "Tên và vị trí tệp zip nén được sinh ra.")
+            tbl.add_row("-Force", "-Force", "Tự động ghi đè nếu file zip kết quả của lần chạy trước đã tồn tại.")
 
-            console.print(Panel(Syntax(cmd_str, "powershell", theme="monokai", line_numbers=False), title="[bold green]Chỉ cần dán duy nhất 1 dòng này vào PowerShell máy ảo là xong 100%![/]", border_style="green"))
+            console.print(Panel(Syntax(cmd_str, "powershell", theme="monokai", line_numbers=False), title="[bold magenta]Câu lệnh nén kết quả[/]", border_style="magenta"))
             console.print(tbl)
             Prompt.ask("\n[dim]Nhấn Enter để tiếp tục...[/]", default="")
 
@@ -1315,28 +1330,36 @@ def cmd_serve_syntax_interactive(default_ip: str = "192.168.200.1", default_port
 
 
 def cmd_serve_guide():
-    """Hiển thị tài liệu tham khảo và hướng dẫn chi tiết quy trình truyền tải file sang VMware."""
+    """Hiển thị tài liệu tham khảo và hướng dẫn chi tiết quy trình truyền tải file 2 chiều sang VMware."""
     render_header()
     guide_text = (
-        "[bold cyan]── TÀI LIỆU THAM KHẢO & QUY TRÌNH TRUYỀN TẢI FILE CHO MÁY ẢO ─────[/]\n\n"
-        "[bold yellow]1. Mục đích của Web Server trong Light-Weight:[/]\n"
-        "• Dùng để chuyển gói thử nghiệm [bold green]vm_pilot_package.zip[/] (chứa 200 script pilot + tool C# deobfuscator) "
-        "từ máy thật (Host) sang máy ảo VMware Win10 một cách an toàn và tức thì.\n"
-        "• Hoạt động độc lập bằng HTTP socket, không cần cài đặt driver VMware Tools, không lo lỗi clipboard hay drag & drop.\n\n"
-        "[bold yellow]2. Quy trình thực hiện chuẩn 3 bước:[/]\n"
-        "  [bold white]Bước 1: Chọn tệp[/] ➔ Mặc định chọn gói [cyan]vm_pilot_package.zip[/]. Bạn có thể bấm [cyan]2[/] để đổi file khác.\n"
-        "  [bold white]Bước 2: Xem lệnh mẫu[/] ➔ Nhìn vào khung 'XEM TRƯỚC LỆNH ĐỘNG' để xem câu lệnh PowerShell hoàn chỉnh đã được ghép nối.\n"
-        "  [bold white]Bước 3: Bật kết nối[/] ➔ Bấm [green]1 / start[/] để kích hoạt server. Lúc này màn hình Status sẽ hiện link và lệnh hoàn chỉnh.\n"
-        "  [bold white]Bước 4: Tải về & Dọn dẹp[/] ➔ Mở máy ảo dán lệnh tải về (1s). Tải xong, quay lại máy thật bấm [green]Enter[/] dừng server.\n\n"
+        "[bold cyan]── CẨM NANG VẬN HÀNH WEB SERVER 2 CHIỀU & THỰC THI TRONG VMWARE ────[/]\n\n"
+        "[bold yellow]1. Bản chất Web Server 2 chiều trong Light-Weight:[/]\n"
+        "• [bold green]Chiều đi (Host ➔ VM):[/] Máy thật mở socket HTTP để máy ảo tải gói dữ liệu [cyan]vm_pilot_package.zip[/] và script tự động.\n"
+        "• [bold green]Chiều về (VM ➔ Host):[/] Sau khi giải rối xong, máy ảo tự nén và gửi kết quả về máy thật qua [bold yellow]POST /upload[/].\n"
+        "• [bold white]Ưu điểm:[/][dim] Không cần cài driver VMware Tools, không bị lỗi clipboard hay kéo thả file giữa máy thật và máy ảo.[/]\n\n"
+        "[bold yellow]2. Quy trình thực hiện trọn gói 3 bước (Khuyên dùng):[/]\n"
+        "  [bold white]Bước 1 (Máy thật):[/] Bấm [bold green]1[/] (start) để kích hoạt Web Server lắng nghe trên máy thật.\n"
+        "  [bold white]Bước 2 (Máy ảo):[/] Mở PowerShell trong VMware Win10, dán duy nhất câu lệnh 1 dòng:\n"
+        "       [bold green]irm http://192.168.200.1:8080/vm_run_pipeline.ps1 | iex[/]\n"
+        "  [bold white]Bước 3 (Tự động hoàn toàn):[/] Máy ảo sẽ tự động chạy 4 bước tuần tự:\n"
+        "       [dim]• [1/4] Tải và giải nén gói Pilot vào C:\\Light-Weight[/]\n"
+        "       [dim]• [2/4] Chạy làm rối 200 script với Invoke-Obfuscation (có thanh tiến trình ETA)[/]\n"
+        "       [dim]• [3/4] Chạy giải rối bằng PowershellDeobfuscation.exe (có thanh tiến trình ETA)[/]\n"
+        "       [dim]• [4/4] Nén và tự động đẩy file kết quả về máy thật qua POST /upload[/]\n"
+        "  [bold white]Bước 4 (Thu hoạch):[/] Máy thật tự động bung nén vào thư mục [bold cyan]data/obfuscated[/]! Xong giai đoạn 2.\n\n"
         "[bold yellow]3. Xử lý sự cố thường gặp (Troubleshooting):[/]\n"
-        "• [dim]Không tải được trong máy ảo?[/] Kiểm tra card mạng máy ảo: Khuyên dùng chế độ [bold cyan]Host-Only[/] hoặc [bold cyan]NAT[/].\n"
-        "• [dim]Lỗi Internet Explorer engine?[/] Luôn thêm cờ [bold green]-UseBasicParsing[/] vào cuối lệnh Invoke-WebRequest.\n"
-        "• [dim]Windows Defender tự xóa file?[/] Vào Windows Security trong VM tắt Real-time protection trước khi chạy.\n\n"
-        "[bold yellow]4. Bước tiếp theo sau khi chạy xong trong máy ảo:[/]\n"
-        "• Nén thư mục kết quả [bold cyan]data/obfuscated[/] đưa về máy thật.\n"
-        "• Chuyển sang menu [bold yellow]10 (kaggle)[/] để đẩy notebook và huấn luyện mô hình phân loại (Table 4) trên Cloud!"
+        "• [bold white]Máy ảo không kết nối được tới Web Server?[/]\n"
+        "  - Kiểm tra card mạng máy ảo: Chuyển sang chế độ [bold cyan]NAT[/] (dải IP máy thật là [bold cyan]192.168.200.1[/]).\n"
+        "  - Thử mở trình duyệt trong VM và gõ: [cyan]http://192.168.200.1:8080[/] xem có mở được danh sách file không.\n"
+        "• [bold white]Windows Defender trong máy ảo tự xóa file?[/]\n"
+        "  - Vào [italic]Windows Security ➔ Virus & threat protection ➔ Manage settings ➔ Tắt Real-time protection[/].\n"
+        "• [bold white]Muốn chạy thủ công từng bước để quan sát?[/]\n"
+        "  - Tại menu Web Server, gõ [bold green]copy[/] để lấy đầy đủ lệnh 4 bước thủ công dạng text thuần không viền.\n\n"
+        "[bold yellow]4. Bước tiếp theo sau khi có kết quả giải rối:[/]\n"
+        "• Quay lại menu chính của CLI, chọn [bold yellow]10 (kaggle)[/] để đẩy notebook và huấn luyện mô hình phân loại trên Cloud!"
     )
-    console.print(Panel(guide_text, title="[bold cyan]Hướng dẫn & Tham khảo từ A-Z[/]", box=box.ROUNDED, border_style="cyan"))
+    console.print(Panel(guide_text, title="[bold cyan]Hướng dẫn Quy trình 2 Chiều & Xử lý sự cố từ A-Z[/]", box=box.ROUNDED, border_style="cyan"))
     Prompt.ask("\n[dim]Nhấn Enter để quay lại bảng điều khiển Web Server...[/]", default="")
 
 
@@ -1641,9 +1664,9 @@ def cmd_serve(port: int = 8080, directory: Optional[str] = None):
         action_tbl.add_row("[bold green]1[/] hoặc [bold green]start[/]", "[bold green]BẬT KẾT NỐI SERVER[/]", "[bold green]Khởi động socket 0.0.0.0 để máy ảo tải về[/]")
         action_tbl.add_row("2 hoặc file", "Chọn tệp chi tiết", "Mở danh sách tệp & thư mục để chọn theo số STT")
         action_tbl.add_row("3 hoặc port", "Đổi cổng kết nối", f"Thay đổi cổng TCP Server lắng nghe (Hiện tại: {cur_port})")
-        action_tbl.add_row("4 hoặc builder", "Bộ tập điền câu lệnh", "Khuôn mẫu lệnh PowerShell tương tác có gợi ý từng bước")
-        action_tbl.add_row("5 hoặc syntax", "Khám phá cú pháp", "Bóc tách ngữ nghĩa Invoke-WebRequest & Expand-Archive")
-        action_tbl.add_row("6 hoặc guide", "Hướng dẫn từ A-Z", "Xem tài liệu quy trình truyền tải và xử lý sự cố mạng")
+        action_tbl.add_row("4 hoặc builder", "Bộ tập điền câu lệnh", "Tập điền câu lệnh tương tác (One-Liner / Tải / Đẩy kết quả)")
+        action_tbl.add_row("5 hoặc syntax", "Khám phá cú pháp", "Giải thích cú pháp (irm | iex, POST /upload, tải & nén)")
+        action_tbl.add_row("6 hoặc guide", "Cẩm nang quy trình", "Quy trình kết nối 2 chiều Host ➔ VM và xử lý sự cố mạng")
         action_tbl.add_row("f1, f2, fa", "Đổi tệp chia sẻ nhanh", "Chọn trực tiếp tệp theo mã phím trên bảng tệp")
         action_tbl.add_row("ip hoặc net", "Đổi card mạng Host", f"Chuyển giữa NAT (192.168.200.1) và Host-Only (192.168.1.1)")
         if not has_zip:
