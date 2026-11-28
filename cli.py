@@ -798,6 +798,28 @@ def cmd_config():
     console.print("\n[bold green]✔ Cập nhật cấu hình thành công![/]\n")
 
 
+def do_restart_clean_and_repack():
+    """Hàm lõi dọn sạch kết quả cũ trong data/obfuscated và đóng gói lại gói vm_pilot_package.zip mới nhất."""
+    obf_dir = os.path.join(DATA_DIR, "obfuscated")
+    if os.path.exists(obf_dir):
+        try:
+            shutil.rmtree(obf_dir, ignore_errors=True)
+            console.print("[dim green]✔ Đã làm sạch data/obfuscated/[/]")
+        except Exception:
+            pass
+
+    old_zip = os.path.join(DATA_DIR, "obfuscated_results.zip")
+    if os.path.exists(old_zip):
+        try:
+            os.remove(old_zip)
+        except Exception:
+            pass
+
+    # Đóng gói lại VM
+    console.print("[bold cyan]Đang đóng gói lại gói Pilot mới nhất...[/]")
+    cmd_pack_vm()
+
+
 def cmd_restart():
     """Khởi động lại toàn bộ quy trình: Dọn kết quả cũ, đóng gói gói mới, và mở Web Server sẵn sàng."""
     render_header()
@@ -815,27 +837,9 @@ def cmd_restart():
     if not Confirm.ask("Bạn có muốn khởi động lại quy trình ngay bây giờ?", default=True):
         return
 
-    # 1. Dọn data/obfuscated
-    obf_dir = os.path.join(DATA_DIR, "obfuscated")
-    if os.path.exists(obf_dir):
-        try:
-            shutil.rmtree(obf_dir, ignore_errors=True)
-            console.print("[dim green]✔ Đã làm sạch data/obfuscated/[/]")
-        except Exception:
-            pass
+    do_restart_clean_and_repack()
 
-    old_zip = os.path.join(DATA_DIR, "obfuscated_results.zip")
-    if os.path.exists(old_zip):
-        try:
-            os.remove(old_zip)
-        except Exception:
-            pass
-
-    # 2. Đóng gói lại VM
-    console.print("[bold cyan]Đang đóng gói lại gói Pilot mới nhất...[/]")
-    cmd_pack_vm()
-
-    # 3. Mở Server
+    # Mở Server
     console.print("\n[bold green]✔ Đã khởi động lại sẵn sàng! Đang mở Web Server...[/]\n")
     cmd_serve()
 
@@ -2088,6 +2092,7 @@ def cmd_serve(port: int = 8080, directory: Optional[str] = None):
         action_tbl.add_row("4 hoặc builder", "Bộ tập điền câu lệnh", "Tập điền câu lệnh tương tác (One-Liner / Tải / Đẩy kết quả)")
         action_tbl.add_row("5 hoặc syntax", "Khám phá cú pháp", "Giải thích cú pháp (irm | iex, POST /upload, tải & nén)")
         action_tbl.add_row("6 hoặc guide", "Cẩm nang quy trình", "Quy trình kết nối 2 chiều Host ➔ VM và xử lý sự cố mạng")
+        action_tbl.add_row("[bold magenta]7[/] hoặc [bold magenta]restart[/]", "[bold magenta]Khởi động lại (Restart)[/]", "[bold magenta]Reset data cũ, đóng gói lại zip mới nhất để chạy phiên mới[/]")
         action_tbl.add_row("f1, f2, fa", "Đổi tệp chia sẻ nhanh", "Chọn trực tiếp tệp theo mã phím trên bảng tệp")
         action_tbl.add_row("ip hoặc net", "Đổi card mạng Host", f"Chuyển giữa NAT (192.168.200.1) và Host-Only (192.168.1.1)")
         if not has_zip:
@@ -2244,6 +2249,14 @@ def cmd_serve(port: int = 8080, directory: Optional[str] = None):
             else:
                 console.print("[yellow]File zip không tồn tại trên đĩa.[/]\n")
 
+        elif choice in ["7", "restart", "reboot", "clean-restart"]:
+            if Confirm.ask("[bold yellow]Bạn có muốn dọn dẹp data cũ và đóng gói lại phiên bản mới nhất ngay bây giờ?[/]", default=True):
+                do_restart_clean_and_repack()
+                selected_target = "vm_pilot_package.zip"
+                console.print("[bold green]✔ Đã khởi động lại quy trình thành công! Đã làm mới gói Pilot và kịch bản.[/]")
+                time.sleep(1)
+            continue
+
     # -------------------------------------------------------------
     # GIAI ĐOẠN BẬT SERVER & HIỂN THỊ STATUS ĐANG KẾT NỐI (SERVER ONLINE)
     # -------------------------------------------------------------
@@ -2341,13 +2354,20 @@ def cmd_serve(port: int = 8080, directory: Optional[str] = None):
         f"[bold cyan]🌐 Địa chỉ truy cập từ máy ảo VMware (Trình duyệt Edge/Chrome):[/]\n"
         f"{ip_list_text}\n\n"
         f"{ps_section}"
-        f"[bold white on #331111] [Nhấn Enter] để dừng Web Server, ngắt kết nối và giải phóng cổng {actual_port} [/]"
+        f"[bold white on #331111] [Nhấn Enter] để dừng Web Server, ngắt kết nối và giải phóng cổng {actual_port} [/]\n"
+        f"[dim]• Gợi ý: Gõ [bold magenta]r[/] hoặc [bold magenta]restart[/] rồi Enter nếu muốn Reset data và Đóng gói lại ngay.[/]"
     )
 
     console.print(Panel(panel_content, title="[bold cyan]TRẠNG THÁI WEB SERVER HIỆN TẠI (STATUS DASHBOARD)[/]", box=box.ROUNDED, border_style="green"))
 
     try:
-        Prompt.ask("\n[bold green]Server đang chạy... Nhấn Enter để ngắt kết nối[/]", default="")
+        srv_cmd = Prompt.ask("\n[bold green]Server đang chạy... Nhấn Enter để ngắt kết nối (hoặc gõ 'restart')[/]", default="").strip().lower()
+        if srv_cmd in ["r", "restart", "reboot"]:
+            httpd.shutdown()
+            console.print(f"[bold yellow]✔ Web Server đã dừng để tiến hành Restart.[/]")
+            do_restart_clean_and_repack()
+            cmd_serve(port=actual_port, directory=serve_dir)
+            return
     except (KeyboardInterrupt, EOFError):
         pass
     finally:
