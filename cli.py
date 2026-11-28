@@ -1646,7 +1646,6 @@ def cmd_serve(port: int = 8080, directory: Optional[str] = None):
         action_tbl.add_row("6 hoặc guide", "Hướng dẫn từ A-Z", "Xem tài liệu quy trình truyền tải và xử lý sự cố mạng")
         action_tbl.add_row("f1, f2, fa", "Đổi tệp chia sẻ nhanh", "Chọn trực tiếp tệp theo mã phím trên bảng tệp")
         action_tbl.add_row("ip hoặc net", "Đổi card mạng Host", f"Chuyển giữa NAT (192.168.200.1) và Host-Only (192.168.1.1)")
-        action_tbl.add_row("10 hoặc kaggle", "Chuyển sang Kaggle", "Mở menu Kaggle Cloud để xem hướng dẫn và đẩy mô hình")
         if not has_zip:
             action_tbl.add_row("[bold yellow]pack[/]", "[bold yellow]Đóng gói Pilot Zip[/]", "Tự động đóng gói vm_pilot_package.zip")
         if has_zip:
@@ -1662,9 +1661,6 @@ def cmd_serve(port: int = 8080, directory: Optional[str] = None):
 
         elif choice in ["copy", "c", "script", "clipboard", "cmds", "all-cmds"]:
             cmd_serve_copy_plain(primary_ip, cur_port, pipeline_target)
-
-        if choice in ["0", "back", "b", "q"]:
-            return
 
         elif choice in ["1", "start", "run", "ok", "connect"]:
             # Bắt đầu kết nối sau khi người dùng đã nhập xong
@@ -1780,9 +1776,6 @@ def cmd_serve(port: int = 8080, directory: Optional[str] = None):
 
         elif choice in ["6", "guide", "help", "h", "tham-khao", "huong-dan", "?"]:
             cmd_serve_guide()
-
-        elif choice in ["10", "kaggle", "cloud"]:
-            cmd_kaggle()
 
         elif choice in ["del-zip", "del", "delete", "rm"]:
             if has_zip:
