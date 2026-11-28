@@ -49,4 +49,11 @@ def evaluate_batch_similarity(pairs: List[Tuple[str, str]], output_file: str = "
     with open(output_file, "w", encoding="utf-8") as fp:
         json.dump(summary, fp, indent=2)
 
+    csv_file = output_file.replace(".json", ".csv")
+    try:
+        import pandas as pd
+        pd.DataFrame(results).to_csv(csv_file, index=False)
+    except Exception:
+        pass
+
     return summary
