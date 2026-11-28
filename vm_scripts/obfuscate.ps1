@@ -1,4 +1,4 @@
-﻿# PowerShell 5.1 automation for Obfuscation (CCS '19 S1-S4) inside VM
+﻿﻿# PowerShell 5.1 automation for Obfuscation (CCS '19 S1-S4) inside VM
 param(
     [string]$InputDir = "C:\Light-Weight\data\pilot",
     [string]$OutputDir = "C:\Light-Weight\data\obfuscated"

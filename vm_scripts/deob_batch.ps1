@@ -1,4 +1,4 @@
-﻿# Batch deobfuscation using PowershellDeobfuscation.exe inside VM
+﻿﻿# Batch deobfuscation using PowershellDeobfuscation.exe inside VM
 param(
     [string]$DeobExe = "C:\Light-Weight\tools\PowershellDeobfuscation.exe",
     [string]$TargetDir = "C:\Light-Weight\data\obfuscated"

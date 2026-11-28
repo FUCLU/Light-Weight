@@ -1349,7 +1349,7 @@ Write-Host ("`n`n[+] HOÀN TẤT LÀM RỐI $total SCRIPTS THÀNH CÔNG TRONG {0
 Write-Host "Tổng cộng $totalObf mẫu biến thể mã rối (S1-S4) đã sẵn sàng tại $OutputDir." -ForegroundColor Cyan
 """
         try:
-            with open(obf_ps1, "w", encoding="utf-8") as fp:
+            with open(obf_ps1, "w", encoding="utf-8-sig") as fp:
                 fp.write(content)
         except Exception:
             pass
@@ -1404,7 +1404,7 @@ Write-Host ("`n`n[+] HOÀN TẤT GIẢI RỐI $total MẪU THÀNH CÔNG TRONG {0
 Write-Host "Tất cả các file *_deob.ps1 đã được tạo thành công!" -ForegroundColor Cyan
 """
         try:
-            with open(deob_ps1, "w", encoding="utf-8") as fp:
+            with open(deob_ps1, "w", encoding="utf-8-sig") as fp:
                 fp.write(content)
         except Exception:
             pass
@@ -1835,6 +1835,12 @@ class TwoWaySyncHTTPRequestHandler(SimpleHTTPRequestHandler):
     def __init__(self, *args, directory=None, **kwargs):
         super().__init__(*args, directory=directory, **kwargs)
 
+    def guess_type(self, path):
+        ctype = super().guess_type(path)
+        if path.endswith(".ps1") or (ctype and ctype.startswith("text/")):
+            return "text/plain; charset=utf-8"
+        return ctype
+
     def do_POST(self):
         if self.path.startswith("/upload"):
             content_length = int(self.headers.get("Content-Length", 0))
@@ -1971,7 +1977,7 @@ try {{
 }}
 """
     try:
-        with open(script_path, "w", encoding="utf-8") as f:
+        with open(script_path, "w", encoding="utf-8-sig") as f:
             f.write(content)
     except Exception:
         pass
