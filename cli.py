@@ -2103,10 +2103,10 @@ def cmd_serve(port: int = 8080, directory: Optional[str] = None):
         all_files = [f for f in sorted(os.listdir(serve_dir)) if os.path.isfile(os.path.join(serve_dir, f))]
         all_subdirs = [d for d in sorted(os.listdir(serve_dir)) if os.path.isdir(os.path.join(serve_dir, d))]
 
-        file_tbl = Table(box=box.SIMPLE, show_header=True, header_style="bold yellow", pad_edge=False)
+        file_tbl = Table(box=box.SIMPLE, show_header=True, header_style="bold cyan", pad_edge=False)
         file_tbl.add_column("Phím", style="bold cyan", width=8, justify="center")
         file_tbl.add_column("Tên tệp / Thư mục chia sẻ", style="bold white")
-        file_tbl.add_column("Kích thước", style="dim magenta", justify="right")
+        file_tbl.add_column("Kích thước", style="dim cyan", justify="right")
         file_tbl.add_column("Trạng thái", width=22)
 
         file_key_map = {}
@@ -2169,26 +2169,26 @@ def cmd_serve(port: int = 8080, directory: Optional[str] = None):
         ))
 
         # 4. DANH SÁCH LỰA CHỌN THAO TÁC DẠNG LIST RÕ RÀNG (SỐ THỨ TỰ PHÍA TRƯỚC)
-        action_tbl = Table(title="[bold yellow]DANH SÁCH LỰA CHỌN THAO TÁC[/]", box=box.ROUNDED, pad_edge=False, show_header=True, header_style="bold cyan")
+        action_tbl = Table(title="[bold cyan]DANH SÁCH LỰA CHỌN THAO TÁC[/]", box=box.ROUNDED, pad_edge=False, show_header=True, header_style="bold cyan")
         action_tbl.add_column("Số thứ tự / Phím", style="bold cyan", width=18)
         action_tbl.add_column("Thao tác thực hiện", style="bold white", width=26)
         action_tbl.add_column("Mô tả chi tiết", style="white")
 
-        action_tbl.add_row("[bold green]copy[/] hoặc [bold green]script[/]", "[bold green]Sao chép kịch bản VM[/]", "[bold green]In text thuần sạch sẽ để quét chuột copy không dính viền[/]")
-        action_tbl.add_row("[bold green]1[/] hoặc [bold green]start[/]", "[bold green]BẬT KẾT NỐI SERVER[/]", "[bold green]Khởi động socket 0.0.0.0 để máy ảo tải về[/]")
-        action_tbl.add_row("2 hoặc file", "Chọn tệp chi tiết", "Mở danh sách tệp & thư mục để chọn theo số STT")
-        action_tbl.add_row("3 hoặc port", "Đổi cổng kết nối", f"Thay đổi cổng TCP Server lắng nghe (Hiện tại: {cur_port})")
-        action_tbl.add_row("4 hoặc builder", "Bộ tập điền câu lệnh", "Tập điền câu lệnh tương tác (One-Liner / Tải / Đẩy kết quả)")
-        action_tbl.add_row("5 hoặc syntax", "Khám phá cú pháp", "Giải thích cú pháp (irm | iex, POST /upload, tải & nén)")
-        action_tbl.add_row("6 hoặc guide", "Cẩm nang quy trình", "Quy trình kết nối 2 chiều Host ➔ VM và xử lý sự cố mạng")
-        action_tbl.add_row("[bold magenta]7[/] hoặc [bold magenta]restart[/]", "[bold magenta]Khởi động lại (Restart)[/]", "[bold magenta]Reset data cũ, đóng gói lại zip mới nhất để chạy phiên mới[/]")
+        action_tbl.add_row("copy [dim]hoặc script[/]", "Sao chép kịch bản VM", "In text thuần sạch sẽ để quét chuột copy không dính viền")
+        action_tbl.add_row("1 [dim]hoặc start[/]", "Bật kết nối Server", "Khởi động socket 0.0.0.0 để máy ảo tải về")
+        action_tbl.add_row("2 [dim]hoặc file[/]", "Chọn tệp chi tiết", "Mở danh sách tệp & thư mục để chọn theo số STT")
+        action_tbl.add_row("3 [dim]hoặc port[/]", "Đổi cổng kết nối", f"Thay đổi cổng TCP Server lắng nghe (Hiện tại: {cur_port})")
+        action_tbl.add_row("4 [dim]hoặc builder[/]", "Bộ tập điền câu lệnh", "Tập điền câu lệnh tương tác (One-Liner / Tải / Đẩy kết quả)")
+        action_tbl.add_row("5 [dim]hoặc syntax[/]", "Khám phá cú pháp", "Giải thích cú pháp (irm | iex, POST /upload, tải & nén)")
+        action_tbl.add_row("6 [dim]hoặc guide[/]", "Cẩm nang quy trình", "Quy trình kết nối 2 chiều Host ➔ VM và xử lý sự cố mạng")
+        action_tbl.add_row("7 [dim]hoặc restart[/]", "Khởi động lại (Restart)", "Reset data cũ, đóng gói lại zip mới nhất để chạy phiên mới")
         action_tbl.add_row("f1, f2, fa", "Đổi tệp chia sẻ nhanh", "Chọn trực tiếp tệp theo mã phím trên bảng tệp")
-        action_tbl.add_row("ip hoặc net", "Đổi card mạng Host", f"Chuyển giữa NAT (192.168.200.1) và Host-Only (192.168.1.1)")
+        action_tbl.add_row("ip [dim]hoặc net[/]", "Đổi card mạng Host", f"Chuyển giữa NAT (192.168.200.1) và Host-Only (192.168.1.1)")
         if not has_zip:
-            action_tbl.add_row("[bold yellow]pack[/]", "[bold yellow]Đóng gói Pilot Zip[/]", "Tự động đóng gói vm_pilot_package.zip")
+            action_tbl.add_row("pack", "Đóng gói Pilot Zip", "Tự động đóng gói vm_pilot_package.zip")
         if has_zip:
-            action_tbl.add_row("[dim red]del-zip[/]", "Xóa file gói zip", "Xóa file vm_pilot_package.zip để dọn dẹp ổ đĩa")
-        action_tbl.add_row("0 hoặc back", "Quay lại", "Trở về menu chính của Light-Weight CLI")
+            action_tbl.add_row("del-zip", "Xóa file gói zip", "Xóa file vm_pilot_package.zip để dọn dẹp ổ đĩa")
+        action_tbl.add_row("0 [dim]hoặc back[/]", "Quay lại", "Trở về menu chính của Light-Weight CLI")
 
         console.print(action_tbl)
 
