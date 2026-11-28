@@ -14,6 +14,10 @@ import shutil
 import argparse
 import subprocess
 import re
+import socket
+import threading
+import functools
+from http.server import HTTPServer, SimpleHTTPRequestHandler
 from typing import Optional, List, Dict
 
 BASE_DIR = os.path.dirname(os.path.abspath(__file__))
@@ -1044,13 +1048,102 @@ def cmd_pack_vm():
         f"• File nén: [bold yellow]{zip_target}[/] ({sz_mb:.2f} MB)\n"
         f"• Chứa: [bold]{len(pilot_files)} script pilot[/], [bold]{len(vm_script_files)} script automation[/], và [bold]{len(tool_files)} binary C# deobfuscator[/].\n\n"
         f"[bold cyan]Các bước tiếp theo trong VMware Win10-Lab:[/]\n"
-        f"1. Copy file [yellow]{zip_target}[/] vào máy ảo qua Shared Folder hoặc kéo thả.\n"
+        f"1. Copy file [yellow]{zip_target}[/] vào máy ảo qua Web Server, Shared Folder hoặc kéo thả.\n"
         f"2. Giải nén vào [bold]C:\\Light-Weight\\[/] (đã có sẵn cả tools và scripts).\n"
         f"3. Chạy [italic]powershell -ExecutionPolicy Bypass -File vm_scripts\\obfuscate.ps1[/] để làm rối S1-S4.\n"
         f"4. Chạy [italic]powershell -ExecutionPolicy Bypass -File vm_scripts\\deob_batch.ps1[/] để giải rối.\n"
         f"5. Copy kết quả thư mục [bold]data/obfuscated/[/] về lại Host để đối chiếu Table 4 & 5.",
         border_style="green"
     ))
+
+    if Confirm.ask("\n[bold cyan]Bạn có muốn khởi động Web Server ngay bây giờ để tải gói này vào máy ảo không?[/]", default=True):
+        cmd_serve()
+
+
+def cmd_serve(port: int = 8080, directory: Optional[str] = None):
+    """Khởi động Web Server HTTP nội bộ để chia sẻ gói thử nghiệm sang máy ảo VMware."""
+    render_header()
+    serve_dir = os.path.abspath(directory or RESULTS_DIR)
+    if not os.path.exists(serve_dir):
+        os.makedirs(serve_dir, exist_ok=True)
+
+    # Detect local IP addresses
+    detected_ips = []
+    try:
+        _, _, ips = socket.gethostbyname_ex(socket.gethostname())
+        for ip in ips:
+            if not ip.startswith("127.") and not ip.startswith("169.254."):
+                detected_ips.append(ip)
+    except Exception:
+        pass
+
+    if not detected_ips:
+        detected_ips = ["127.0.0.1"]
+
+    # Sort IPs so VMware VMnet (192.168.200.x, etc.) and private LANs come first
+    def ip_prio(ip):
+        if "192.168.200." in ip:
+            return 0
+        if ip.startswith("192.168."):
+            return 1
+        if ip.startswith("10."):
+            return 2
+        if ip.startswith("172."):
+            return 3
+        return 4
+
+    detected_ips.sort(key=ip_prio)
+    primary_ip = detected_ips[0]
+
+    zip_name = "vm_pilot_package.zip"
+    has_zip = os.path.exists(os.path.join(serve_dir, zip_name))
+
+    handler = functools.partial(SimpleHTTPRequestHandler, directory=serve_dir)
+    httpd = None
+    actual_port = port
+    for test_p in [port, port + 1, port + 2, 8000, 8888]:
+        try:
+            httpd = HTTPServer(("0.0.0.0", test_p), handler)
+            actual_port = test_p
+            break
+        except OSError:
+            continue
+
+    if not httpd:
+        console.print(f"[bold red]✘ Không thể mở bất kỳ port nào quanh {port}. Vui lòng thử lại sau.[/]")
+        return
+
+    server_thread = threading.Thread(target=httpd.serve_forever, daemon=True)
+    server_thread.start()
+
+    ip_rows = []
+    for ip in detected_ips:
+        tag = "[bold cyan]Khuyên dùng cho VMware VMnet[/]" if ("192.168.200." in ip or ip == primary_ip) else "[dim]Mạng LAN / Host[/]"
+        ip_rows.append(f"  • [bold yellow]http://{ip}:{actual_port}/{zip_name}[/]  ({tag})")
+    ip_list_text = "\n".join(ip_rows)
+
+    ps_download_cmd = f'Invoke-WebRequest -Uri "http://{primary_ip}:{actual_port}/{zip_name}" -OutFile "C:\\Light-Weight\\{zip_name}"'
+
+    panel_content = (
+        f"[bold green]✔ Web Server nội bộ đang hoạt động tại cổng[/] [bold yellow]{actual_port}[/]\n"
+        f"Thư mục chia sẻ: [cyan]{serve_dir}[/]\n\n"
+        f"[bold cyan]1. Link tải trực tiếp từ máy ảo VMware (Trình duyệt Edge/Chrome):[/]\n"
+        f"{ip_list_text}\n\n"
+        f"[bold cyan]2. Hoặc tải tự động bằng 1 dòng PowerShell trong máy ảo Win10:[/]\n"
+        f"  [bold white]{ps_download_cmd}[/]\n\n"
+        f"[dim yellow]Trạng thái file:[/] [bold]{zip_name}[/] ({'[green]Đã sẵn sàng trên đĩa[/]' if has_zip else '[red]Chưa có file - hãy chạy lệnh pack-vm trước[/]'})\n\n"
+        f"[bold green]Nhấn [Enter] để dừng Web Server và quay lại menu chính.[/]"
+    )
+
+    console.print(Panel(panel_content, title="[bold cyan]VMware HTTP File Server (Chia sẻ sang Máy ảo)[/]", box=box.ROUNDED, border_style="cyan"))
+
+    try:
+        Prompt.ask("\n[bold green]Server đang lắng nghe kết nối... Nhấn Enter để dừng[/]", default="")
+    except (KeyboardInterrupt, EOFError):
+        pass
+    finally:
+        httpd.shutdown()
+        console.print("[bold yellow]✔ Web Server đã dừng an toàn.[/]\n")
 
 
 def cmd_cleanup():
@@ -1674,17 +1767,18 @@ def cmd_interactive():
         "  [bold yellow]7[/] hoặc [bold white]split[/]         : Chia tập train/val/test/pilot GroupKFold theo Repo (split_dataset.py)\n\n"
         "[bold cyan]BƯỚC 3: CHẠY THỰC NGHIỆM TIẾP THEO (STAGE 2 ➔ 4)[/]\n"
         "  [bold yellow]8[/] hoặc [bold white]pack-vm[/]       : [Stage 2] Đóng gói Pilot (200 script) & Script tự động cho VM\n"
-        "  [bold yellow]9[/] hoặc [bold white]train[/]         : [Stage 3] Huấn luyện Logistic Regression (Table 4)\n"
-        " [bold yellow]10[/] hoặc [bold white]detect[/]        : [Stage 4] Algorithm 1 AST Similarity & FP-Growth (Table 5 & 6)\n\n"
+        "  [bold yellow]9[/] hoặc [bold white]serve[/]         : [Stage 2] [bold green]Mở Web Server chia sẻ gói pilot zip cho máy ảo VMware[/]\n"
+        " [bold yellow]10[/] hoặc [bold white]train[/]         : [Stage 3] Huấn luyện Logistic Regression (Table 4)\n"
+        " [bold yellow]11[/] hoặc [bold white]detect[/]        : [Stage 4] Algorithm 1 AST Similarity & FP-Growth (Table 5 & 6)\n\n"
         "[bold cyan]CÔNG CỤ KHÁM PHÁ OUTPUT & DỌN DẸP[/]\n"
-        " [bold yellow]11[/] hoặc [bold white]inspect[/]       : [bold magenta][Khám phá] Trực quan hóa 4 kiểu làm rối & Cơ chế giải mã AST (CCS '19)[/]\n"
-        " [bold yellow]12[/] hoặc [bold white]tree[/]          : [bold green][Khám phá] Cây thư mục Output 5 tầng phân cấp (Tree Explorer)[/]\n"
-        " [bold yellow]13[/] hoặc [bold white]clean-results[/] : [bold yellow][Dọn dẹp] Quản lý & Xóa kết quả deobfuscated theo ngày tháng (chạy lại sạch sẽ)[/]\n\n"
+        " [bold yellow]12[/] hoặc [bold white]inspect[/]       : [bold magenta][Khám phá] Trực quan hóa 4 kiểu làm rối & Cơ chế giải mã AST (CCS '19)[/]\n"
+        " [bold yellow]13[/] hoặc [bold white]tree[/]          : [bold green][Khám phá] Cây thư mục Output 5 tầng phân cấp (Tree Explorer)[/]\n"
+        " [bold yellow]14[/] hoặc [bold white]clean-results[/] : [bold yellow][Dọn dẹp] Quản lý & Xóa kết quả deobfuscated theo ngày tháng (chạy lại sạch sẽ)[/]\n\n"
         "[dim]TIỆN ÍCH:[/] [cyan]menu[/] (hiện lại menu)  |  [cyan]clear[/] (xóa màn hình)  |  [cyan]exit[/] (thoát)"
     )
     console.print(Panel(
         menu_text,
-        title="[bold cyan]Interactive Shell (REPL) - Chọn số 1-13 hoặc gõ tên lệnh[/]",
+        title="[bold cyan]Interactive Shell (REPL) - Chọn số 1-14 hoặc gõ tên lệnh[/]",
         box=box.ROUNDED,
         border_style="cyan"
     ))
@@ -1706,7 +1800,7 @@ def cmd_interactive():
             elif base_cmd in ["menu", "help", "h"]:
                 console.print(Panel(
                     menu_text,
-                    title="[bold cyan]Interactive Shell (REPL) - Chọn số 1-13 hoặc gõ tên lệnh[/]",
+                    title="[bold cyan]Interactive Shell (REPL) - Chọn số 1-14 hoặc gõ tên lệnh[/]",
                     box=box.ROUNDED,
                     border_style="cyan"
                 ))
@@ -1730,16 +1824,19 @@ def cmd_interactive():
                 cmd_split()
             elif base_cmd in ["8", "pack-vm", "pack_vm", "pilot-vm", "pilot"]:
                 cmd_pack_vm()
-            elif base_cmd in ["9", "train"]:
+            elif base_cmd in ["9", "serve", "server", "http", "share"]:
+                port = int(parts[1]) if len(parts) > 1 and parts[1].isdigit() else 8080
+                cmd_serve(port)
+            elif base_cmd in ["10", "train"]:
                 cmd_train()
-            elif base_cmd in ["10", "detect", "eval"]:
+            elif base_cmd in ["11", "detect", "eval"]:
                 cmd_detect()
-            elif base_cmd in ["11", "inspect", "demo", "deobf", "ast"]:
+            elif base_cmd in ["12", "inspect", "demo", "deobf", "ast"]:
                 target_sample = parts[1] if len(parts) > 1 else None
                 cmd_inspect(target_sample)
-            elif base_cmd in ["12", "tree", "output-tree", "explorer"]:
+            elif base_cmd in ["13", "tree", "output-tree", "explorer"]:
                 cmd_tree()
-            elif base_cmd in ["13", "clean-results", "results-clean", "reset-results", "del-results"]:
+            elif base_cmd in ["14", "clean-results", "results-clean", "reset-results", "del-results"]:
                 cmd_clean_results()
             elif base_cmd in ["reset"]:
                 cmd_reset_data()
@@ -1816,6 +1913,10 @@ def main():
     # clean-results
     subparsers.add_parser("clean-results", aliases=["results-clean", "reset-results"], help="Quản lý và xóa các phiên kết quả giải mã deobfuscated theo ngày tháng")
 
+    # serve / share
+    srv_p = subparsers.add_parser("serve", aliases=["server", "http", "share"], help="Mở Web Server nội bộ chia sẻ gói vm_pilot_package.zip cho VMware")
+    srv_p.add_argument("-p", "--port", type=int, default=8080, help="Cổng lắng nghe HTTP (mặc định: 8080)")
+
     args = parser.parse_args()
 
     if args.subcommand == "interactive" or not args.subcommand:
@@ -1840,6 +1941,8 @@ def main():
         cmd_clean_results()
     elif args.subcommand == "pack-vm":
         cmd_pack_vm()
+    elif args.subcommand in ["serve", "server", "http", "share"]:
+        cmd_serve(args.port)
     elif args.subcommand == "cleanup":
         cmd_cleanup()
     elif args.subcommand == "train":
