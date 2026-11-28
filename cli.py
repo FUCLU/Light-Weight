@@ -727,7 +727,20 @@ def render_output_tree():
                 k_mtime = time.strftime("%Y-%m-%d %H:%M", time.localtime(os.path.getmtime(k_path)))
                 kg_node.add(f"[white]{kf}[/] [dim magenta]({k_sz_str})[/] [dim cyan]📅 {k_mtime}[/]")
 
-    if not res_files and not (os.path.isdir(kg_dir) and os.listdir(kg_dir)):
+    # 5.3 sessions/ (Lưu trữ các phiên đồng bộ VMware theo Ngày_Giờ)
+    sess_dir = os.path.join(RESULTS_DIR, "sessions")
+    if os.path.isdir(sess_dir):
+        sub_sess = sorted([d for d in os.listdir(sess_dir) if os.path.isdir(os.path.join(sess_dir, d))], reverse=True)
+        if sub_sess:
+            s_root = r_node.add(f"[bold yellow]📁 sessions/ (Lịch sử các phiên VMware theo Ngày-Giờ)[/] [dim]({len(sub_sess)} phiên)[/]")
+            for sname in sub_sess:
+                s_path = os.path.join(sess_dir, sname)
+                s_zip = os.path.join(s_path, "obfuscated_results.zip")
+                sz_str = f"{os.path.getsize(s_zip)/(1024*1024):.2f} MB" if os.path.exists(s_zip) else "Thư mục"
+                disp_sname = sname.replace("_", " ")
+                s_root.add(f"[bold white]📅 {disp_sname}/[/] [dim cyan]({sz_str})[/]")
+
+    if not res_files and not (os.path.isdir(kg_dir) and os.listdir(kg_dir)) and not (os.path.isdir(sess_dir) and os.listdir(sess_dir)):
         r_node.add("[dim yellow](Chưa có artifact kết quả - chạy train hoặc inspect để sinh)[/]")
 
     console.print(Panel(root_tree, title="[bold green]CÂY PHÂN CẤP DỮ LIỆU & KẾT QUẢ THỰC NGHIỆM (ECOSYSTEM TREE)[/]", box=box.ROUNDED, border_style="green"))
@@ -785,56 +798,138 @@ def cmd_config():
     console.print("\n[bold green]✔ Cập nhật cấu hình thành công![/]\n")
 
 
-def cmd_clean_results():
-    """Quản lý và dọn dẹp các phiên kết quả giải mã và artifact thực nghiệm để chạy lại sạch sẽ."""
+def cmd_restart():
+    """Khởi động lại toàn bộ quy trình: Dọn kết quả cũ, đóng gói gói mới, và mở Web Server sẵn sàng."""
     render_header()
     console.print(Panel(
-        "[bold cyan]── QUẢN LÝ & XÓA KẾT QUẢ THỰC NGHIỆM (RESULTS CLEANUP & RESET) ──[/]\n"
-        "Xóa các phiên giải mã cũ hoặc kết quả test tạm thời để chuẩn bị chạy lại từ đầu sạch sẽ.",
+        "[bold yellow]── RESTART: KHỞI ĐỘNG LẠI QUY TRÌNH THỰC NGHIỆM TỪ ĐẦU ─────────[/]\n\n"
+        "Thao tác này sẽ giúp bạn chạy lại một phiên mới hoàn toàn sạch sẽ:\n"
+        "1. Dọn dẹp dữ liệu giải rối hiện tại trong [cyan]data/obfuscated/[/].\n"
+        "2. Tự động đóng gói lại gói [bold cyan]vm_pilot_package.zip[/] (5.25 MB) chứa đầy đủ tools.\n"
+        "3. Tự động sinh lại kịch bản [bold cyan]vm_run_pipeline.ps1[/] chuẩn xác.\n"
+        "4. Tự động mở Web Server để máy ảo VMware kết nối tải về.",
+        title="[bold yellow]Lệnh Restart Hệ Thống[/]",
+        box=box.ROUNDED,
+        border_style="yellow"
+    ))
+    if not Confirm.ask("Bạn có muốn khởi động lại quy trình ngay bây giờ?", default=True):
+        return
+
+    # 1. Dọn data/obfuscated
+    obf_dir = os.path.join(DATA_DIR, "obfuscated")
+    if os.path.exists(obf_dir):
+        try:
+            shutil.rmtree(obf_dir, ignore_errors=True)
+            console.print("[dim green]✔ Đã làm sạch data/obfuscated/[/]")
+        except Exception:
+            pass
+
+    old_zip = os.path.join(DATA_DIR, "obfuscated_results.zip")
+    if os.path.exists(old_zip):
+        try:
+            os.remove(old_zip)
+        except Exception:
+            pass
+
+    # 2. Đóng gói lại VM
+    console.print("[bold cyan]Đang đóng gói lại gói Pilot mới nhất...[/]")
+    cmd_pack_vm()
+
+    # 3. Mở Server
+    console.print("\n[bold green]✔ Đã khởi động lại sẵn sàng! Đang mở Web Server...[/]\n")
+    cmd_serve()
+
+
+def cmd_clean_results():
+    """Quản lý các phiên bản lưu theo Ngày-Tháng-Năm-Giờ, xóa đích danh hoặc khôi phục phiên bản chọn."""
+    render_header()
+    console.print(Panel(
+        "[bold cyan]── QUẢN LÝ CÁC PHIÊN BẢN KẾT QUẢ THEO NGÀY - THÁNG - NĂM - GIỜ ──[/]\n"
+        "Toàn bộ kết quả được đánh dấu thời gian (Timestamp YYYY-MM-DD HH:MM:SS).\n"
+        "Bạn có thể chọn xóa đích danh phiên bản theo STT, khôi phục phiên bản, hoặc restart chạy lại.",
         border_style="cyan"
     ))
-    deob_dir = os.path.join(RESULTS_DIR, "deobfuscated")
-    date_folders = [d for d in os.listdir(deob_dir) if os.path.isdir(os.path.join(deob_dir, d)) and re.match(r"^\d{4}-\d{2}-\d{2}$", d)] if os.path.exists(deob_dir) else []
-    legacy_folders = [d for d in os.listdir(deob_dir) if os.path.isdir(os.path.join(deob_dir, d)) and not re.match(r"^\d{4}-\d{2}-\d{2}$", d)] if os.path.exists(deob_dir) else []
 
-    table = Table(title="[bold yellow]CÁC PHIÊN KẾT QUẢ & ARTIFACTS TRÊN ĐĨA[/]", box=box.ROUNDED)
-    table.add_column("Mã / STT", style="bold cyan", width=8)
-    table.add_column("Loại kết quả", style="bold white", width=24)
-    table.add_column("Chi tiết / Kích thước", style="green", width=25)
-    table.add_column("Đường dẫn / Trạng thái", style="dim")
+    sessions_dir = os.path.join(RESULTS_DIR, "sessions")
+    deob_dir = os.path.join(RESULTS_DIR, "deobfuscated")
+
+    sess_folders = [d for d in os.listdir(sessions_dir) if os.path.isdir(os.path.join(sessions_dir, d))] if os.path.exists(sessions_dir) else []
+    deob_folders = [d for d in os.listdir(deob_dir) if os.path.isdir(os.path.join(deob_dir, d))] if os.path.exists(deob_dir) else []
+
+    table = Table(title="[bold yellow]DANH SÁCH CÁC PHIÊN BẢN KẾT QUẢ ĐÃ LƯU TRÊN ĐĨA[/]", box=box.ROUNDED)
+    table.add_column("STT", style="bold cyan", width=6, justify="center")
+    table.add_column("Thời gian (Ngày - Giờ)", style="bold white", width=24)
+    table.add_column("Loại phiên bản", style="cyan", width=25)
+    table.add_column("Số tệp / Dung lượng", style="green", width=22)
+    table.add_column("Đường dẫn lưu trữ", style="dim")
 
     all_targets = []
     idx = 1
-    for d in sorted(date_folders, reverse=True):
+
+    # 1. Sessions from VMware sync
+    for s in sorted(sess_folders, reverse=True):
+        spath = os.path.join(sessions_dir, s)
+        sz = sum(os.path.getsize(os.path.join(r, f)) for r, d, fs in os.walk(spath) for f in fs)
+        sz_str = f"{sz/(1024*1024):.2f} MB" if sz > 1024*1024 else f"{sz/1024:.1f} KB"
+        n_files = sum(len(fs) for _, _, fs in os.walk(spath))
+        disp_time = s.replace("_", " ")
+        table.add_row(str(idx), f"📅 {disp_time}", "VMware Obfuscation Sync", f"{n_files} files ({sz_str})", spath)
+        all_targets.append((str(idx), s, spath, "vmware_sync"))
+        idx += 1
+
+    # 2. Deobfuscated demo runs
+    for d in sorted(deob_folders, reverse=True):
         dpath = os.path.join(deob_dir, d)
         samples = [s for s in os.listdir(dpath) if os.path.isdir(os.path.join(dpath, s))]
-        table.add_row(str(idx), f"📅 Giải mã {d}", f"{len(samples)} mẫu script", dpath)
-        all_targets.append((str(idx), d, dpath))
+        n_files = sum(len(fs) for _, _, fs in os.walk(dpath))
+        sz = sum(os.path.getsize(os.path.join(r, f)) for r, d, fs in os.walk(dpath) for f in fs)
+        sz_str = f"{sz/1024:.1f} KB"
+        disp_time = d.replace("_", " ")
+        table.add_row(str(idx), f"📅 {disp_time}", "AST Deobfuscation Demo", f"{len(samples)} mẫu ({sz_str})", dpath)
+        all_targets.append((str(idx), d, dpath, "ast_demo"))
         idx += 1
 
-    for l in sorted(legacy_folders):
-        lpath = os.path.join(deob_dir, l)
-        table.add_row(str(idx), f"📂 {l} (legacy)", "1 mẫu", lpath)
-        all_targets.append((str(idx), l, lpath))
-        idx += 1
-
+    # 3. Stage 3 Artifacts
     t4_json = os.path.join(RESULTS_DIR, "table4_results.json")
     lr_w = os.path.join(RESULTS_DIR, "lr_weights.json")
     kg_d = os.path.join(RESULTS_DIR, "kaggle")
-    has_stage3_artifacts = os.path.exists(t4_json) or os.path.exists(lr_w) or os.path.exists(kg_d)
-    if has_stage3_artifacts:
-        table.add_row("s3", "Stage 3 Artifacts", "table4, weights, kaggle/", "Kết quả huấn luyện phân loại")
+    has_s3 = os.path.exists(t4_json) or os.path.exists(lr_w) or os.path.exists(kg_d)
+    if has_s3:
+        table.add_row("s3", "Hiện tại", "Stage 3 Artifacts", "table4, weights, kaggle/", "results/")
 
     console.print(table)
     console.print("\n[yellow]Lựa chọn thao tác:[/]")
-    console.print("  [bold white]<STT>[/]   : Xóa riêng phiên deobfuscated theo số thứ tự (ví dụ: gõ 1)")
-    console.print("  [bold cyan]s3[/]      : Xóa các artifacts Stage 3 (table4_results.json, lr_weights.json, results/kaggle)")
-    console.print("  [bold red]all[/]     : Xóa TOÀN BỘ kết quả thực nghiệm tạm thời (Clean Slate)")
-    console.print("  [bold green]0[/]       : Quay lại")
+    console.print("  [bold white]<STT>[/]          : Xóa ĐÍCH DANH phiên bản ngày tháng năm giờ theo số thứ tự (ví dụ: gõ 1)")
+    console.print("  [bold cyan]restore <STT>[/]  : Khôi phục phiên bản ngày tháng năm giờ đó thành dữ liệu hiện tại trong data/obfuscated")
+    console.print("  [bold magenta]restart[/]        : Khởi động lại toàn bộ quy trình từ đầu (Xóa data, pack-vm, mở webserver)")
+    console.print("  [bold yellow]s3[/]             : Xóa kết quả phân loại Stage 3 (table4, weights, kaggle)")
+    console.print("  [bold red]all[/]            : Xóa TẤT CẢ các phiên bản ngày giờ cũ để dọn sạch ổ đĩa")
+    console.print("  [bold green]0[/]              : Quay lại menu chính")
 
     choice = Prompt.ask("\n[bold cyan]clean-results[/] [bold bright_white]❯[/]").strip().lower()
     if choice in ["0", "back", "b", "q"]:
         return
+    elif choice in ["restart", "reboot"]:
+        cmd_restart()
+        return
+    elif choice.startswith("restore"):
+        parts = choice.split()
+        if len(parts) > 1:
+            target_stt = parts[1]
+            matched = [t for t in all_targets if t[0] == target_stt]
+            if matched:
+                t_idx, t_name, t_path, t_type = matched[0]
+                if t_type == "vmware_sync":
+                    dest_obf = os.path.join(DATA_DIR, "obfuscated")
+                    sess_obf = os.path.join(t_path, "obfuscated") if os.path.exists(os.path.join(t_path, "obfuscated")) else t_path
+                    if os.path.exists(dest_obf):
+                        shutil.rmtree(dest_obf, ignore_errors=True)
+                    shutil.copytree(sess_obf, dest_obf, dirs_exist_ok=True)
+                    console.print(f"[bold green]✔ Đã khôi phục thành công phiên bản ngày giờ '{t_name}' vào data/obfuscated![/]")
+                else:
+                    console.print("[yellow]Phiên này là mẫu AST demo, không thể khôi phục thành tập data/obfuscated chính.[/]")
+            else:
+                console.print(f"[red]Không tìm thấy STT: {target_stt}[/]")
     elif choice in ["s3", "stage3", "t4"]:
         if Confirm.ask("Xác nhận xóa kết quả huấn luyện Stage 3 (table4, weights, kaggle)?"):
             for p in [t4_json, lr_w]:
@@ -845,30 +940,27 @@ def cmd_clean_results():
                         pass
             if os.path.exists(kg_d):
                 shutil.rmtree(kg_d, ignore_errors=True)
-            console.print("[bold green]✔ Đã xóa kết quả Stage 3 sạch sẽ! Trạng thái Stage 3 sẽ hiển thị PENDING cho tới khi có dữ liệu từ VM.[/]")
+            console.print("[bold green]✔ Đã xóa kết quả Stage 3 sạch sẽ![/]")
     elif choice in ["all", "reset"]:
-        if Confirm.ask("[bold red]Xác nhận xóa TOÀN BỘ kết quả thực nghiệm tạm thời (giữ lại gói vm_pilot_package.zip)?[/]"):
+        if Confirm.ask("[bold red]Xác nhận xóa TẤT CẢ các phiên bản ngày giờ trong results/sessions và results/deobfuscated?[/]"):
             try:
+                if os.path.exists(sessions_dir):
+                    shutil.rmtree(sessions_dir, ignore_errors=True)
                 if os.path.exists(deob_dir):
                     shutil.rmtree(deob_dir, ignore_errors=True)
                     os.makedirs(deob_dir, exist_ok=True)
-                for f in ["table4_results.json", "table4_results.csv", "lr_weights.json", "last_deobfuscated.ps1", "table5_similarity.csv", "table6_rules.csv"]:
-                    fp = os.path.join(RESULTS_DIR, f)
-                    if os.path.exists(fp):
-                        os.remove(fp)
-                if os.path.exists(kg_d):
-                    shutil.rmtree(kg_d, ignore_errors=True)
-                console.print("[bold green]✔ Đã xóa toàn bộ kết quả thực nghiệm sạch sẽ (Clean Slate)! Hệ thống đã sẵn sàng cho quy trình mới.[/]")
+                console.print("[bold green]✔ Đã xóa toàn bộ các phiên bản ngày giờ cũ sạch sẽ![/]")
             except Exception as e:
-                console.print(f"[bold red]✘ Lỗi khi xóa: {e}[/]")
+                console.print(f"[bold red]✘ Lỗi: {e}[/]")
     else:
         matched = [t for t in all_targets if t[0] == choice]
         if matched:
-            _, t_name, t_path = matched[0]
-            if Confirm.ask(f"Xác nhận xóa thư mục phiên '{t_name}' ({t_path})?"):
+            t_idx, t_name, t_path, t_type = matched[0]
+            disp_name = t_name.replace("_", " ")
+            if Confirm.ask(f"Xác nhận xóa vĩnh viễn phiên bản '{disp_name}' ({t_path})?"):
                 try:
                     shutil.rmtree(t_path, ignore_errors=True)
-                    console.print(f"[bold green]✔ Đã xóa phiên {t_name}! Bạn có thể chạy lại mẫu này.[/]")
+                    console.print(f"[bold green]✔ Đã xóa phiên bản ngày giờ: {disp_name}[/]")
                 except Exception as e:
                     console.print(f"[bold red]✘ Lỗi khi xóa: {e}[/]")
         else:
@@ -1624,11 +1716,12 @@ def cmd_serve_guide():
     Prompt.ask("\n[dim]Nhấn Enter để quay lại bảng điều khiển Web Server...[/]", default="")
 
 
-def render_vm_upload_tree():
+def render_vm_upload_tree(session_tag: Optional[str] = None):
     """Vẽ cây thư mục kết quả vừa nhận từ máy ảo qua Web Server 2 chiều."""
     now_str = time.strftime("%Y-%m-%d %H:%M:%S")
+    tag_str = session_tag or time.strftime("%Y-%m-%d_%H-%M-%S")
     obf_dir = os.path.join(DATA_DIR, "obfuscated")
-    t = Tree(f"[bold cyan]📁 data/obfuscated/[/] [dim]• Nhận và bung nén lúc: {now_str}[/]")
+    t = Tree(f"[bold cyan]📁 data/obfuscated/[/] [dim]• Phiên lưu: [bold yellow]{tag_str.replace('_', ' ')}[/] lúc: {now_str}[/]")
     for sub, icon, desc in [
         ("s1_token", "🔴", "S1: Token-Level Obfuscation (Backticks, Concat, Case)"),
         ("s2_encoding", "🟠", "S2: Encoding Obfuscation (-f, [char] Array)"),
@@ -1642,7 +1735,7 @@ def render_vm_upload_tree():
             tot_sz = sum(os.path.getsize(os.path.join(sub_p, f)) for f in os.listdir(sub_p) if os.path.isfile(os.path.join(sub_p, f)))
             tot_sz_str = f"{tot_sz/1024:.1f} KB" if tot_sz > 1024 else f"{tot_sz} B"
             t.add(f"{icon} [bold white]{sub}/[/] [cyan]({len(sub_files)} scripts, {tot_sz_str})[/] ➔ [dim]{desc}[/]")
-    console.print(Panel(t, title="[bold green]CẤU TRÚC KẾT QUẢ ĐỒNG BỘ TỪ VMWARE (DATA TREE)[/]", box=box.ROUNDED, border_style="green"))
+    console.print(Panel(t, title=f"[bold green]CẤU TRÚC KẾT QUẢ ĐỒNG BỘ TỪ VMWARE ({tag_str.replace('_', ' ')})[/]", box=box.ROUNDED, border_style="green"))
 
 
 class TwoWaySyncHTTPRequestHandler(SimpleHTTPRequestHandler):
@@ -1656,16 +1749,24 @@ class TwoWaySyncHTTPRequestHandler(SimpleHTTPRequestHandler):
             if content_length > 0:
                 os.makedirs(DATA_DIR, exist_ok=True)
                 dest_zip = os.path.join(DATA_DIR, "obfuscated_results.zip")
-                with open(dest_zip, "wb") as f:
+
+                # Lưu trữ phiên theo Ngày - Tháng - Năm - Giờ - Phút - Giây
+                timestamp_tag = time.strftime("%Y-%m-%d_%H-%M-%S")
+                sess_dir = os.path.join(RESULTS_DIR, "sessions", timestamp_tag)
+                os.makedirs(sess_dir, exist_ok=True)
+                sess_zip = os.path.join(sess_dir, "obfuscated_results.zip")
+
+                with open(dest_zip, "wb") as f_main, open(sess_zip, "wb") as f_sess:
                     remaining = content_length
                     while remaining > 0:
                         chunk = self.rfile.read(min(remaining, 64 * 1024))
                         if not chunk:
                             break
-                        f.write(chunk)
+                        f_main.write(chunk)
+                        f_sess.write(chunk)
                         remaining -= len(chunk)
 
-                # Tự động giải nén vào data/obfuscated
+                # Tự động giải nén vào data/ (thành data/obfuscated)
                 extracted_ok = False
                 try:
                     with zipfile.ZipFile(dest_zip, 'r') as zf:
@@ -1674,20 +1775,39 @@ class TwoWaySyncHTTPRequestHandler(SimpleHTTPRequestHandler):
                 except Exception:
                     pass
 
+                # Tự động giải nén và lưu metadata vào session_dir để bảo tồn phiên theo ngày tháng năm giờ
+                try:
+                    with zipfile.ZipFile(sess_zip, 'r') as zf:
+                        zf.extractall(sess_dir)
+                    meta_path = os.path.join(sess_dir, "metadata.json")
+                    with open(meta_path, "w", encoding="utf-8") as fm:
+                        json.dump({
+                            "session_id": timestamp_tag,
+                            "timestamp": time.strftime("%Y-%m-%d %H:%M:%S"),
+                            "source_ip": getattr(self, "client_address", ["127.0.0.1"])[0],
+                            "file_size": os.path.getsize(sess_zip),
+                            "type": "vmware_sync"
+                        }, fm, indent=2)
+                except Exception:
+                    pass
+
                 self.send_response(200)
                 self.send_header("Content-Type", "application/json; charset=utf-8")
                 self.end_headers()
                 res_payload = json.dumps({
                     "status": "success",
-                    "message": "Results zip received and extracted on host successfully",
+                    "message": f"Results zip received and archived into session {timestamp_tag} successfully",
+                    "session_id": timestamp_tag,
                     "extracted": extracted_ok
                 }).encode("utf-8")
                 self.wfile.write(res_payload)
 
-                console.print(f"\n[bold green]🎉 [WEBSERVER 2 CHIỀU ĐÃ NHẬN FILE!][/] Đã nhận thành công file kết quả từ máy ảo gửi về: [bold yellow]{dest_zip}[/]")
+                console.print(f"\n[bold green]🎉 [WEBSERVER 2 CHIỀU ĐÃ NHẬN FILE!][/] Đã nhận thành công file kết quả từ máy ảo:")
+                console.print(f"  • File chính: [bold yellow]{dest_zip}[/]")
+                console.print(f"  • Phiên bản lưu trữ: [bold cyan]{sess_dir}[/] [dim](Ngày giờ: {timestamp_tag.replace('_', ' ')})[/]")
                 if extracted_ok:
-                    render_vm_upload_tree()
-                    console.print(f"[bold green]✔ Đã tự động bung nén vào thư mục [white]{os.path.join(DATA_DIR, 'obfuscated')}[/white] sẵn sàng cho Stage 3 (Huấn luyện / Kaggle)![/]\n")
+                    render_vm_upload_tree(timestamp_tag)
+                    console.print(f"[bold green]✔ Đã tự động bung nén vào thư mục [white]{os.path.join(DATA_DIR, 'obfuscated')}[/white] sẵn sàng cho Stage 3![/]\n")
                 return
 
         self.send_response(400)
@@ -3046,7 +3166,8 @@ def cmd_interactive():
         "[bold cyan]CÔNG CỤ KHÁM PHÁ OUTPUT & DỌN DẸP[/]\n"
         " [bold yellow]12[/] hoặc [bold white]inspect[/]       : [bold magenta][Khám phá] Trực quan hóa 4 kiểu làm rối & Cơ chế giải mã AST (CCS '19)[/]\n"
         " [bold yellow]13[/] hoặc [bold white]tree[/]          : [bold green][Khám phá] Cây thư mục Output 5 tầng phân cấp (Tree Explorer)[/]\n"
-        " [bold yellow]14[/] hoặc [bold white]clean-results[/] : [bold yellow][Dọn dẹp] Quản lý & Xóa kết quả deobfuscated theo ngày tháng (chạy lại sạch sẽ)[/]\n\n"
+        " [bold yellow]14[/] hoặc [bold white]clean-results[/] : [bold yellow][Quản lý phiên] Xóa phiên bản ngày-giờ chọn / Khôi phục phiên / Reset[/]\n"
+        " [bold yellow]restart[/]             : [bold red][Chạy lại từ đầu] Reset kết quả, Pack-VM mới và Tự mở Webserver[/]\n\n"
         "[dim]TIỆN ÍCH:[/] [cyan]menu[/] (hiện lại menu)  |  [cyan]clear[/] (xóa màn hình)  |  [cyan]exit[/] (thoát)"
     )
     console.print(Panel(
@@ -3115,8 +3236,10 @@ def cmd_interactive():
                 cmd_inspect(target_sample)
             elif base_cmd in ["13", "tree", "results", "res", "output-tree", "explorer"]:
                 cmd_tree()
-            elif base_cmd in ["14", "clean-results", "results-clean", "reset-results", "del-results"]:
+            elif base_cmd in ["14", "clean-results", "results-clean", "reset-results", "del-results", "sessions"]:
                 cmd_clean_results()
+            elif base_cmd in ["restart", "reboot", "clean-restart"]:
+                cmd_restart()
             elif base_cmd in ["builder", "fill", "build-cmd", "slot"]:
                 cmd_interactive_command_builder()
             elif base_cmd in ["reset"]:
@@ -3199,7 +3322,10 @@ def main():
     subparsers.add_parser("tree", aliases=["output-tree", "explorer"], help="Khám phá Cây thư mục Output 5 tầng phân cấp")
 
     # clean-results
-    subparsers.add_parser("clean-results", aliases=["results-clean", "reset-results"], help="Quản lý và xóa các phiên kết quả giải mã deobfuscated theo ngày tháng")
+    subparsers.add_parser("clean-results", aliases=["results-clean", "reset-results", "sessions"], help="Quản lý các phiên bản lưu theo Ngày-Giờ, xóa đích danh hoặc khôi phục phiên bản chọn")
+
+    # restart
+    subparsers.add_parser("restart", aliases=["reboot"], help="Khởi động lại toàn bộ quy trình từ đầu (Reset, Pack-VM, Mở Web Server)")
 
     # serve / share
     srv_p = subparsers.add_parser("serve", aliases=["server", "http", "share"], help="Mở Web Server nội bộ chia sẻ gói vm_pilot_package.zip cho VMware")
@@ -3231,8 +3357,10 @@ def main():
         cmd_split(args.seed, args.pilot)
     elif args.subcommand == "reset":
         cmd_reset_data(args.target)
-    elif args.subcommand in ["clean-results", "results-clean", "reset-results"]:
+    elif args.subcommand in ["clean-results", "results-clean", "reset-results", "sessions"]:
         cmd_clean_results()
+    elif args.subcommand in ["restart", "reboot"]:
+        cmd_restart()
     elif args.subcommand in ["builder", "fill", "build-cmd"]:
         cmd_interactive_command_builder()
     elif args.subcommand == "pack-vm":
