@@ -1,5 +1,4 @@
-﻿﻿# PowerShell 5.1 automation for Obfuscation (CCS '19 S1-S4) inside VM
-param(
+﻿param(
     [string]$InputDir = "C:\Light-Weight\data\pilot",
     [string]$OutputDir = "C:\Light-Weight\data\obfuscated"
 )
@@ -22,7 +21,7 @@ function ConvertTo-S1Token([string]$code) {
     foreach ($cmd in $cmdlets) {
         if ($res.Contains($cmd)) {
             $chars = $cmd.ToCharArray()
-            $obf = $chars[0] + "`" + ($chars[1..($chars.Length-1)] -join '')
+            $obf = $chars[0] + [char]96 + ($chars[1..($chars.Length-1)] -join '')
             $res = $res.Replace($cmd, $obf)
         }
     }

@@ -1223,8 +1223,7 @@ def ensure_vm_scripts():
 
     obf_ps1 = os.path.join(VM_SCRIPTS_DIR, "obfuscate.ps1")
     if not os.path.exists(obf_ps1):
-        content = """# PowerShell 5.1 automation for Obfuscation (CCS '19 S1-S4) inside VM
-param(
+        content = """param(
     [string]$InputDir = "C:\\Light-Weight\\data\\pilot",
     [string]$OutputDir = "C:\\Light-Weight\\data\\obfuscated"
 )
@@ -1245,7 +1244,7 @@ function ConvertTo-S1Token([string]$code) {
     foreach ($cmd in $cmdlets) {
         if ($res.Contains($cmd)) {
             $chars = $cmd.ToCharArray()
-            $obf = $chars[0] + "`" + ($chars[1..($chars.Length-1)] -join '')
+            $obf = $chars[0] + [char]96 + ($chars[1..($chars.Length-1)] -join '')
             $res = $res.Replace($cmd, $obf)
         }
     }
@@ -1356,8 +1355,7 @@ Write-Host "Tổng cộng $totalObf mẫu biến thể mã rối (S1-S4) đã s�
 
     deob_ps1 = os.path.join(VM_SCRIPTS_DIR, "deob_batch.ps1")
     if not os.path.exists(deob_ps1):
-        content = """# Batch deobfuscation using PowershellDeobfuscation.exe inside VM
-param(
+        content = """param(
     [string]$DeobExe = "C:\\Light-Weight\\tools\\PowershellDeobfuscation.exe",
     [string]$TargetDir = "C:\\Light-Weight\\data\\obfuscated"
 )
