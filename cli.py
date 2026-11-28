@@ -1819,7 +1819,7 @@ def generate_vm_pipeline_script(ip: str, port: int, target_file: str = "vm_pilot
     script_path = os.path.join(RESULTS_DIR, "vm_run_pipeline.ps1")
     content = f"""# ==============================================================
 # KỊCH BẢN TỰ ĐỘNG CHẠY TRỌN GÓI TRONG VMWARE WIN10 (CCS '19)
-# Tự động: Tải -> Làm rối S1-S4 -> Giải rối C# -> Đẩy ngược về Host
+# Tự động: Dọn cũ -> Tải -> Làm rối S1-S4 -> Giải rối C# -> Đẩy ngược về Host
 # ==============================================================
 $ErrorActionPreference = "Continue"
 [Console]::OutputEncoding = [System.Text.Encoding]::UTF8
@@ -1828,6 +1828,16 @@ $OutputEncoding = [System.Text.Encoding]::UTF8
 Write-Host "`n==========================================================" -ForegroundColor Cyan
 Write-Host "   LIGHT-WEIGHT AUTOMATION PIPELINE (Li et al., CCS '19)  " -ForegroundColor Cyan
 Write-Host "==========================================================" -ForegroundColor Cyan
+
+# [0/4] TỰ ĐỘNG DỌN DẸP SẠCH PHIÊN CŨ TRONG VM (AUTO-CLEAN ON RESTART)
+Write-Host "`n>>> [0/4] Dang tu dong don dep du lieu cu tren may ao de chay moi..." -ForegroundColor Yellow
+if (Test-Path 'C:\\Light-Weight\\data\\obfuscated') {{
+    Remove-Item -Path 'C:\\Light-Weight\\data\\obfuscated' -Recurse -Force -ErrorAction SilentlyContinue
+}}
+if (Test-Path 'C:\\Light-Weight\\obfuscated_results.zip') {{
+    Remove-Item -Path 'C:\\Light-Weight\\obfuscated_results.zip' -Force -ErrorAction SilentlyContinue
+}}
+Write-Host "[+] May ao da duoc reset sach se, bat dau chay phien moi!" -ForegroundColor Green
 
 # [1/4] TẢI VÀ GIẢI NÉN GÓI PILOT
 Write-Host "`n>>> [1/4] Dang tai va giai nen goi Pilot tu Host ({ip}:{port})..." -ForegroundColor Yellow
@@ -1911,6 +1921,12 @@ def cmd_serve_copy_plain(ip: str, port: int, target_file: str = "vm_pilot_packag
 
 # [4/4] Nén và tự động đẩy ngược kết quả về Máy Thật qua Web Server:
 {step4_cmd}
+# ==============================================================================
+
+# ==============================================================================
+# LỆNH XÓA NHANH KẾT QUẢ CŨ TRONG MÁY ẢO (NẾU MUỐN RESET BẰNG TAY):
+# ==============================================================================
+Remove-Item -Path 'C:\\Light-Weight\\data\\obfuscated', 'C:\\Light-Weight\\*.zip' -Recurse -Force -ErrorAction SilentlyContinue
 # ==============================================================================
 """
     # Thử copy vào Clipboard hệ điều hành
