@@ -1340,12 +1340,60 @@ def cmd_serve_guide():
     Prompt.ask("\n[dim]Nhấn Enter để quay lại bảng điều khiển Web Server...[/]", default="")
 
 
+class TwoWaySyncHTTPRequestHandler(SimpleHTTPRequestHandler):
+    """Máy chủ HTTP nội bộ 2 chiều: Vừa chia sẻ file sang VM (GET), vừa nhận file zip kết quả từ VM gửi ngược về (POST /upload)."""
+    def __init__(self, *args, directory=None, **kwargs):
+        super().__init__(*args, directory=directory, **kwargs)
+
+    def do_POST(self):
+        if self.path.startswith("/upload"):
+            content_length = int(self.headers.get("Content-Length", 0))
+            if content_length > 0:
+                os.makedirs(DATA_DIR, exist_ok=True)
+                dest_zip = os.path.join(DATA_DIR, "obfuscated_results.zip")
+                with open(dest_zip, "wb") as f:
+                    remaining = content_length
+                    while remaining > 0:
+                        chunk = self.rfile.read(min(remaining, 64 * 1024))
+                        if not chunk:
+                            break
+                        f.write(chunk)
+                        remaining -= len(chunk)
+
+                # Tự động giải nén vào data/obfuscated
+                extracted_ok = False
+                try:
+                    with zipfile.ZipFile(dest_zip, 'r') as zf:
+                        zf.extractall(DATA_DIR)
+                    extracted_ok = True
+                except Exception:
+                    pass
+
+                self.send_response(200)
+                self.send_header("Content-Type", "application/json; charset=utf-8")
+                self.end_headers()
+                res_payload = json.dumps({
+                    "status": "success",
+                    "message": "Results zip received and extracted on host successfully",
+                    "extracted": extracted_ok
+                }).encode("utf-8")
+                self.wfile.write(res_payload)
+
+                console.print(f"\n[bold green]🎉 [WEBSERVER 2 CHIỀU ĐÃ NHẬN FILE!][/] Đã nhận thành công file kết quả từ máy ảo gửi về: [bold yellow]{dest_zip}[/]")
+                if extracted_ok:
+                    console.print(f"[bold green]✔ Đã tự động bung nén vào thư mục [white]{os.path.join(DATA_DIR, 'obfuscated')}[/white] sẵn sàng cho Stage 3 (Huấn luyện / Kaggle)![/]\n")
+                return
+
+        self.send_response(400)
+        self.end_headers()
+
+
 def generate_vm_pipeline_script(ip: str, port: int, target_file: str = "vm_pilot_package.zip") -> str:
     """Sinh file script PowerShell tự động hóa trọn gói 4 bước cho máy ảo VMware Win10."""
     script_path = os.path.join(RESULTS_DIR, "vm_run_pipeline.ps1")
     content = f"""# ==============================================================
 # KỊCH BẢN TỰ ĐỘNG CHẠY TRỌN GÓI TRONG VMWARE WIN10 (CCS '19)
-# Tự động thực thi: Tải -> Làm rối S1-S3 -> Giải rối C# -> Nén kết quả
+# Tự động: Tải -> Làm rối S1-S3 -> Giải rối C# -> Đẩy ngược về Host
 # ==============================================================
 $ErrorActionPreference = "Continue"
 
@@ -1373,16 +1421,23 @@ powershell -ExecutionPolicy Bypass -File vm_scripts\\obfuscate.ps1
 Write-Host "`n>>> [3/4] Dang giai roi bang PowershellDeobfuscation.exe..." -ForegroundColor Yellow
 powershell -ExecutionPolicy Bypass -File vm_scripts\\deob_batch.ps1
 
-# [4/4] NÉN TOÀN BỘ KẾT QUẢ ĐỂ CHUYỂN VỀ MÁY THẬT
-Write-Host "`n>>> [4/4] Dang dong goi ket qua de chuyen ve Host..." -ForegroundColor Yellow
+# [4/4] NÉN VÀ TỰ ĐỘNG ĐẨY NGƯỢC KẾT QUẢ VỀ MÁY THẬT QUA WEBSERVER
+Write-Host "`n>>> [4/4] Dang dong goi va tu dong day ket qua ve Host qua Webserver..." -ForegroundColor Yellow
 $outZip = "C:\\Light-Weight\\obfuscated_results.zip"
 Compress-Archive -Path "C:\\Light-Weight\\data\\obfuscated" -DestinationPath $outZip -Force
 
-Write-Host "`n==========================================================" -ForegroundColor Green
-Write-Host "✔ TOAN BO TIEN TRINH TRONG VM DA HOAN TAT THANH CONG!" -ForegroundColor Green
-Write-Host "File ket qua da san sang: $outZip" -ForegroundColor Yellow
-Write-Host "Hay copy file nay ve may that tai D:\\Project\\Light-Weight\\data\\" -ForegroundColor Cyan
-Write-Host "==========================================================" -ForegroundColor Green
+$uploadUrl = "http://{ip}:{port}/upload"
+try {{
+    Write-Host "Dang truyen file $outZip ve may that qua $uploadUrl..." -ForegroundColor Cyan
+    Invoke-RestMethod -Uri $uploadUrl -Method Post -InFile $outZip -ContentType "application/zip"
+    Write-Host "`n==========================================================" -ForegroundColor Green
+    Write-Host "✔ DA TU DONG DAY THANH CONG obfuscated_results.zip VE MAY THAT QUA WEBSERVER!" -ForegroundColor Green
+    Write-Host "  May that da tu dong giai nen vao data\\obfuscated!" -ForegroundColor Yellow
+    Write-Host "==========================================================" -ForegroundColor Green
+}} catch {{
+    Write-Host "`n⚠ Khong the day tu dong qua Webserver: $_" -ForegroundColor Yellow
+    Write-Host "  Ban co the copy file thu cong tai: $outZip" -ForegroundColor Cyan
+}}
 """
     try:
         with open(script_path, "w", encoding="utf-8") as f:
@@ -1403,11 +1458,14 @@ def cmd_serve_copy_plain(ip: str, port: int, target_file: str = "vm_pilot_packag
     )
     step2_cmd = "cd C:\\Light-Weight\npowershell -ExecutionPolicy Bypass -File vm_scripts\\obfuscate.ps1"
     step3_cmd = "powershell -ExecutionPolicy Bypass -File vm_scripts\\deob_batch.ps1"
-    step4_cmd = 'Compress-Archive -Path "C:\\Light-Weight\\data\\obfuscated" -DestinationPath "C:\\Light-Weight\\obfuscated_results.zip" -Force'
+    step4_cmd = (
+        f'Compress-Archive -Path "C:\\Light-Weight\\data\\obfuscated" -DestinationPath "C:\\Light-Weight\\obfuscated_results.zip" -Force\n'
+        f'Invoke-RestMethod -Uri "http://{ip}:{port}/upload" -Method Post -InFile "C:\\Light-Weight\\obfuscated_results.zip" -ContentType "application/zip"'
+    )
 
     full_plain_text = f"""# ==============================================================================
-# CÁCH 1: LỆNH 1 DÒNG TỰ ĐỘNG CHẠY TẤT CẢ (KHUYÊN DÙNG - SIÊU TỐC & KHÔNG BỊ CẮT)
-# Tự động: Tải -> Làm rối S1-S3 -> Giải rối C# -> Nén sẵn file obfuscated_results.zip
+# CÁCH 1: LỆNH 1 DÒNG TỰ ĐỘNG CHẠY TẤT CẢ (KHUYÊN DÙNG - SIÊU TỐC & TỰ ĐẨY VỀ MÁY)
+# Tự động: Tải -> Làm rối S1-S3 -> Giải rối C# -> Tự đẩy kết quả về Máy Thật qua Webserver
 # ==============================================================================
 {oneliner_cmd}
 
@@ -1423,7 +1481,7 @@ def cmd_serve_copy_plain(ip: str, port: int, target_file: str = "vm_pilot_packag
 # [3/4] Chạy giải rối AST bằng bộ C# PowershellDeobfuscation.exe:
 {step3_cmd}
 
-# [4/4] Nén toàn bộ kết quả để copy về lại máy thật:
+# [4/4] Nén và tự động đẩy ngược kết quả về Máy Thật qua Web Server:
 {step4_cmd}
 # ==============================================================================
 """
@@ -1767,7 +1825,7 @@ def cmd_serve(port: int = 8080, directory: Optional[str] = None):
     detected_ips.sort(key=ip_prio)
     primary_ip = detected_ips[0]
 
-    handler = functools.partial(SimpleHTTPRequestHandler, directory=serve_dir)
+    handler = functools.partial(TwoWaySyncHTTPRequestHandler, directory=serve_dir)
     httpd = None
     actual_port = cur_port
     for test_p in [cur_port, cur_port + 1, cur_port + 2, 8000, 8888]:
