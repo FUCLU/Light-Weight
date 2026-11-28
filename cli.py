@@ -1501,6 +1501,7 @@ def cmd_serve(port: int = 8080, directory: Optional[str] = None):
             + ("  [bold yellow]pack[/]          : [bold yellow]ĐÓNG GÓI TỰ ĐỘNG gói vm_pilot_package.zip[/] [dim](Nếu đang thiếu file)[/]\n" if not has_zip else "")
             + "  [bold white]2[/] hoặc [bold white]file[/]    : [bold white]Mở danh sách chọn tệp[/] [dim](Xem chi tiết tất cả tệp/thư mục & chọn theo số STT)[/]\n"
             "  [bold white]3[/] hoặc [bold white]port[/]    : [bold white]Đổi cổng Port[/] [dim](Hiện tại: " + str(cur_port) + ")[/]\n"
+            "  [bold white]ip[/] hoặc [bold white]net[/]     : [bold white]Đổi IP / Chế độ mạng[/] [dim](Hiện tại: " + str(primary_ip) + " - NAT/Host-Only)[/]\n"
             "  [bold cyan]4[/] hoặc [bold cyan]builder[/] : [bold cyan]Tập điền tham số vào khuôn lệnh[/] [dim](Slot Filler có gợi ý sẵn)[/]\n"
             "  [bold magenta]5[/] hoặc [bold magenta]syntax[/]  : [bold magenta]Khám phá & giải thích cú pháp[/] [dim](Bóc tách PowerShell & HTTP)[/]\n"
             "  [bold yellow]6[/] hoặc [bold yellow]guide[/]   : [bold yellow]Tham khảo & Hướng dẫn quy trình từ A-Z[/] [dim](Trợ giúp chi tiết)[/]\n"
@@ -1600,6 +1601,26 @@ def cmd_serve(port: int = 8080, directory: Optional[str] = None):
             except ValueError:
                 console.print("[red]Port phải là số hợp lệ![/]")
 
+        elif choice in ["ip", "net", "network"]:
+            render_header()
+            ip_tbl = Table(title="[bold yellow]DANH SÁCH CARD MẠNG & ĐỊA CHỈ IP KHẢ DỤNG TRÊN MÁY THẬT[/]", box=box.ROUNDED)
+            ip_tbl.add_column("STT", style="bold cyan", width=6, justify="center")
+            ip_tbl.add_column("Địa chỉ IP", style="bold white", width=18)
+            ip_tbl.add_column("Chế độ mạng tương ứng", style="yellow")
+            ip_tbl.add_column("Trạng thái", width=20)
+            for i, ip_opt in enumerate(detected_ips, 1):
+                role = "VMware NAT (VMnet8) - Khuyên dùng" if "192.168.200." in ip_opt else ("VMware Host-Only (VMnet1)" if ip_opt == "192.168.1.1" else ("VMware Host-Only (VMnet2)" if "10.0.2." in ip_opt else "Wi-Fi / LAN"))
+                is_cur = (ip_opt == primary_ip)
+                st = "[bold green]✔ ĐANG DÙNG[/]" if is_cur else "Khả dụng"
+                ip_tbl.add_row(str(i), ip_opt, role, st)
+            console.print(ip_tbl)
+            console.print("[dim]• Gợi ý: Nếu máy ảo ở chế độ NAT, chọn dải 192.168.200.1. Nếu ở chế độ Host-Only, chọn dải 192.168.1.1.[/]")
+            ip_sel = Prompt.ask("Chọn STT card mạng bạn muốn dùng (hoặc Enter giữ nguyên)", default="0").strip()
+            if ip_sel.isdigit() and 1 <= int(ip_sel) <= len(detected_ips):
+                primary_ip = detected_ips[int(ip_sel) - 1]
+                console.print(f"[bold green]✔ Đã chuyển IP máy chủ sang:[/] {primary_ip}")
+                time.sleep(0.7)
+
         elif choice in ["4", "builder", "fill", "build", "slot"]:
             cmd_interactive_command_builder(default_ip=primary_ip, default_port=cur_port, default_file=selected_target if selected_target != "all" else "vm_pilot_package.zip")
 
@@ -1678,15 +1699,25 @@ def cmd_serve(port: int = 8080, directory: Optional[str] = None):
     ip_list_text = "\n".join(ip_rows)
 
     # ĐỒNG BỘ CÂU LỆNH TẢI & GIẢI NÉN TRONG MÁY ẢO
+    host_only_ip = next((ip for ip in detected_ips if ip.startswith("192.168.1.") and ip != primary_ip), None)
+    if not host_only_ip:
+        host_only_ip = next((ip for ip in detected_ips if ip.startswith("10.0.2.")), None)
+
     if selected_target and selected_target != "all":
         if selected_target.endswith(".zip"):
+            ho_cmd = ""
+            if host_only_ip:
+                ho_cmd = (
+                    f"[bold magenta]⚡ NẾU MÁY ẢO Ở CHẾ ĐỘ HOST-ONLY (VMnet1 - IP Máy Thật: {host_only_ip}):[/]\n"
+                    f'  [bold white]Invoke-WebRequest -Uri "http://{host_only_ip}:{actual_port}/{selected_target}" -OutFile "C:\\Light-Weight\\{selected_target}" -UseBasicParsing; '
+                    f'Expand-Archive -Path "C:\\Light-Weight\\{selected_target}" -DestinationPath "C:\\Light-Weight" -Force[/]\n\n'
+                )
             ps_section = (
-                f"[bold cyan]⚡ CÁCH 1: LỆNH ONE-LINER TRỌN GÓI (Tải về + Tự động giải nén vào C:\\Light-Weight):[/]\n"
+                f"[bold cyan]⚡ NẾU MÁY ẢO Ở CHẾ ĐỘ NAT (Mặc định VMware - IP Máy Thật: {primary_ip}):[/]\n"
                 f'  [bold white]Invoke-WebRequest -Uri "http://{primary_ip}:{actual_port}/{selected_target}" -OutFile "C:\\Light-Weight\\{selected_target}" -UseBasicParsing; '
                 f'Expand-Archive -Path "C:\\Light-Weight\\{selected_target}" -DestinationPath "C:\\Light-Weight" -Force[/]\n\n'
-                f"[bold cyan]⚡ CÁCH 2: LỆNH CHỈ TẢI TỆP ZIP VỀ MÁY ẢO:[/]\n"
-                f'  [bold white]Invoke-WebRequest -Uri "http://{primary_ip}:{actual_port}/{selected_target}" -OutFile "C:\\Light-Weight\\{selected_target}" -UseBasicParsing[/]\n\n'
-                f"[bold cyan]⚡ CÁCH 3: TẢI QUA .NET WEBCLIENT (NÉ LỖI IE / POWERSHELL CŨ):[/]\n"
+                f"{ho_cmd}"
+                f"[bold yellow]⚡ LỆNH DỰ PHÒNG .NET WEBCLIENT (Né lỗi IE / PowerShell cũ):[/]\n"
                 f'  [bold white](New-Object System.Net.WebClient).DownloadFile("http://{primary_ip}:{actual_port}/{selected_target}", "C:\\Light-Weight\\{selected_target}")[/]\n\n'
             )
         else:
