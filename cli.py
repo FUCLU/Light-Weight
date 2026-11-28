@@ -1450,25 +1450,25 @@ def cmd_serve(port: int = 8080, directory: Optional[str] = None):
             border_style="green"
         ))
 
-        # 4. DANH SÁCH LỰA CHỌN THAO TÁC DẠNG LIST RÕ RÀNG
+        # 4. DANH SÁCH LỰA CHỌN THAO TÁC DẠNG LIST RÕ RÀNG (SỐ THỨ TỰ PHÍA TRƯỚC)
         action_tbl = Table(title="[bold yellow]DANH SÁCH LỰA CHỌN THAO TÁC[/]", box=box.ROUNDED, pad_edge=False, show_header=True, header_style="bold cyan")
-        action_tbl.add_column("Phím bấm", style="bold cyan", width=14)
-        action_tbl.add_column("Thao tác thực hiện", style="bold white", width=28)
+        action_tbl.add_column("Số thứ tự / Phím", style="bold cyan", width=18)
+        action_tbl.add_column("Thao tác thực hiện", style="bold white", width=26)
         action_tbl.add_column("Mô tả chi tiết", style="white")
 
-        action_tbl.add_row("[bold green]1 / start[/]", "[bold green]BẬT KẾT NỐI SERVER[/]", "[bold green]Khởi động socket 0.0.0.0 để máy ảo tải về[/]")
+        action_tbl.add_row("[bold green]1[/] hoặc [bold green]start[/]", "[bold green]BẬT KẾT NỐI SERVER[/]", "[bold green]Khởi động socket 0.0.0.0 để máy ảo tải về[/]")
+        action_tbl.add_row("2 hoặc file", "Chọn tệp chi tiết", "Mở danh sách tệp & thư mục để chọn theo số STT")
+        action_tbl.add_row("3 hoặc port", "Đổi cổng kết nối", f"Thay đổi cổng TCP Server lắng nghe (Hiện tại: {cur_port})")
+        action_tbl.add_row("4 hoặc builder", "Bộ tập điền câu lệnh", "Khuôn mẫu lệnh PowerShell tương tác có gợi ý từng bước")
+        action_tbl.add_row("5 hoặc syntax", "Khám phá cú pháp", "Bóc tách ngữ nghĩa Invoke-WebRequest & Expand-Archive")
+        action_tbl.add_row("6 hoặc guide", "Hướng dẫn từ A-Z", "Xem tài liệu quy trình truyền tải và xử lý sự cố mạng")
         action_tbl.add_row("f1, f2, fa", "Đổi tệp chia sẻ nhanh", "Chọn trực tiếp tệp theo mã phím trên bảng tệp")
-        action_tbl.add_row("file / 2", "Chọn tệp chi tiết", "Mở danh sách tệp & thư mục để chọn theo số STT")
-        action_tbl.add_row("ip / net", "Đổi card mạng Host", f"Chuyển giữa NAT (192.168.200.1) và Host-Only (192.168.1.1)")
-        action_tbl.add_row("port / 3", "Đổi cổng kết nối", f"Thay đổi cổng TCP Server lắng nghe (Hiện tại: {cur_port})")
+        action_tbl.add_row("ip hoặc net", "Đổi card mạng Host", f"Chuyển giữa NAT (192.168.200.1) và Host-Only (192.168.1.1)")
         if not has_zip:
             action_tbl.add_row("[bold yellow]pack[/]", "[bold yellow]Đóng gói Pilot Zip[/]", "Tự động đóng gói vm_pilot_package.zip")
-        action_tbl.add_row("builder / 4", "Bộ tập điền câu lệnh", "Khuôn mẫu lệnh PowerShell tương tác có gợi ý từng bước")
-        action_tbl.add_row("syntax / 5", "Khám phá cú pháp", "Bóc tách ngữ nghĩa Invoke-WebRequest & Expand-Archive")
-        action_tbl.add_row("guide / 6", "Hướng dẫn từ A-Z", "Xem tài liệu quy trình truyền tải và xử lý sự cố mạng")
         if has_zip:
             action_tbl.add_row("[dim red]del-zip[/]", "Xóa file gói zip", "Xóa file vm_pilot_package.zip để dọn dẹp ổ đĩa")
-        action_tbl.add_row("0 / back", "Quay lại", "Trở về menu chính của Light-Weight CLI")
+        action_tbl.add_row("0 hoặc back", "Quay lại", "Trở về menu chính của Light-Weight CLI")
 
         console.print(action_tbl)
 
