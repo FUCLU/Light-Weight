@@ -1421,15 +1421,17 @@ def cmd_serve(port: int = 8080, directory: Optional[str] = None):
         # 2. DANH SÁCH TỆP DẠNG BẢNG TRỰC QUAN (DIRECT LIST SELECTOR)
         # -------------------------------------------------------------
         all_files = [f for f in sorted(os.listdir(serve_dir)) if os.path.isfile(os.path.join(serve_dir, f))]
-        file_tbl = Table(title="[bold yellow]2. DANH SÁCH TỆP KHẢ DỤNG TRONG RESULTS/ (Gõ trực tiếp mã để đổi nhanh)[/]", box=box.ROUNDED)
+        all_subdirs = [d for d in sorted(os.listdir(serve_dir)) if os.path.isdir(os.path.join(serve_dir, d))]
+        file_tbl = Table(title="[bold yellow]2. DANH SÁCH TỆP & THƯ MỤC KHẢ DỤNG TRONG RESULTS/ (Gõ trực tiếp mã để đổi nhanh)[/]", box=box.ROUNDED)
         file_tbl.add_column("Phím chọn", style="bold cyan", width=12, justify="center")
         file_tbl.add_column("Tên tệp / Mục tiêu chia sẻ", style="bold white", width=34)
         file_tbl.add_column("Kích thước", style="dim magenta", width=14, justify="right")
         file_tbl.add_column("Trạng thái lựa chọn", width=24)
 
         file_key_map = {}
-        for i, fn in enumerate(all_files, 1):
-            fkey = f"f{i}"
+        idx_counter = 1
+        for fn in all_files:
+            fkey = f"f{idx_counter}"
             fpath = os.path.join(serve_dir, fn)
             sz = os.path.getsize(fpath)
             sz_str = f"{sz/1024:.1f} KB" if sz < 1024*1024 else f"{sz/(1024*1024):.2f} MB"
@@ -1437,6 +1439,17 @@ def cmd_serve(port: int = 8080, directory: Optional[str] = None):
             st_text = "[bold green]✔ ĐANG ĐƯỢC CHỌN[/]" if is_sel else ("📦 Gói Pilot trọn gói" if fn == "vm_pilot_package.zip" else "📄 Script / Dữ liệu")
             file_tbl.add_row(fkey, fn, sz_str, st_text)
             file_key_map[fkey] = fn
+            idx_counter += 1
+
+        for dn in all_subdirs:
+            fkey = f"f{idx_counter}"
+            dpath = os.path.join(serve_dir, dn)
+            sub_cnt = len(os.listdir(dpath))
+            is_sel = (dn == selected_target)
+            st_text = "[bold green]✔ ĐANG ĐƯỢC CHỌN[/]" if is_sel else "📁 Thư mục con"
+            file_tbl.add_row(fkey, f"📁 {dn}/", f"{sub_cnt} mục con", st_text)
+            file_key_map[fkey] = dn
+            idx_counter += 1
 
         # Toàn bộ thư mục
         is_all_sel = (selected_target == "all")
@@ -1486,7 +1499,7 @@ def cmd_serve(port: int = 8080, directory: Optional[str] = None):
             "  [bold green]1[/] hoặc [bold green]start[/]   : [bold green]BẬT KẾT NỐI WEB SERVER (Khởi động kết nối để máy ảo tải về)[/]\n"
             "  [bold cyan]f1, f2.../fa[/]   : [bold cyan]Đổi tệp chia sẻ ngay lập tức[/] [dim](Gõ trực tiếp mã tệp từ bảng trên)[/]\n"
             + ("  [bold yellow]pack[/]          : [bold yellow]ĐÓNG GÓI TỰ ĐỘNG gói vm_pilot_package.zip[/] [dim](Nếu đang thiếu file)[/]\n" if not has_zip else "")
-            + "  [bold white]2[/] hoặc [bold white]file[/]    : [bold white]Chọn tệp khác hoặc nạp đường dẫn file ngoài[/]\n"
+            + "  [bold white]2[/] hoặc [bold white]file[/]    : [bold white]Mở danh sách chọn tệp[/] [dim](Xem chi tiết tất cả tệp/thư mục & chọn theo số STT)[/]\n"
             "  [bold white]3[/] hoặc [bold white]port[/]    : [bold white]Đổi cổng Port[/] [dim](Hiện tại: " + str(cur_port) + ")[/]\n"
             "  [bold cyan]4[/] hoặc [bold cyan]builder[/] : [bold cyan]Tập điền tham số vào khuôn lệnh[/] [dim](Slot Filler có gợi ý sẵn)[/]\n"
             "  [bold magenta]5[/] hoặc [bold magenta]syntax[/]  : [bold magenta]Khám phá & giải thích cú pháp[/] [dim](Bóc tách PowerShell & HTTP)[/]\n"
@@ -1515,19 +1528,69 @@ def cmd_serve(port: int = 8080, directory: Optional[str] = None):
             if os.path.exists(zip_path):
                 selected_target = "vm_pilot_package.zip"
 
-        elif choice in ["2", "file"]:
-            c_path = Prompt.ask("Nhập đường dẫn file ngoài muốn chia sẻ (hoặc gõ 'all' để chia sẻ thư mục)", default=selected_target).strip().strip('"\'')
-            if c_path.lower() == "all":
+        elif choice in ["2", "file", "f"]:
+            # Mở bảng chọn tệp trực quan (Interactive File Picker Dialog)
+            render_header()
+            files = [f for f in sorted(os.listdir(serve_dir)) if os.path.isfile(os.path.join(serve_dir, f))]
+            subdirs = [d for d in sorted(os.listdir(serve_dir)) if os.path.isdir(os.path.join(serve_dir, d))]
+
+            picker_tbl = Table(title="[bold yellow]DANH SÁCH TỆP VÀ THƯ MỤC KHẢ DỤNG TRONG RESULTS/[/]", box=box.ROUNDED)
+            picker_tbl.add_column("STT", style="bold cyan", width=6, justify="center")
+            picker_tbl.add_column("Tên tệp / Thư mục", style="bold white", width=36)
+            picker_tbl.add_column("Kích thước", style="dim magenta", width=16, justify="right")
+            picker_tbl.add_column("Trạng thái", width=22)
+
+            picker_list = []
+            idx = 1
+            for fn in files:
+                fpath = os.path.join(serve_dir, fn)
+                sz = os.path.getsize(fpath)
+                sz_str = f"{sz/1024:.1f} KB" if sz < 1024*1024 else f"{sz/(1024*1024):.2f} MB"
+                is_sel = (fn == selected_target)
+                status = "[bold green]✔ ĐANG ĐƯỢC CHỌN[/]" if is_sel else ("📦 Gói Pilot VMware" if fn == "vm_pilot_package.zip" else "📄 Script / Dữ liệu")
+                picker_tbl.add_row(str(idx), fn, sz_str, status)
+                picker_list.append((str(idx), fn))
+                idx += 1
+
+            for dn in subdirs:
+                dpath = os.path.join(serve_dir, dn)
+                sub_cnt = len(os.listdir(dpath))
+                is_sel = (dn == selected_target)
+                status = "[bold green]✔ ĐANG ĐƯỢC CHỌN[/]" if is_sel else "Thư mục phân cấp"
+                picker_tbl.add_row(str(idx), f"📁 {dn}/", f"{sub_cnt} mục con", status)
+                picker_list.append((str(idx), dn))
+                idx += 1
+
+            picker_tbl.add_row("all", "[bold green]Chia sẻ TOÀN BỘ thư mục results/[/]", "—", "[bold green]✔ ĐANG ĐƯỢC CHỌN[/]" if selected_target == "all" else "Duyệt web tự do")
+            console.print(picker_tbl)
+
+            console.print("\n[yellow]Hướng dẫn chọn tệp:[/]")
+            console.print("  • Gõ số STT ([bold cyan]1, 2, ...[/]) để chọn tệp/thư mục tương ứng.")
+            console.print("  • Gõ [bold green]all[/] để chia sẻ toàn bộ thư mục results/ (duyệt tải file bất kỳ trên web).")
+            console.print("  • Gõ đường dẫn tệp ngoài nếu muốn nạp file từ nơi khác.")
+            console.print("  • Gõ [bold white]0[/] hoặc [bold white]Enter[/] để giữ nguyên lựa chọn hiện tại.")
+
+            sel = Prompt.ask("\n[bold cyan]chọn STT tệp[/] [bold bright_white]❯[/]", default="0").strip().strip('"\'')
+            if sel in ["0", "", "back", "b"]:
+                pass
+            elif sel.lower() == "all":
                 selected_target = "all"
-            elif os.path.isfile(c_path):
-                shutil.copy2(c_path, os.path.join(serve_dir, os.path.basename(c_path)))
-                selected_target = os.path.basename(c_path)
-                console.print(f"[bold green]✔ Đã nạp file ngoài:[/] {selected_target}")
-            elif os.path.isfile(os.path.join(serve_dir, c_path)):
-                selected_target = c_path
-                console.print(f"[bold green]✔ Đã chọn:[/] {selected_target}")
+                console.print("[bold green]✔ Đã chuyển sang chế độ: Chia sẻ toàn bộ thư mục[/]")
+                time.sleep(0.7)
             else:
-                console.print(f"[yellow]Không tìm thấy file: {c_path}[/]")
+                matched = [it for it in picker_list if it[0] == sel or it[1].lower() == sel.lower()]
+                if matched:
+                    selected_target = matched[0][1]
+                    console.print(f"[bold green]✔ Đã chọn:[/] {selected_target}")
+                    time.sleep(0.7)
+                elif os.path.isfile(sel):
+                    shutil.copy2(sel, os.path.join(serve_dir, os.path.basename(sel)))
+                    selected_target = os.path.basename(sel)
+                    console.print(f"[bold green]✔ Đã nạp file ngoài:[/] {selected_target}")
+                    time.sleep(0.7)
+                else:
+                    console.print(f"[yellow]Không tìm thấy STT hoặc file '{sel}'![/]")
+                    time.sleep(1)
 
         elif choice in ["3", "port"]:
             p_in = Prompt.ask("Nhập cổng Port muốn mở", default=str(cur_port)).strip()
