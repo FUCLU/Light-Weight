@@ -850,7 +850,7 @@ def cmd_clean_results():
     console.print(Panel(
         "[bold cyan]── QUẢN LÝ CÁC PHIÊN BẢN KẾT QUẢ THEO NGÀY - THÁNG - NĂM - GIỜ ──[/]\n"
         "Toàn bộ kết quả được đánh dấu thời gian (Timestamp YYYY-MM-DD HH:MM:SS).\n"
-        "Bạn có thể chọn xóa đích danh phiên bản theo STT, khôi phục phiên bản, hoặc restart chạy lại.",
+        "Bạn có thể chọn xóa đích danh phiên bản theo STT, khôi phục phiên bản, hoặc dọn dẹp kết quả.",
         border_style="cyan"
     ))
 
@@ -905,7 +905,6 @@ def cmd_clean_results():
     console.print("\n[yellow]Lựa chọn thao tác:[/]")
     console.print("  [bold white]<STT>[/]          : Xóa ĐÍCH DANH phiên bản ngày tháng năm giờ theo số thứ tự (ví dụ: gõ 1)")
     console.print("  [bold cyan]restore <STT>[/]  : Khôi phục phiên bản ngày tháng năm giờ đó thành dữ liệu hiện tại trong data/obfuscated")
-    console.print("  [bold magenta]restart[/]        : Khởi động lại toàn bộ quy trình từ đầu (Xóa data, pack-vm, mở webserver)")
     console.print("  [bold yellow]s3[/]             : Xóa kết quả phân loại Stage 3 (table4, weights, kaggle)")
     console.print("  [bold red]all[/]            : Xóa TẤT CẢ các phiên bản ngày giờ cũ để dọn sạch ổ đĩa")
     console.print("  [bold green]0[/]              : Quay lại menu chính")
@@ -3202,8 +3201,7 @@ def cmd_interactive():
         "[bold cyan]CÔNG CỤ KHÁM PHÁ OUTPUT & DỌN DẸP[/]\n"
         " [bold yellow]12[/] hoặc [bold white]inspect[/]       : [bold magenta][Khám phá] Trực quan hóa 4 kiểu làm rối & Cơ chế giải mã AST (CCS '19)[/]\n"
         " [bold yellow]13[/] hoặc [bold white]tree[/]          : [bold green][Khám phá] Cây thư mục Output 5 tầng phân cấp (Tree Explorer)[/]\n"
-        " [bold yellow]14[/] hoặc [bold white]clean-results[/] : [bold yellow][Quản lý phiên] Xóa phiên bản ngày-giờ chọn / Khôi phục phiên / Reset[/]\n"
-        " [bold yellow]restart[/]             : [bold red][Chạy lại từ đầu] Reset kết quả, Pack-VM mới và Tự mở Webserver[/]\n\n"
+        " [bold yellow]14[/] hoặc [bold white]clean-results[/] : [bold yellow][Quản lý phiên] Xóa phiên bản ngày-giờ chọn / Khôi phục phiên / Reset[/]\n\n"
         "[dim]TIỆN ÍCH:[/] [cyan]menu[/] (hiện lại menu)  |  [cyan]clear[/] (xóa màn hình)  |  [cyan]exit[/] (thoát)"
     )
     console.print(Panel(
