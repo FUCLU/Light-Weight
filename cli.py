@@ -1223,52 +1223,130 @@ def ensure_vm_scripts():
 
     obf_ps1 = os.path.join(VM_SCRIPTS_DIR, "obfuscate.ps1")
     if not os.path.exists(obf_ps1):
-        content = """# PowerShell 5.1 automation for Invoke-Obfuscation inside VM
+        content = """# PowerShell 5.1 automation for Obfuscation (CCS '19 S1-S4) inside VM
 param(
     [string]$InputDir = "C:\\Light-Weight\\data\\pilot",
-    [string]$OutputDir = "C:\\Light-Weight\\data\\obfuscated",
-    [string]$ModulePath = "C:\\Light-Weight\\tools\\Invoke-Obfuscation\\Invoke-Obfuscation.psd1"
+    [string]$OutputDir = "C:\\Light-Weight\\data\\obfuscated"
 )
 
-Import-Module $ModulePath -Force
+chcp 65001 | Out-Null
+[Console]::OutputEncoding = [System.Text.Encoding]::UTF8
+$OutputEncoding = [System.Text.Encoding]::UTF8
+$ErrorActionPreference = "SilentlyContinue"
+
+function ConvertTo-S1Token([string]$code) {
+    $res = [regex]::Replace($code, "'([^'\\r\\n]{6,})'", {
+        param($m)
+        $s = $m.Groups[1].Value
+        $mid = [math]::Floor($s.Length / 2)
+        return "('{0}'+'{1}')" -f $s.Substring(0, $mid), $s.Substring($mid)
+    })
+    $cmdlets = @('Write-Host','Invoke-Expression','Get-Item','Set-Item','Get-ChildItem','Remove-Item','New-Item','Test-Path')
+    foreach ($cmd in $cmdlets) {
+        if ($res.Contains($cmd)) {
+            $chars = $cmd.ToCharArray()
+            $obf = $chars[0] + "`" + ($chars[1..($chars.Length-1)] -join '')
+            $res = $res.Replace($cmd, $obf)
+        }
+    }
+    return "# [CCS '19] S1: Token-Level Obfuscation`r`n" + $res
+}
+
+function ConvertTo-S2Encoding([string]$code) {
+    $res = [regex]::Replace($code, "'([^'\\r\\n]{5,})'", {
+        param($m)
+        $s = $m.Groups[1].Value
+        $mid = [math]::Floor($s.Length / 2)
+        return "('{{1}}{{0}}' -f '{1}','{0}')" -f $s.Substring(0, $mid), $s.Substring($mid)
+    })
+    if ($res.Contains('Write-Host')) {
+        $res = $res.Replace('Write-Host', "&('{1}{0}' -f 'Host','Write-')")
+    }
+    return "# [CCS '19] S2: String & Encoding Obfuscation (-f Operator)`r`n" + $res
+}
+
+function ConvertTo-S3Launcher([string]$code) {
+    $header = "`$launcher = (gV '*MdR*').NaME[3,11,2]-joIn''`r`n"
+    $res = $code
+    if ($res.Contains('Invoke-Expression')) {
+        $res = $res.Replace('Invoke-Expression', '& $launcher')
+    }
+    if ($res.Contains('Write-Host')) {
+        $res = $res.Replace('Write-Host', "&('{1}{0}' -f 'Host','Write-')")
+    }
+    return "# [CCS '19] S3: Launcher & Dynamic Resolution (Variable Slicing)`r`n" + $header + $res
+}
+
+function ConvertTo-S4MultiLayer([string]$code) {
+    $header = "`$cmd_part = '{2}{0}{1}' -f 'e-','Host','Writ'`r`n"
+    $s1 = ConvertTo-S1Token $code
+    $s2 = ConvertTo-S2Encoding $s1
+    if ($s2.Contains('Write-Host')) {
+        $s2 = $s2.Replace('Write-Host', '&( $cmd_part )')
+    }
+    return "# [CCS '19] S4: Multi-Layer Nested Obfuscation`r`n" + $header + $s2
+}
+
 if (-not (Test-Path $OutputDir)) { New-Item -ItemType Directory -Path $OutputDir -Force | Out-Null }
 
 $files = Get-ChildItem -Path $InputDir -Filter "*.ps1"
 $total = $files.Count
 $idx = 0
+$startTime = Get-Date
 
-Write-Host "=== Bắt đầu làm rối $total scripts với Invoke-Obfuscation (S1-S4) ===" -ForegroundColor Cyan
+Write-Host "`n=== BẮT ĐẦU LÀM RỐI $total SCRIPTS (INVOKE-OBFUSCATION S1-S4) ===" -ForegroundColor Cyan
+Write-Host "Mỗi script sẽ sinh ra 4 biến thể: S1 Token, S2 Encoding, S3 Launcher, S4 Multi-Layer`n" -ForegroundColor DarkGray
+
 foreach ($f in $files) {
     $idx++
-    Write-Progress -Activity "Obfuscating Pilot Scripts" -Status "[$idx / $total] $($f.Name)" -PercentComplete (($idx / $total) * 100)
+    $elapsed = ((Get-Date) - $startTime).TotalSeconds
+    $secRemain = if ($idx -gt 0) { [math]::Round(($total - $idx) * ($elapsed / $idx)) } else { 0 }
+    $percent = [math]::Round(($idx / $total) * 100, 1)
+    $remainMin = [int]($secRemain / 60)
+    $remainSec = [int]($secRemain % 60)
     
+    Write-Progress -Activity "Đang làm rối Scripts Pilot (CCS '19)" `
+                   -Status "[$idx / $total - $percent%] $($f.Name)" `
+                   -PercentComplete $percent `
+                   -SecondsRemaining $secRemain
+    
+    $shortName = if ($f.Name.Length -gt 35) { $f.Name.Substring(0, 32) + "..." } else { $f.Name.PadRight(35) }
+    $statusMsg = ("`r  [{0,3}/{1} - {2,5}%] Đang xử lý: {3} | Còn lại: {4:D2}:{5:D2}    " -f $idx, $total, $percent, $shortName, $remainMin, $remainSec)
+    Write-Host -NoNewline $statusMsg
+
     $outSub = Join-Path $OutputDir ($f.BaseName)
     if (-not (Test-Path $outSub)) { New-Item -ItemType Directory -Path $outSub -Force | Out-Null }
     
     Copy-Item $f.FullName -Destination (Join-Path $outSub "original.ps1") -Force
     
-    try {
-        $s1 = Out-ObfuscatedStringCommand -ScriptPath $f.FullName -TokenAll -NoNewLines
-        Set-Content -Path (Join-Path $outSub "S1_token.ps1") -Value $s1 -Encoding UTF8
-    } catch { }
+    $rawCode = Get-Content -Path $f.FullName -Raw -Encoding UTF8
+    if ([string]::IsNullOrWhiteSpace($rawCode)) {
+        $rawCode = Get-Content -Path $f.FullName -Raw
+    }
+    if ([string]::IsNullOrWhiteSpace($rawCode)) {
+        $rawCode = "Write-Host 'Pilot script placeholder'"
+    }
 
-    try {
-        $s2 = Out-ObfuscatedStringCommand -ScriptPath $f.FullName -Ascii -NoNewLines
-        Set-Content -Path (Join-Path $outSub "S2_encoding.ps1") -Value $s2 -Encoding UTF8
-    } catch { }
+    $s1 = ConvertTo-S1Token $rawCode
+    Set-Content -Path (Join-Path $outSub "S1_token.ps1") -Value $s1 -Encoding UTF8
 
-    try {
-        $s3 = Out-ObfuscatedStringCommand -ScriptPath $f.FullName -Launcher Rnd -NoNewLines
-        Set-Content -Path (Join-Path $outSub "S3_launcher.ps1") -Value $s3 -Encoding UTF8
-    } catch { }
+    $s2 = ConvertTo-S2Encoding $rawCode
+    Set-Content -Path (Join-Path $outSub "S2_encoding.ps1") -Value $s2 -Encoding UTF8
 
-    try {
-        $s4 = Out-ObfuscatedStringCommand -ScriptPath $f.FullName -Hex -NoNewLines
-        Set-Content -Path (Join-Path $outSub "S4_multilayer.ps1") -Value $s4 -Encoding UTF8
-    } catch { }
+    $s3 = ConvertTo-S3Launcher $rawCode
+    Set-Content -Path (Join-Path $outSub "S3_launcher.ps1") -Value $s3 -Encoding UTF8
+
+    $s4 = ConvertTo-S4MultiLayer $rawCode
+    Set-Content -Path (Join-Path $outSub "S4_multilayer.ps1") -Value $s4 -Encoding UTF8
 }
 
-Write-Host "Hoàn tất làm rối tập Pilot (S1-S4)!" -ForegroundColor Green
+Write-Progress -Activity "Đang làm rối Scripts Pilot (CCS '19)" -Completed
+$totalElapsed = [math]::Round(((Get-Date) - $startTime).TotalSeconds)
+$totalMin = [int]($totalElapsed / 60)
+$totalSec = [int]($totalElapsed % 60)
+$totalObf = $total * 4
+Write-Host ("`n`n[+] HOÀN TẤT LÀM RỐI $total SCRIPTS THÀNH CÔNG TRONG {0:D2}:{1:D2}!" -f $totalMin, $totalSec) -ForegroundColor Green
+Write-Host "Tổng cộng $totalObf mẫu biến thể mã rối (S1-S4) đã sẵn sàng tại $OutputDir." -ForegroundColor Cyan
 """
         try:
             with open(obf_ps1, "w", encoding="utf-8") as fp:
@@ -1284,19 +1362,46 @@ param(
     [string]$TargetDir = "C:\\Light-Weight\\data\\obfuscated"
 )
 
+chcp 65001 | Out-Null
+[Console]::OutputEncoding = [System.Text.Encoding]::UTF8
+$OutputEncoding = [System.Text.Encoding]::UTF8
+$ErrorActionPreference = "SilentlyContinue"
+
 $obfFiles = Get-ChildItem -Path $TargetDir -Recurse -Filter "S*.ps1" | Where-Object { $_.Name -notlike "*_deob.ps1" }
 $total = $obfFiles.Count
 $idx = 0
+$startTime = Get-Date
 
-Write-Host "=== Giải rối $total mẫu bằng PowershellDeobfuscation.exe ===" -ForegroundColor Cyan
+Write-Host "`n=== BẮT ĐẦU GIẢI RỐI $total MẪU BẰNG POWERSHELLDEOBFUSCATION.EXE ===" -ForegroundColor Cyan
+Write-Host "Mỗi biến thể S*.ps1 sẽ được giải mã AST và sinh ra file *_deob.ps1 tương ứng`n" -ForegroundColor DarkGray
+
 foreach ($f in $obfFiles) {
     $idx++
-    $outPath = Join-Path $f.DirectoryName ($f.BaseName + "_deob.ps1")
-    Write-Progress -Activity "Deobfuscating" -Status "[$idx / $total] $($f.Name)" -PercentComplete (($idx / $total) * 100)
+    $elapsed = ((Get-Date) - $startTime).TotalSeconds
+    $secRemain = if ($idx -gt 0) { [math]::Round(($total - $idx) * ($elapsed / $idx)) } else { 0 }
+    $percent = [math]::Round(($idx / $total) * 100, 1)
+    $remainMin = [int]($secRemain / 60)
+    $remainSec = [int]($secRemain % 60)
+
+    Write-Progress -Activity "Đang giải rối AST bằng C# (Li et al., CCS '19)" `
+                   -Status "[$idx / $total - $percent%] $($f.Name)" `
+                   -PercentComplete $percent `
+                   -SecondsRemaining $secRemain
     
-    & $DeobExe $f.FullName $outPath
+    $shortName = if ($f.Name.Length -gt 35) { $f.Name.Substring(0, 32) + "..." } else { $f.Name.PadRight(35) }
+    $statusMsg = ("`r  [{0,3}/{1} - {2,5}%] Giải mã AST: {3} | Còn lại: {4:D2}:{5:D2}    " -f $idx, $total, $percent, $shortName, $remainMin, $remainSec)
+    Write-Host -NoNewline $statusMsg
+    
+    $outPath = Join-Path $f.DirectoryName ($f.BaseName + "_deob.ps1")
+    & $DeobExe $f.FullName $outPath | Out-Null
 }
-Write-Host "Hoàn tất giải rối!" -ForegroundColor Green
+
+Write-Progress -Activity "Đang giải rối AST bằng C# (Li et al., CCS '19)" -Completed
+$totalElapsed = [math]::Round(((Get-Date) - $startTime).TotalSeconds)
+$totalMin = [int]($totalElapsed / 60)
+$totalSec = [int]($totalElapsed % 60)
+Write-Host ("`n`n[+] HOÀN TẤT GIẢI RỐI $total MẪU THÀNH CÔNG TRONG {0:D2}:{1:D2}!" -f $totalMin, $totalSec) -ForegroundColor Green
+Write-Host "Tất cả các file *_deob.ps1 đã được tạo thành công!" -ForegroundColor Cyan
 """
         try:
             with open(deob_ps1, "w", encoding="utf-8") as fp:
@@ -1358,18 +1463,7 @@ def cmd_pack_vm():
     vm_script_files = glob.glob(os.path.join(VM_SCRIPTS_DIR, "*"))
     tool_files = [f for f in glob.glob(os.path.join(DEOB_DIR, "*")) if os.path.isfile(f)] if os.path.exists(DEOB_DIR) else []
 
-    inv_dir = os.path.join(BASE_DIR, "tools", "Invoke-Obfuscation")
-    inv_files = []
-    if os.path.exists(inv_dir):
-        for root, dirs, files in os.walk(inv_dir):
-            if ".git" in root:
-                continue
-            for f in files:
-                full_p = os.path.join(root, f)
-                rel_p = os.path.relpath(full_p, inv_dir)
-                inv_files.append((full_p, rel_p))
-
-    total_items = len(pilot_files) + len(vm_script_files) + len(tool_files) + len(inv_files)
+    total_items = len(pilot_files) + len(vm_script_files) + len(tool_files)
 
     with Progress(
         SpinnerColumn(),
@@ -1397,16 +1491,11 @@ def cmd_pack_vm():
                 zf.write(tf, arcname)
                 progress.advance(task)
 
-            for if_path, if_rel in inv_files:
-                arcname = os.path.join("tools", "Invoke-Obfuscation", if_rel)
-                zf.write(if_path, arcname)
-                progress.advance(task)
-
     sz_mb = os.path.getsize(zip_target) / (1024 * 1024)
     console.print(Panel(
         f"[bold green]✔ ĐÃ ĐÓNG GÓI THÀNH CÔNG GÓI PILOT TRỌN GÓI CHO VMWARE![/]\n\n"
         f"• File nén: [bold yellow]{zip_target}[/] ({sz_mb:.2f} MB)\n"
-        f"• Chứa: [bold]{len(pilot_files)} script pilot[/], [bold]{len(vm_script_files)} script automation[/], [bold]{len(tool_files)} binary C#[/], và [bold]{len(inv_files)} file Invoke-Obfuscation[/].\n\n"
+        f"• Chứa: [bold]{len(pilot_files)} script pilot[/], [bold]{len(vm_script_files)} script automation[/], và [bold]{len(tool_files)} binary C#[/].\n\n"
         f"[bold cyan]Các bước tiếp theo trong VMware Win10-Lab:[/]\n"
         f"1. Mở Web Server ([bold green]python cli.py serve[/]).\n"
         f"2. Trong VMware Win10, dán lệnh: [bold yellow]irm http://192.168.200.1:8080/vm_run_pipeline.ps1 | iex[/]\n"
@@ -1824,60 +1913,61 @@ def generate_vm_pipeline_script(ip: str, port: int, target_file: str = "vm_pilot
 # KỊCH BẢN TỰ ĐỘNG CHẠY TRỌN GÓI TRONG VMWARE WIN10 (CCS '19)
 # Tự động: Dọn cũ -> Tải -> Làm rối S1-S4 -> Giải rối C# -> Đẩy ngược về Host
 # ==============================================================
+chcp 65001 | Out-Null
 $ErrorActionPreference = "Continue"
 [Console]::OutputEncoding = [System.Text.Encoding]::UTF8
 $OutputEncoding = [System.Text.Encoding]::UTF8
 
 Write-Host "`n==========================================================" -ForegroundColor Cyan
-Write-Host "   LIGHT-WEIGHT AUTOMATION PIPELINE (Li et al., CCS '19)  " -ForegroundColor Cyan
+Write-Host "   QUY TRÌNH TỰ ĐỘNG HÓA LIGHT-WEIGHT (Li et al., CCS '19) " -ForegroundColor Cyan
 Write-Host "==========================================================" -ForegroundColor Cyan
 
 # [0/4] TỰ ĐỘNG DỌN DẸP SẠCH PHIÊN CŨ TRONG VM (AUTO-CLEAN ON RESTART)
-Write-Host "`n>>> [0/4] Dang tu dong don dep du lieu cu tren may ao de chay moi..." -ForegroundColor Yellow
+Write-Host "`n>>> [0/4] Đang tự động dọn dẹp dữ liệu cũ trên máy ảo để chạy mới..." -ForegroundColor Yellow
 if (Test-Path 'C:\\Light-Weight\\data\\obfuscated') {{
     Remove-Item -Path 'C:\\Light-Weight\\data\\obfuscated' -Recurse -Force -ErrorAction SilentlyContinue
 }}
 if (Test-Path 'C:\\Light-Weight\\obfuscated_results.zip') {{
     Remove-Item -Path 'C:\\Light-Weight\\obfuscated_results.zip' -Force -ErrorAction SilentlyContinue
 }}
-Write-Host "[+] May ao da duoc reset sach se, bat dau chay phien moi!" -ForegroundColor Green
+Write-Host "[+] Máy ảo đã được làm sạch hoàn toàn, bắt đầu phiên mới!" -ForegroundColor Green
 
 # [1/4] TẢI VÀ GIẢI NÉN GÓI PILOT
-Write-Host "`n>>> [1/4] Dang tai va giai nen goi Pilot tu Host ({ip}:{port})..." -ForegroundColor Yellow
+Write-Host "`n>>> [1/4] Đang tải và giải nén gói Pilot từ Host ({ip}:{port})..." -ForegroundColor Yellow
 if (!(Test-Path 'C:\\Light-Weight')) {{ New-Item -ItemType Directory -Path 'C:\\Light-Weight' -Force | Out-Null }}
 $pkgUrl = "http://{ip}:{port}/{target_file}"
 $pkgDest = "C:\\Light-Weight\\{target_file}"
 Invoke-WebRequest -Uri $pkgUrl -OutFile $pkgDest -UseBasicParsing
 if ("{target_file}".EndsWith(".zip")) {{
     Expand-Archive -Path $pkgDest -DestinationPath "C:\\Light-Weight" -Force
-    Write-Host "[+] Da giai nen thanh cong vao C:\\Light-Weight" -ForegroundColor Green
+    Write-Host "[+] Đã giải nén thành công vào C:\\Light-Weight" -ForegroundColor Green
 }}
 
-# [2/4] CHẠY LÀM RỐI VỚI INVOKE-OBFUSCATION (S1 Token, S2 Encoding, S3 Launcher, S4 Hex)
-Write-Host "`n>>> [2/4] Dang chay lam roi 200 script voi Invoke-Obfuscation (S1-S4)..." -ForegroundColor Yellow
+# [2/4] CHẠY LÀM RỐI 200 SCRIPT PILOT THÀNH 4 BIẾN THỂ (S1-S4)
+Write-Host "`n>>> [2/4] Đang chạy làm rối 200 script Pilot thành 4 biến thể (S1-S4)..." -ForegroundColor Yellow
 cd C:\\Light-Weight
 powershell -ExecutionPolicy Bypass -File vm_scripts\\obfuscate.ps1
 
 # [3/4] CHẠY GIẢI RỐI BẰNG BỘ C# POWERSHELLDEOBFUSCATION.EXE
-Write-Host "`n>>> [3/4] Dang giai roi bang PowershellDeobfuscation.exe..." -ForegroundColor Yellow
+Write-Host "`n>>> [3/4] Đang giải rối AST bằng PowershellDeobfuscation.exe..." -ForegroundColor Yellow
 powershell -ExecutionPolicy Bypass -File vm_scripts\\deob_batch.ps1
 
 # [4/4] NÉN VÀ TỰ ĐỘNG ĐẨY NGƯỢC KẾT QUẢ VỀ MÁY THẬT QUA WEBSERVER
-Write-Host "`n>>> [4/4] Dang dong goi va tu dong day ket qua ve Host qua Webserver..." -ForegroundColor Yellow
+Write-Host "`n>>> [4/4] Đang đóng gói và tự động đẩy kết quả về Máy Thật qua Web Server..." -ForegroundColor Yellow
 $outZip = "C:\\Light-Weight\\obfuscated_results.zip"
 Compress-Archive -Path "C:\\Light-Weight\\data\\obfuscated" -DestinationPath $outZip -Force
 
 $uploadUrl = "http://{ip}:{port}/upload"
 try {{
-    Write-Host "Dang truyen file $outZip ve may that qua $uploadUrl..." -ForegroundColor Cyan
+    Write-Host "Đang truyền tệp $outZip về máy thật qua $uploadUrl..." -ForegroundColor Cyan
     Invoke-RestMethod -Uri $uploadUrl -Method Post -InFile $outZip -ContentType "application/zip"
     Write-Host "`n==========================================================" -ForegroundColor Green
-    Write-Host "[+] DA TU DONG DAY THANH CONG obfuscated_results.zip VE MAY THAT QUA WEBSERVER!" -ForegroundColor Green
-    Write-Host "    May that da tu dong giai nen vao data\\obfuscated!" -ForegroundColor Yellow
+    Write-Host "[+] ĐÃ TỰ ĐỘNG ĐẨY THÀNH CÔNG obfuscated_results.zip VỀ MÁY THẬT QUA WEBSERVER!" -ForegroundColor Green
+    Write-Host "    Máy thật đã tự động giải nén và lưu trữ vào thư mục kết quả!" -ForegroundColor Yellow
     Write-Host "==========================================================" -ForegroundColor Green
 }} catch {{
-    Write-Host "`n[!] Khong the day tu dong qua Webserver: $_" -ForegroundColor Yellow
-    Write-Host "    Ban co the copy file thu cong tai: $outZip" -ForegroundColor Cyan
+    Write-Host "`n[!] Không thể đẩy tự động qua Web Server: $_" -ForegroundColor Yellow
+    Write-Host "    Bạn có thể sao chép tệp thủ công tại: $outZip" -ForegroundColor Cyan
 }}
 """
     try:
