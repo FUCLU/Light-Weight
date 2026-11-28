@@ -1433,11 +1433,15 @@ def cmd_serve(port: int = 8080, directory: Optional[str] = None):
         if selected_target and selected_target != "all":
             if selected_target.endswith(".zip"):
                 preview_cmd = (
+                    f"if (!(Test-Path 'C:\\Light-Weight')) {{ New-Item -ItemType Directory -Path 'C:\\Light-Weight' -Force | Out-Null }}; "
                     f'Invoke-WebRequest -Uri "http://{primary_ip}:{cur_port}/{selected_target}" -OutFile "C:\\Light-Weight\\{selected_target}" -UseBasicParsing; '
                     f'Expand-Archive -Path "C:\\Light-Weight\\{selected_target}" -DestinationPath "C:\\Light-Weight" -Force'
                 )
             else:
-                preview_cmd = f'Invoke-WebRequest -Uri "http://{primary_ip}:{cur_port}/{selected_target}" -OutFile "C:\\Light-Weight\\{selected_target}" -UseBasicParsing'
+                preview_cmd = (
+                    f"if (!(Test-Path 'C:\\Light-Weight')) {{ New-Item -ItemType Directory -Path 'C:\\Light-Weight' -Force | Out-Null }}; "
+                    f'Invoke-WebRequest -Uri "http://{primary_ip}:{cur_port}/{selected_target}" -OutFile "C:\\Light-Weight\\{selected_target}" -UseBasicParsing'
+                )
             preview_title = f"[bold green]LỆNH POWERSHELL SẼ CHẠY TRONG VM (Ghép tệp: {selected_target})[/]"
         else:
             preview_cmd = f'Start-Process "http://{primary_ip}:{cur_port}/"'
@@ -1679,12 +1683,14 @@ def cmd_serve(port: int = 8080, directory: Optional[str] = None):
             if host_only_ip:
                 ho_cmd = (
                     f"[bold magenta]⚡ NẾU MÁY ẢO Ở CHẾ ĐỘ HOST-ONLY (VMnet1 - IP Máy Thật: {host_only_ip}):[/]\n"
-                    f'  [bold white]Invoke-WebRequest -Uri "http://{host_only_ip}:{actual_port}/{selected_target}" -OutFile "C:\\Light-Weight\\{selected_target}" -UseBasicParsing; '
+                    f"  [bold white]if (!(Test-Path 'C:\\Light-Weight')) {{ New-Item -ItemType Directory -Path 'C:\\Light-Weight' -Force | Out-Null }}; "
+                    f'Invoke-WebRequest -Uri "http://{host_only_ip}:{actual_port}/{selected_target}" -OutFile "C:\\Light-Weight\\{selected_target}" -UseBasicParsing; '
                     f'Expand-Archive -Path "C:\\Light-Weight\\{selected_target}" -DestinationPath "C:\\Light-Weight" -Force[/]\n\n'
                 )
             ps_section = (
                 f"[bold cyan]⚡ NẾU MÁY ẢO Ở CHẾ ĐỘ NAT (Mặc định VMware - IP Máy Thật: {primary_ip}):[/]\n"
-                f'  [bold white]Invoke-WebRequest -Uri "http://{primary_ip}:{actual_port}/{selected_target}" -OutFile "C:\\Light-Weight\\{selected_target}" -UseBasicParsing; '
+                f"  [bold white]if (!(Test-Path 'C:\\Light-Weight')) {{ New-Item -ItemType Directory -Path 'C:\\Light-Weight' -Force | Out-Null }}; "
+                f'Invoke-WebRequest -Uri "http://{primary_ip}:{actual_port}/{selected_target}" -OutFile "C:\\Light-Weight\\{selected_target}" -UseBasicParsing; '
                 f'Expand-Archive -Path "C:\\Light-Weight\\{selected_target}" -DestinationPath "C:\\Light-Weight" -Force[/]\n\n'
                 f"{ho_cmd}"
                 f"[bold yellow]⚡ LỆNH DỰ PHÒNG .NET WEBCLIENT (Né lỗi IE / PowerShell cũ):[/]\n"
@@ -1693,7 +1699,8 @@ def cmd_serve(port: int = 8080, directory: Optional[str] = None):
         else:
             ps_section = (
                 f"[bold cyan]⚡ LỆNH POWERSHELL TẢI TRỰC TIẾP TRONG MÁY ẢO WIN10:[/]\n"
-                f'  [bold white]Invoke-WebRequest -Uri "http://{primary_ip}:{actual_port}/{selected_target}" -OutFile "C:\\Light-Weight\\{selected_target}" -UseBasicParsing[/]\n\n'
+                f"  [bold white]if (!(Test-Path 'C:\\Light-Weight')) {{ New-Item -ItemType Directory -Path 'C:\\Light-Weight' -Force | Out-Null }}; "
+                f'Invoke-WebRequest -Uri "http://{primary_ip}:{actual_port}/{selected_target}" -OutFile "C:\\Light-Weight\\{selected_target}" -UseBasicParsing[/]\n\n'
             )
     else:
         ps_section = (
@@ -1779,6 +1786,78 @@ def cmd_cleanup():
         with console.status("[red]Đang dọn dẹp file thô...", spinner="dots"):
             shutil.rmtree(RAW_DIR, ignore_errors=True)
         console.print("[bold green]✔ Đã dọn dẹp xong! Ổ đĩa của bạn đã được giải phóng hoàn toàn.[/]")
+
+
+def cmd_kaggle(subaction: Optional[str] = None):
+    """Module for Stage 3: Kaggle Cloud Management (Push notebook, Manual run guide, Live watcher, Pull results)."""
+    render_header()
+    import manage_kaggle
+    kernel_id = manage_kaggle.get_kernel_id()
+    kaggle_url = f"https://www.kaggle.com/code/{kernel_id}"
+
+    if subaction:
+        act = subaction.lower()
+        if act == "push":
+            manage_kaggle.push_notebook()
+            return
+        elif act in ["guide", "manual"]:
+            manage_kaggle.show_manual_run_guide(kernel_id)
+            return
+        elif act in ["watch", "status"]:
+            manage_kaggle.watch_kernel(kernel_id)
+            return
+        elif act in ["pull", "fetch"]:
+            manage_kaggle.pull_results(kernel_id)
+            return
+        elif act in ["run-all", "all"]:
+            if manage_kaggle.push_notebook():
+                manage_kaggle.watch_kernel(kernel_id)
+                manage_kaggle.pull_results(kernel_id)
+            return
+
+    while True:
+        render_header()
+        console.print(Panel(
+            f"[bold cyan]── QUẢN LÝ HUẤN LUYỆN TRÊN KAGGLE CLOUD (STAGE 3) ──[/]\n"
+            f"Target Kernel: [bold yellow]{kernel_id}[/]  •  URL: [bold cyan link={kaggle_url}]{kaggle_url}[/]\n"
+            f"[dim]Quy trình: Đẩy Notebook ➔ Mở Web Kaggle bấm 'Run All' bằng tay ➔ Quay lại máy thật kéo kết quả về.[/]",
+            border_style="cyan"
+        ))
+
+        k_tbl = Table(box=box.ROUNDED, show_header=True, header_style="bold yellow")
+        k_tbl.add_column("STT", style="bold cyan", justify="center", width=6)
+        k_tbl.add_column("Thao tác thực hiện", style="bold white", width=28)
+        k_tbl.add_column("Mô tả chi tiết")
+
+        k_tbl.add_row("1", "Đẩy Notebook (Push)", f"Upload notebook kaggle_classifier.ipynb lên Kaggle")
+        k_tbl.add_row("2", "Xem hướng dẫn chạy", "Các bước mở Web Kaggle và bấm 'Run All' bằng tay")
+        k_tbl.add_row("3", "Theo dõi Kernel (Watch)", "Xem tiến độ và trạng thái thực thi trực tiếp trên Kaggle")
+        k_tbl.add_row("4", "Kéo kết quả (Pull / Fetch)", "Tải bảng Table 4 và trọng số lr_weights.json về máy thật")
+        k_tbl.add_row("5", "Chạy trọn gói (Push ➔ Pull)", "Tự động đẩy, chờ theo dõi và kéo kết quả khi hoàn tất")
+        k_tbl.add_row("0", "Quay lại", "Trở về menu chính")
+
+        console.print(k_tbl)
+
+        choice = Prompt.ask("\n[bold cyan]Chọn thao tác (0-5)[/]", default="2").strip().lower()
+        if choice in ["0", "back", "b", "exit", "q"]:
+            break
+        elif choice in ["1", "push"]:
+            manage_kaggle.push_notebook()
+            Prompt.ask("\n[dim]Nhấn Enter để tiếp tục...[/]", default="")
+        elif choice in ["2", "guide", "manual"]:
+            manage_kaggle.show_manual_run_guide(kernel_id)
+            Prompt.ask("\n[dim]Nhấn Enter để tiếp tục...[/]", default="")
+        elif choice in ["3", "watch", "status"]:
+            manage_kaggle.watch_kernel(kernel_id)
+            Prompt.ask("\n[dim]Nhấn Enter để tiếp tục...[/]", default="")
+        elif choice in ["4", "pull", "fetch"]:
+            manage_kaggle.pull_results(kernel_id)
+            Prompt.ask("\n[dim]Nhấn Enter để tiếp tục...[/]", default="")
+        elif choice in ["5", "run-all", "all"]:
+            if manage_kaggle.push_notebook():
+                manage_kaggle.watch_kernel(kernel_id)
+                manage_kaggle.pull_results(kernel_id)
+            Prompt.ask("\n[dim]Nhấn Enter để tiếp tục...[/]", default="")
 
 
 def cmd_train():
@@ -2356,17 +2435,18 @@ def cmd_interactive():
         "[bold cyan]BƯỚC 3: CHẠY THỰC NGHIỆM TIẾP THEO (STAGE 2 ➔ 4)[/]\n"
         "  [bold yellow]8[/] hoặc [bold white]pack-vm[/]       : [Stage 2] Đóng gói Pilot (200 script) & Script tự động cho VM\n"
         "  [bold yellow]9[/] hoặc [bold white]serve[/]         : [Stage 2] [bold green]Mở Web Server chia sẻ gói pilot zip cho máy ảo VMware[/]\n"
-        " [bold yellow]10[/] hoặc [bold white]train[/]         : [Stage 3] Huấn luyện Logistic Regression (Table 4)\n"
-        " [bold yellow]11[/] hoặc [bold white]detect[/]        : [Stage 4] Algorithm 1 AST Similarity & FP-Growth (Table 5 & 6)\n\n"
+        " [bold yellow]10[/] hoặc [bold white]kaggle[/]        : [Stage 3] Quản lý Kaggle Cloud (Push notebook, Hướng dẫn chạy tay, Kéo kết quả)\n"
+        " [bold yellow]11[/] hoặc [bold white]train[/]         : [Stage 3] Huấn luyện Logistic Regression cục bộ (Table 4)\n"
+        " [bold yellow]12[/] hoặc [bold white]detect[/]        : [Stage 4] Algorithm 1 AST Similarity & FP-Growth (Table 5 & 6)\n\n"
         "[bold cyan]CÔNG CỤ KHÁM PHÁ OUTPUT & DỌN DẸP[/]\n"
-        " [bold yellow]12[/] hoặc [bold white]inspect[/]       : [bold magenta][Khám phá] Trực quan hóa 4 kiểu làm rối & Cơ chế giải mã AST (CCS '19)[/]\n"
-        " [bold yellow]13[/] hoặc [bold white]tree[/]          : [bold green][Khám phá] Cây thư mục Output 5 tầng phân cấp (Tree Explorer)[/]\n"
-        " [bold yellow]14[/] hoặc [bold white]clean-results[/] : [bold yellow][Dọn dẹp] Quản lý & Xóa kết quả deobfuscated theo ngày tháng (chạy lại sạch sẽ)[/]\n\n"
+        " [bold yellow]13[/] hoặc [bold white]inspect[/]       : [bold magenta][Khám phá] Trực quan hóa 4 kiểu làm rối & Cơ chế giải mã AST (CCS '19)[/]\n"
+        " [bold yellow]14[/] hoặc [bold white]tree[/]          : [bold green][Khám phá] Cây thư mục Output 5 tầng phân cấp (Tree Explorer)[/]\n"
+        " [bold yellow]15[/] hoặc [bold white]clean-results[/] : [bold yellow][Dọn dẹp] Quản lý & Xóa kết quả deobfuscated theo ngày tháng (chạy lại sạch sẽ)[/]\n\n"
         "[dim]TIỆN ÍCH:[/] [cyan]menu[/] (hiện lại menu)  |  [cyan]clear[/] (xóa màn hình)  |  [cyan]exit[/] (thoát)"
     )
     console.print(Panel(
         menu_text,
-        title="[bold cyan]Interactive Shell (REPL) - Chọn số 1-14 hoặc gõ tên lệnh[/]",
+        title="[bold cyan]Interactive Shell (REPL) - Chọn số 1-15 hoặc gõ tên lệnh[/]",
         box=box.ROUNDED,
         border_style="cyan"
     ))
@@ -2418,16 +2498,19 @@ def cmd_interactive():
                 else:
                     port = int(parts[1]) if len(parts) > 1 and parts[1].isdigit() else 8080
                     cmd_serve(port)
-            elif base_cmd in ["10", "train"]:
+            elif base_cmd in ["10", "kaggle", "cloud"]:
+                sub = parts[1] if len(parts) > 1 else None
+                cmd_kaggle(sub)
+            elif base_cmd in ["11", "train"]:
                 cmd_train()
-            elif base_cmd in ["11", "detect", "eval"]:
+            elif base_cmd in ["12", "detect", "eval"]:
                 cmd_detect()
-            elif base_cmd in ["12", "inspect", "demo", "deobf", "ast"]:
+            elif base_cmd in ["13", "inspect", "demo", "deobf", "ast"]:
                 target_sample = parts[1] if len(parts) > 1 else None
                 cmd_inspect(target_sample)
-            elif base_cmd in ["13", "tree", "output-tree", "explorer"]:
+            elif base_cmd in ["14", "tree", "output-tree", "explorer"]:
                 cmd_tree()
-            elif base_cmd in ["14", "clean-results", "results-clean", "reset-results", "del-results"]:
+            elif base_cmd in ["15", "clean-results", "results-clean", "reset-results", "del-results"]:
                 cmd_clean_results()
             elif base_cmd in ["builder", "fill", "build-cmd", "slot"]:
                 cmd_interactive_command_builder()
@@ -2489,6 +2572,10 @@ def main():
     # cleanup
     subparsers.add_parser("cleanup", help="Nén dữ liệu thô benign_raw để dọn dẹp ổ đĩa")
 
+    # kaggle
+    kag_p = subparsers.add_parser("kaggle", aliases=["cloud"], help="Quản lý huấn luyện trên Kaggle Cloud (Push, Guide, Watch, Pull)")
+    kag_p.add_argument("action", nargs="?", choices=["push", "guide", "watch", "pull", "run-all"], default=None, help="Thao tác Kaggle")
+
     # train
     subparsers.add_parser("train", help="Huấn luyện Logistic Regression tái lập Table 4")
 
@@ -2545,6 +2632,8 @@ def main():
             cmd_serve_syntax_interactive()
         else:
             cmd_serve(args.port)
+    elif args.subcommand in ["kaggle", "cloud"]:
+        cmd_kaggle(getattr(args, "action", None))
     elif args.subcommand == "cleanup":
         cmd_cleanup()
     elif args.subcommand == "train":
