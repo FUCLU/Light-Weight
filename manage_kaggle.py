@@ -15,6 +15,7 @@ import json
 import time
 import zipfile
 import shutil
+import hashlib
 import subprocess
 import argparse
 
@@ -42,6 +43,7 @@ RESULTS_DIR = os.path.join(BASE_DIR, "results")
 KAGGLE_OUT_DIR = os.path.join(RESULTS_DIR, "kaggle")
 METADATA_PATH = os.path.join(NOTEBOOKS_DIR, "kernel-metadata.json")
 CONFIG_PATH = os.path.join(BASE_DIR, "config.json")
+SYNC_STATE_PATH = os.path.join(NOTEBOOKS_DIR, ".sync_state.json")
 
 
 def load_config() -> dict:
@@ -59,6 +61,56 @@ def save_config(cfg: dict):
     """Save configuration to config.json."""
     with open(CONFIG_PATH, "w", encoding="utf-8") as f:
         json.dump(cfg, f, indent=2)
+
+
+def get_notebook_hash() -> str:
+    """Tính mã băm SHA-256 của notebook và metadata để phát hiện thay đổi."""
+    h = hashlib.sha256()
+    nb_file = os.path.join(NOTEBOOKS_DIR, "kaggle_classifier.ipynb")
+    if os.path.exists(nb_file):
+        with open(nb_file, "rb") as f:
+            h.update(f.read())
+    if os.path.exists(METADATA_PATH):
+        with open(METADATA_PATH, "rb") as f:
+            h.update(f.read())
+    return h.hexdigest()
+
+
+def get_sync_state() -> dict:
+    """Đọc trạng thái đồng bộ gần nhất từ .sync_state.json."""
+    if os.path.exists(SYNC_STATE_PATH):
+        try:
+            with open(SYNC_STATE_PATH, "r", encoding="utf-8") as f:
+                return json.load(f)
+        except Exception:
+            pass
+    return {}
+
+
+def save_sync_state(state: dict):
+    """Lưu lại trạng thái đồng bộ sau khi push thành công."""
+    try:
+        with open(SYNC_STATE_PATH, "w", encoding="utf-8") as f:
+            json.dump(state, f, indent=2)
+    except Exception:
+        pass
+
+
+def is_notebook_changed() -> bool:
+    """Kiểm tra xem Notebook hoặc metadata có bị chỉnh sửa so với lần push gần nhất không."""
+    cur_hash = get_notebook_hash()
+    state = get_sync_state()
+    return cur_hash != state.get("last_pushed_hash")
+
+
+def check_and_auto_push(force: bool = False) -> bool:
+    """Tự động kiểm tra thay đổi và chỉ push lên Kaggle nếu có sửa đổi mới (hoặc force=True)."""
+    if is_notebook_changed() or force:
+        console.print("[bold yellow]⚡ Phát hiện Notebook hoặc Metadata có thay đổi mới! Đang tự động Push lên Kaggle...[/]")
+        return push_notebook()
+    else:
+        console.print("[bold green]✔ Notebook trên Cloud đã đồng bộ mới nhất (không có thay đổi so với lần push trước).[/]")
+        return True
 
 
 def get_kernel_id() -> str:
@@ -201,6 +253,12 @@ def push_notebook() -> bool:
         )
 
     if res.returncode == 0:
+        cur_hash = get_notebook_hash()
+        save_sync_state({
+            "last_pushed_hash": cur_hash,
+            "last_pushed_time": time.strftime("%Y-%m-%d %H:%M:%S"),
+            "kernel_id": kernel_id
+        })
         console.print(f"[bold green]✔ Notebook đã được đẩy lên Kaggle thành công![/]")
         if res.stdout.strip():
             console.print(f"[dim]{res.stdout.strip()}[/]")
@@ -386,13 +444,17 @@ def pull_results(kernel_id: str = None, destination: str = None) -> bool:
 
 def run_all_workflow(kernel_id: str = None, destination: str = None) -> bool:
     """Quy trình phối hợp Kaggle Cloud trọn gói (Phong cách Next-Gen):
-    1. Đẩy notebook lên Kaggle Cloud.
+    1. Tự động kiểm tra thay đổi: Nếu notebook thay đổi thì tự động đẩy lên Kaggle.
     2. Hiện link Web và hướng dẫn bấm 'Run All'.
     3. Dừng lại chờ người dùng chạy trên web xong.
     4. Nhấn Enter để tự động kéo (pull) kết quả về máy thật."""
     kernel_id = kernel_id or get_kernel_id()
-    if not push_notebook():
-        return False
+    if is_notebook_changed():
+        console.print("[bold yellow]⚡ Phát hiện Notebook hoặc Metadata có thay đổi mới! Đang tự động Push lên Cloud...[/]")
+        if not push_notebook():
+            return False
+    else:
+        console.print("[bold green]✔ Notebook trên Cloud đã đồng bộ mới nhất (không có thay đổi so với lần push trước).[/]")
 
     kaggle_url = f"https://www.kaggle.com/code/{kernel_id}"
     console.print(Panel(

@@ -2081,11 +2081,14 @@ def cmd_train(subaction: Optional[str] = None):
         cloud_badge = "[bold green]● SẴN SÀNG KẾT NỐI (READY)[/]" if (has_key and has_nb) else "[bold red]● CHƯA ĐỦ CẤU HÌNH[/]"
         local_badge = "[bold green]● ĐÃ CÓ DATA (features.csv)[/]" if has_feat else "[dim yellow]○ Chưa có data cục bộ (Khuyên dùng Kaggle Cloud)[/]"
 
+        nb_changed = manage_kaggle.is_notebook_changed()
+        sync_badge = "[bold yellow]● PHÁT HIỆN CÓ THAY ĐỔI MỚI (Cần Push)[/]" if nb_changed else "[bold green]● ĐÃ ĐỒNG BỘ VỚI CLOUD[/]"
+
         overview_content = (
             f" [bold white]Kaggle Cloud[/]    : {cloud_badge}  •  [bold cyan]{k_user}[/] ➔ [bold yellow]{kernel_id}[/]\n"
             f" [bold white]Dữ liệu máy thật[/]: {local_badge}\n"
             f" [bold white]Đường dẫn Web[/]   : [bold cyan link={kaggle_url}]{kaggle_url}[/]\n"
-            f" [bold white]Notebook nguồn[/]  : [bold green]notebooks/kaggle_classifier.ipynb[/] [dim]({nb_size_str})[/]"
+            f" [bold white]Notebook nguồn[/]  : [bold green]notebooks/kaggle_classifier.ipynb[/] [dim]({nb_size_str})[/] • {sync_badge}"
         )
         console.print(Panel(overview_content, title="[bold cyan]BẢNG ĐIỀU KHIỂN STAGE 3: BỘ PHÂN LOẠI & KAGGLE CLOUD RUNNER (CCS '19 TABLE 4)[/]", box=box.ROUNDED, border_style="cyan"))
 
@@ -2101,13 +2104,14 @@ def cmd_train(subaction: Optional[str] = None):
         action_tbl.add_column("Thao tác thực hiện", style="bold white", width=28)
         action_tbl.add_column("Mô tả chi tiết & Mục đích")
 
-        action_tbl.add_row("1 hoặc push", "Đẩy Notebook (Push)", "Upload notebook và metadata lên tài khoản Kaggle Cloud")
+        push_title = "Đẩy Notebook (Push) [bold yellow]★ Có sửa đổi[/]" if nb_changed else "Đẩy Notebook (Push)"
+        action_tbl.add_row("1 hoặc push", push_title, "Upload notebook và metadata lên tài khoản Kaggle Cloud")
         action_tbl.add_row("2 hoặc manual", "Xem hướng dẫn chạy", "Chi tiết các bước mở Web Kaggle và bấm 'Run All' bằng tay")
         action_tbl.add_row("3 hoặc watch", "Theo dõi Kernel (Watch)", "Xem tiến độ và trạng thái thực thi trực tiếp trên Kaggle (Live)")
         action_tbl.add_row("4 hoặc pull", "Kéo kết quả (Pull / Fetch)", "Tự động tải bảng Table 4 và trọng số lr_weights.json về máy thật")
         action_tbl.add_row("5 hoặc local", "Huấn luyện cục bộ", "Chạy huấn luyện Logistic Regression trên máy thật (nếu có features.csv)")
         action_tbl.add_row("6 hoặc guide", "Cẩm nang từ A-Z", "Toàn bộ kiến thức, lý thuyết và cách xử lý sự cố Stage 3")
-        action_tbl.add_row("7 hoặc all", "Chạy trọn gói (Next-Gen)", "Đẩy Notebook ➔ Bấm Run All trên web ➔ Nhấn Enter kéo kết quả về")
+        action_tbl.add_row("7 hoặc all", "Chạy trọn gói (Next-Gen)", "Tự động phát hiện thay đổi ➔ Chờ chạy trên Web ➔ Kéo kết quả về")
         action_tbl.add_row("0 hoặc back", "Quay lại", "Trở về menu chính của CLI")
 
         console.print(action_tbl)

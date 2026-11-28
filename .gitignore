@@ -22,6 +22,8 @@ results/
 .env
 kaggle_env.ps1
 config.json
+.sync_state.json
+**/.sync_state.json
 
 # Visual Studio & .NET build artifacts and binaries
 tools/
