@@ -1060,6 +1060,167 @@ def cmd_pack_vm():
         cmd_serve()
 
 
+def cmd_interactive_command_builder(default_ip: str = "192.168.200.1", default_port: int = 8080, default_file: str = "vm_pilot_package.zip"):
+    """Tương tác điền tham số vào khuôn lệnh từng bước (Interactive Slot Filler with Live Suggestions)."""
+    render_header()
+    console.print(Panel(
+        "[bold cyan]── BỘ TƯƠNG TÁC ĐIỀN THAM SỐ VÀO KHUÔN LỆNH (COMMAND SLOT FILLER) ────[/]\n"
+        "CLI hiện sẵn khuôn mẫu câu lệnh. Bạn chỉ cần điền (hoặc nhận gợi ý bằng Enter) từng vị trí\n"
+        "để xem câu lệnh biến đổi trực tiếp, giúp bạn hiểu sâu và ghi nhớ cấu trúc lệnh PowerShell.",
+        border_style="cyan"
+    ))
+
+    # Detect IPs for suggestions
+    detected_ips = []
+    try:
+        _, _, ips = socket.gethostbyname_ex(socket.gethostname())
+        for ip in ips:
+            if not ip.startswith("127.") and not ip.startswith("169.254."):
+                detected_ips.append(ip)
+    except Exception:
+        pass
+    if not detected_ips:
+        detected_ips = ["192.168.200.1", "192.168.1.54"]
+
+    def ip_prio(ip):
+        if "192.168.200." in ip:
+            return 0
+        if ip.startswith("192.168."):
+            return 1
+        return 2
+
+    detected_ips.sort(key=ip_prio)
+    rec_ip = detected_ips[0]
+
+    console.print("[yellow]Chọn khuôn mẫu câu lệnh bạn muốn tập điền tham số:[/]")
+    console.print("  [bold white]1[/] : [bold cyan]Invoke-WebRequest[/] (Lệnh tải file từ Web Server vào máy ảo)")
+    console.print("  [bold white]2[/] : [bold cyan]Expand-Archive[/] (Lệnh giải nén gói file zip)")
+    console.print("  [bold white]3[/] : [bold cyan]One-Liner Pipeline[/] (Lệnh 1 dòng trọn gói: Tải ➔ Giải nén ➔ Tự xóa zip)")
+    console.print("  [bold white]0[/] : Quay lại")
+
+    tmpl_choice = Prompt.ask("\n[bold cyan]builder[/] [bold bright_white]❯[/]", default="1").strip()
+    if tmpl_choice in ["0", "back", "b", "q"]:
+        return
+
+    if tmpl_choice == "2":
+        # Template 2: Expand-Archive
+        console.print("\n[bold magenta]1. KHUÔN MẪU BAN ĐẦU:[/]")
+        console.print(Panel(
+            '[bold white]Expand-Archive[/] -Path "[bold yellow]<ZIP_PATH>[/]" -DestinationPath "[bold yellow]<DEST_DIR>[/]" -Force',
+            border_style="dim"
+        ))
+
+        # Slot 1: ZIP_PATH
+        console.print("[bold yellow]Bước 1/2: Điền tham số [ -Path <ZIP_PATH> ][/]")
+        console.print(f"  [dim]• Gợi ý file vừa tải về:[/] [cyan]C:\\Light-Weight\\{default_file}[/]")
+        zip_path = Prompt.ask("  Nhập đường dẫn file zip (Enter để nhận gợi ý)", default=f"C:\\Light-Weight\\{default_file}").strip()
+
+        console.print("\n[bold green]✔ Tiến trình câu lệnh sau Bước 1:[/]")
+        console.print(Panel(
+            f'[bold white]Expand-Archive[/] -Path "[bold green]{zip_path}[/]" -DestinationPath "[bold yellow]<DEST_DIR>[/]" -Force',
+            border_style="yellow"
+        ))
+
+        # Slot 2: DEST_DIR
+        console.print("[bold yellow]Bước 2/2: Điền tham số [ -DestinationPath <DEST_DIR> ][/]")
+        console.print("  [dim]• Gợi ý thư mục đích giải nén:[/] [cyan]C:\\Light-Weight[/]")
+        dest_dir = Prompt.ask("  Nhập thư mục đích (Enter để nhận gợi ý)", default="C:\\Light-Weight").strip()
+
+        final_cmd = f'Expand-Archive -Path "{zip_path}" -DestinationPath "{dest_dir}" -Force'
+        console.print("\n[bold green]🎉 HOÀN THÀNH CÂU LỆNH! (Copy dán vào PowerShell trong máy ảo):[/]")
+        console.print(Panel(Syntax(final_cmd, "powershell", theme="monokai", line_numbers=False), border_style="green"))
+        Prompt.ask("\n[dim]Nhấn Enter để tiếp tục...[/]", default="")
+        return
+
+    # Template 1 (Invoke-WebRequest) or Template 3 (One-Liner)
+    is_oneliner = (tmpl_choice == "3")
+
+    if is_oneliner:
+        console.print("\n[bold magenta]1. KHUÔN MẪU BAN ĐẦU (ONE-LINER PIPELINE):[/]")
+        console.print(Panel(
+            '[bold white]iwr[/] -Uri "http://[bold yellow]<IP>[/]:[bold yellow]<PORT>[/]/[bold yellow]<FILE>[/]" -OutFile "[bold yellow]<DEST_DIR>[/]\\[bold yellow]<FILE>[/]" -UseBasicParsing;\n'
+            '[bold white]Expand-Archive[/] -Path "[bold yellow]<DEST_DIR>[/]\\[bold yellow]<FILE>[/]" -DestinationPath "[bold yellow]<DEST_DIR>[/]" -Force;\n'
+            '[bold white]Remove-Item[/] "[bold yellow]<DEST_DIR>[/]\\[bold yellow]<FILE>[/]"',
+            border_style="dim"
+        ))
+    else:
+        console.print("\n[bold magenta]1. KHUÔN MẪU BAN ĐẦU (INVOKE-WEBREQUEST):[/]")
+        console.print(Panel(
+            '[bold white]Invoke-WebRequest[/] -Uri "http://[bold yellow]<HOST_IP>[/]:[bold yellow]<PORT>[/]/[bold yellow]<FILE_NAME>[/]" -OutFile "[bold yellow]<DEST_DIR>[/]\\[bold yellow]<FILE_NAME>[/]" -UseBasicParsing',
+            border_style="dim"
+        ))
+
+    # Slot 1: IP
+    ip_suggestions = ", ".join([f"[cyan]{i+1}[/] = {ip}" for i, ip in enumerate(detected_ips[:3])])
+    console.print(f"\n[bold yellow]Bước 1/4: Điền [ <HOST_IP> ][/] [dim](IP của máy Host cung cấp Web Server)[/]")
+    console.print(f"  [dim]• Gợi ý IP phát hiện tự động:[/] {ip_suggestions}")
+    raw_ip = Prompt.ask("  Nhập số gợi ý hoặc tự gõ IP (Enter để nhận gợi ý)", default=rec_ip).strip()
+    if raw_ip.isdigit() and 1 <= int(raw_ip) <= len(detected_ips):
+        cur_ip = detected_ips[int(raw_ip) - 1]
+    else:
+        cur_ip = raw_ip
+
+    console.print(f"\n[bold green]✔ Tiến trình câu lệnh sau Bước 1 (<HOST_IP> = {cur_ip}):[/]")
+    console.print(Panel(
+        f'[bold white]Invoke-WebRequest[/] -Uri "http://[bold green]{cur_ip}[/]:[bold yellow]<PORT>[/]/[bold yellow]<FILE_NAME>[/]" -OutFile "[bold yellow]<DEST_DIR>[/]\\[bold yellow]<FILE_NAME>[/]" -UseBasicParsing',
+        border_style="yellow"
+    ))
+
+    # Slot 2: Port
+    console.print("[bold yellow]Bước 2/4: Điền [ <PORT> ][/] [dim](Cổng mạng Web Server đang lắng nghe)[/]")
+    console.print(f"  [dim]• Gợi ý cổng mặc định:[/] [cyan]{default_port}[/]")
+    cur_port = Prompt.ask("  Nhập cổng Port (Enter để nhận gợi ý)", default=str(default_port)).strip()
+
+    console.print(f"\n[bold green]✔ Tiến trình câu lệnh sau Bước 2 (<PORT> = {cur_port}):[/]")
+    console.print(Panel(
+        f'[bold white]Invoke-WebRequest[/] -Uri "http://[bold green]{cur_ip}[/]:[bold green]{cur_port}[/]/[bold yellow]<FILE_NAME>[/]" -OutFile "[bold yellow]<DEST_DIR>[/]\\[bold yellow]<FILE_NAME>[/]" -UseBasicParsing',
+        border_style="yellow"
+    ))
+
+    # Slot 3: File name
+    console.print("[bold yellow]Bước 3/4: Điền [ <FILE_NAME> ][/] [dim](Tên gói dữ liệu cần truyền)[/]")
+    console.print(f"  [dim]• Gợi ý gói chuẩn bị sẵn:[/] [cyan]{default_file}[/]")
+    cur_file = Prompt.ask("  Nhập tên file (Enter để nhận gợi ý)", default=default_file).strip()
+
+    console.print(f"\n[bold green]✔ Tiến trình câu lệnh sau Bước 3 (<FILE_NAME> = {cur_file}):[/]")
+    console.print(Panel(
+        f'[bold white]Invoke-WebRequest[/] -Uri "http://[bold green]{cur_ip}[/]:[bold green]{cur_port}[/]/[bold green]{cur_file}[/]" -OutFile "[bold yellow]<DEST_DIR>[/]\\[bold green]{cur_file}[/]" -UseBasicParsing',
+        border_style="yellow"
+    ))
+
+    # Slot 4: Destination Directory
+    console.print("[bold yellow]Bước 4/4: Điền [ <DEST_DIR> ][/] [dim](Thư mục lưu trữ trong máy ảo Windows)[/]")
+    console.print("  [dim]• Gợi ý thư mục nghiên cứu chuẩn:[/] [cyan]C:\\Light-Weight[/]")
+    cur_dest = Prompt.ask("  Nhập thư mục đích trong VM (Enter để nhận gợi ý)", default="C:\\Light-Weight").strip()
+
+    console.print("\n[bold green]🎉 XONG! TẤT CẢ CÁC VỊ TRÍ ĐÃ ĐƯỢC ĐIỀN ĐẦY ĐỦ VÀO KHUÔN LỆNH:[/]")
+    if is_oneliner:
+        final_cmd = (
+            f'iwr -Uri "http://{cur_ip}:{cur_port}/{cur_file}" -OutFile "{cur_dest}\\{cur_file}" -UseBasicParsing; '
+            f'Expand-Archive -Path "{cur_dest}\\{cur_file}" -DestinationPath "{cur_dest}" -Force; '
+            f'Remove-Item "{cur_dest}\\{cur_file}"'
+        )
+    else:
+        final_cmd = f'Invoke-WebRequest -Uri "http://{cur_ip}:{cur_port}/{cur_file}" -OutFile "{cur_dest}\\{cur_file}" -UseBasicParsing'
+
+    console.print(Panel(Syntax(final_cmd, "powershell", theme="monokai", line_numbers=False), title="[bold green]Câu lệnh hoàn chỉnh (Copy dán vào PowerShell trong máy ảo)[/]", border_style="green"))
+
+    # Mapping summary table
+    summary_tbl = Table(title="[bold yellow]BẢNG ĐỐI CHIẾU CÁC THAM SỐ BẠN VỪA ĐIỀN VÀO KHUÔN MẪU[/]", box=box.ROUNDED)
+    summary_tbl.add_column("Vị trí trong khuôn mẫu", style="bold cyan", width=22)
+    summary_tbl.add_column("Giá trị bạn vừa điền", style="bold green", width=26)
+    summary_tbl.add_column("Vị trí trong câu lệnh", style="yellow", width=20)
+    summary_tbl.add_column("Ý nghĩa kỹ thuật", style="white")
+
+    summary_tbl.add_row("<HOST_IP>", cur_ip, "Sau http://", "Địa chỉ IP socket của máy thật để máy ảo kết nối tới.")
+    summary_tbl.add_row("<PORT>", cur_port, "Sau dấu :", "Cổng dịch vụ Web Server đang mở.")
+    summary_tbl.add_row("<FILE_NAME>", cur_file, "Sau dấu / cuối", "Endpoint tài nguyên file cần tải về.")
+    summary_tbl.add_row("<DEST_DIR>", cur_dest, "Trong -OutFile & -Dest", "Thư mục ổ đĩa bên trong máy ảo nhận file.")
+    console.print(summary_tbl)
+
+    Prompt.ask("\n[dim]Nhấn Enter để tiếp tục...[/]", default="")
+
+
 def cmd_serve_syntax_interactive(default_ip: str = "192.168.200.1", default_port: int = 8080, default_file: str = "vm_pilot_package.zip"):
     """Interactive Syntax Explorer specifically for Web Server transfer commands."""
     render_header()
@@ -1149,26 +1310,7 @@ def cmd_serve_syntax_interactive(default_ip: str = "192.168.200.1", default_port
             Prompt.ask("\n[dim]Nhấn Enter để tiếp tục...[/]", default="")
 
         elif choice == "5":
-            console.print("[bold cyan]── TÙY BIẾN THAM SỐ ĐỂ SINH LỆNH TRỰC QUAN ──[/]")
-            c_ip = Prompt.ask("Nhập IP máy thật (Host IP)", default=target_ip)
-            c_port = Prompt.ask("Nhập Port Web Server", default=str(target_port))
-            c_file = Prompt.ask("Nhập tên file", default=target_file)
-            c_dest = Prompt.ask("Nhập thư mục đích trong máy ảo", default="C:\\Light-Weight")
-
-            target_ip = c_ip.strip()
-            try:
-                target_port = int(c_port.strip())
-            except ValueError:
-                pass
-            target_file = c_file.strip()
-
-            custom_cmd = f'iwr -Uri "http://{target_ip}:{target_port}/{target_file}" -OutFile "{c_dest}\\{target_file}" -UseBasicParsing; Expand-Archive "{c_dest}\\{target_file}" -DestinationPath "{c_dest}" -Force'
-            console.print(Panel(
-                Syntax(custom_cmd, "powershell", theme="monokai", line_numbers=False),
-                title="[bold green]Lệnh PowerShell tùy biến được sinh tự động[/]",
-                border_style="green"
-            ))
-            Prompt.ask("\n[dim]Nhấn Enter để tiếp tục...[/]", default="")
+            cmd_interactive_command_builder(target_ip, target_port, target_file)
 
 
 def cmd_serve(port: int = 8080, directory: Optional[str] = None):
@@ -1225,6 +1367,7 @@ def cmd_serve(port: int = 8080, directory: Optional[str] = None):
     console.print("  [bold white]<STT>[/]   : Chọn file cụ thể để lấy link tải nhanh (ví dụ: gõ 1)")
     console.print("  [bold green]all[/]     : Mở Server chia sẻ TOÀN BỘ thư mục (duyệt & tải file bất kỳ trên web)")
     console.print("  [bold magenta]syntax[/]  : [bold magenta]Khám phá & Giải thích tương tác cú pháp tải file (PowerShell & HTTP)[/]")
+    console.print("  [bold cyan]builder[/] : [bold cyan]Tương tác điền tham số vào khuôn lệnh (Slot Filler có gợi ý sẵn)[/]")
     if has_zip:
         console.print("  [bold red]del-zip[/] : [bold red]Xóa file vm_pilot_package.zip để dọn dẹp ổ đĩa[/]")
     console.print("  [bold white]0[/]       : Quay lại menu chính")
@@ -1235,6 +1378,9 @@ def cmd_serve(port: int = 8080, directory: Optional[str] = None):
         return
     elif choice in ["syntax", "cú pháp", "cu-phap", "explain", "edu"]:
         cmd_serve_syntax_interactive(default_file="vm_pilot_package.zip")
+        return cmd_serve(port, directory)
+    elif choice in ["builder", "fill", "build", "slot"]:
+        cmd_interactive_command_builder(default_file="vm_pilot_package.zip")
         return cmd_serve(port, directory)
     elif choice in ["del-zip", "del", "delete", "rm"]:
         if has_zip:
@@ -2046,6 +2192,8 @@ def cmd_interactive():
                 cmd_tree()
             elif base_cmd in ["14", "clean-results", "results-clean", "reset-results", "del-results"]:
                 cmd_clean_results()
+            elif base_cmd in ["builder", "fill", "build-cmd", "slot"]:
+                cmd_interactive_command_builder()
             elif base_cmd in ["reset"]:
                 cmd_reset_data()
             elif base_cmd in ["cleanup"]:
@@ -2126,6 +2274,9 @@ def main():
     srv_p.add_argument("-p", "--port", type=int, default=8080, help="Cổng lắng nghe HTTP (mặc định: 8080)")
     srv_p.add_argument("--syntax", action="store_true", help="Mở giao diện giải thích tương tác cú pháp lệnh tải file")
 
+    # builder / slot filler
+    subparsers.add_parser("builder", aliases=["fill", "build-cmd"], help="Tương tác điền tham số vào khuôn mẫu lệnh tải file")
+
     args = parser.parse_args()
 
     if args.subcommand == "interactive" or not args.subcommand:
@@ -2148,6 +2299,8 @@ def main():
         cmd_reset_data(args.target)
     elif args.subcommand in ["clean-results", "results-clean", "reset-results"]:
         cmd_clean_results()
+    elif args.subcommand in ["builder", "fill", "build-cmd"]:
+        cmd_interactive_command_builder()
     elif args.subcommand == "pack-vm":
         cmd_pack_vm()
     elif args.subcommand in ["serve", "server", "http", "share"]:
