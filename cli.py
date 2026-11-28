@@ -3160,9 +3160,9 @@ def cmd_inspect(target: Optional[str] = None):
             parts_sec4 = raw_output.split(s4_marker, 1)[1]
             clean_code = parts_sec4.split("╝", 1)[1].strip() if "╝" in parts_sec4 else parts_sec4.strip()
 
-    # Save results in Hierarchical Tree Directory structure organized by Date
+    # Save results in Hierarchical Tree Directory structure organized by Timestamp
     sample_stem = os.path.splitext(os.path.basename(file_to_run))[0]
-    today_str = time.strftime("%Y-%m-%d")
+    today_str = time.strftime("%Y-%m-%d_%H-%M-%S")
     sample_tree_dir = os.path.join(RESULTS_DIR, "deobfuscated", today_str, sample_stem)
     try:
         os.makedirs(sample_tree_dir, exist_ok=True)
