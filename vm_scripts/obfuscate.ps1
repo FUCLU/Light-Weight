@@ -5,7 +5,15 @@ param(
     [string]$ModulePath = "C:\Light-Weight\tools\Invoke-Obfuscation\Invoke-Obfuscation.psd1"
 )
 
-Import-Module $ModulePath -Force
+[Console]::OutputEncoding = [System.Text.Encoding]::UTF8
+$OutputEncoding = [System.Text.Encoding]::UTF8
+
+if (Test-Path $ModulePath) {
+    Import-Module $ModulePath -Force
+} else {
+    Write-Host "[!] Canh bao: Khong tim thay Invoke-Obfuscation tai $ModulePath" -ForegroundColor Red
+}
+
 if (-not (Test-Path $OutputDir)) { New-Item -ItemType Directory -Path $OutputDir -Force | Out-Null }
 
 $files = Get-ChildItem -Path $InputDir -Filter "*.ps1"
@@ -13,8 +21,8 @@ $total = $files.Count
 $idx = 0
 $startTime = Get-Date
 
-Write-Host "`n=== BẮT ĐẦU LÀM RỐI $total SCRIPTS (INVOKE-OBFUSCATION S1-S4) ===" -ForegroundColor Cyan
-Write-Host "Mỗi script sẽ sinh ra 4 biến thể: S1 Token, S2 Encoding, S3 Launcher, S4 Multi-Layer (Hex)`n" -ForegroundColor DarkGray
+Write-Host "`n=== BAT DAU LAM ROI $total SCRIPTS (INVOKE-OBFUSCATION S1-S4) ===" -ForegroundColor Cyan
+Write-Host "Moi script sinh ra 4 bien the: S1 Token, S2 Encoding, S3 Launcher, S4 Multi-Layer (Hex)`n" -ForegroundColor DarkGray
 
 foreach ($f in $files) {
     $idx++
@@ -25,13 +33,14 @@ foreach ($f in $files) {
     $remainSec = [int]($secRemain % 60)
     
     # 1. Thanh tiến trình đồ họa phía trên PowerShell
-    Write-Progress -Activity "Đang làm rối Scripts Pilot (CCS '19)" `
+    Write-Progress -Activity "Dang lam roi Scripts Pilot (CCS '19)" `
                    -Status "[$idx / $total - $percent%] $($f.Name)" `
                    -PercentComplete $percent `
                    -SecondsRemaining $secRemain
     
-    # 2. Dòng trạng thái động trong Terminal
-    $statusMsg = "`r  [$idx/$total - $percent%] Đang xử lý: $($f.Name) | Còn lại: {0:D2}:{1:D2} " -f $remainMin, $remainSec
+    # 2. Dòng trạng thái cố định độ rộng trong Terminal (chống tràn viền)
+    $shortName = if ($f.Name.Length -gt 35) { $f.Name.Substring(0, 32) + "..." } else { $f.Name.PadRight(35) }
+    $statusMsg = ("`r  [{0,3}/{1} - {2,5}%] Xu ly: {3} | Con lai: {4:D2}:{5:D2}    " -f $idx, $total, $percent, $shortName, $remainMin, $remainSec)
     Write-Host -NoNewline $statusMsg
 
     $outSub = Join-Path $OutputDir ($f.BaseName)
@@ -65,9 +74,9 @@ foreach ($f in $files) {
     } catch { }
 }
 
-Write-Progress -Activity "Đang làm rối Scripts Pilot (CCS '19)" -Completed
+Write-Progress -Activity "Dang lam roi Scripts Pilot (CCS '19)" -Completed
 $totalElapsed = [math]::Round(((Get-Date) - $startTime).TotalSeconds)
 $totalMin = [int]($totalElapsed / 60)
 $totalSec = [int]($totalElapsed % 60)
-Write-Host "`n`n✔ HOÀN TẤT LÀM RỐI $total SCRIPTS TRONG {0:D2}:{1:D2}!" -f $totalMin, $totalSec -ForegroundColor Green
-Write-Host "Tổng số mẫu đã tạo tại $OutputDir (mỗi mẫu 4 biến thể rối S1-S4 + 1 bản gốc)." -ForegroundColor Cyan
+Write-Host ("`n`n[+] HOAN TAT LAM ROI $total SCRIPTS TRONG {0:D2}:{1:D2}!" -f $totalMin, $totalSec) -ForegroundColor Green
+Write-Host "Tong so mau da tao tai $OutputDir (moi mau 4 bien the roi S1-S4 + 1 ban goc)." -ForegroundColor Cyan

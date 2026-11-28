@@ -1261,8 +1261,20 @@ def cmd_pack_vm():
 
     pilot_files = glob.glob(os.path.join(PILOT_DIR, "*.ps1"))
     vm_script_files = glob.glob(os.path.join(VM_SCRIPTS_DIR, "*"))
-    tool_files = glob.glob(os.path.join(DEOB_DIR, "*")) if os.path.exists(DEOB_DIR) else []
-    total_items = len(pilot_files) + len(vm_script_files) + len(tool_files)
+    tool_files = [f for f in glob.glob(os.path.join(DEOB_DIR, "*")) if os.path.isfile(f)] if os.path.exists(DEOB_DIR) else []
+
+    inv_dir = os.path.join(BASE_DIR, "tools", "Invoke-Obfuscation")
+    inv_files = []
+    if os.path.exists(inv_dir):
+        for root, dirs, files in os.walk(inv_dir):
+            if ".git" in root:
+                continue
+            for f in files:
+                full_p = os.path.join(root, f)
+                rel_p = os.path.relpath(full_p, inv_dir)
+                inv_files.append((full_p, rel_p))
+
+    total_items = len(pilot_files) + len(vm_script_files) + len(tool_files) + len(inv_files)
 
     with Progress(
         SpinnerColumn(),
@@ -1290,17 +1302,20 @@ def cmd_pack_vm():
                 zf.write(tf, arcname)
                 progress.advance(task)
 
+            for if_path, if_rel in inv_files:
+                arcname = os.path.join("tools", "Invoke-Obfuscation", if_rel)
+                zf.write(if_path, arcname)
+                progress.advance(task)
+
     sz_mb = os.path.getsize(zip_target) / (1024 * 1024)
     console.print(Panel(
         f"[bold green]✔ ĐÃ ĐÓNG GÓI THÀNH CÔNG GÓI PILOT TRỌN GÓI CHO VMWARE![/]\n\n"
         f"• File nén: [bold yellow]{zip_target}[/] ({sz_mb:.2f} MB)\n"
-        f"• Chứa: [bold]{len(pilot_files)} script pilot[/], [bold]{len(vm_script_files)} script automation[/], và [bold]{len(tool_files)} binary C# deobfuscator[/].\n\n"
+        f"• Chứa: [bold]{len(pilot_files)} script pilot[/], [bold]{len(vm_script_files)} script automation[/], [bold]{len(tool_files)} binary C#[/], và [bold]{len(inv_files)} file Invoke-Obfuscation[/].\n\n"
         f"[bold cyan]Các bước tiếp theo trong VMware Win10-Lab:[/]\n"
-        f"1. Copy file [yellow]{zip_target}[/] vào máy ảo qua Web Server, Shared Folder hoặc kéo thả.\n"
-        f"2. Giải nén vào [bold]C:\\Light-Weight\\[/] (đã có sẵn cả tools và scripts).\n"
-        f"3. Chạy [italic]powershell -ExecutionPolicy Bypass -File vm_scripts\\obfuscate.ps1[/] để làm rối S1-S4.\n"
-        f"4. Chạy [italic]powershell -ExecutionPolicy Bypass -File vm_scripts\\deob_batch.ps1[/] để giải rối.\n"
-        f"5. Copy kết quả thư mục [bold]data/obfuscated/[/] về lại Host để đối chiếu Table 4 & 5.",
+        f"1. Mở Web Server ([bold green]python cli.py serve[/]).\n"
+        f"2. Trong VMware Win10, dán lệnh: [bold yellow]irm http://192.168.200.1:8080/vm_run_pipeline.ps1 | iex[/]\n"
+        f"3. Máy ảo tự động tải, làm rối S1-S4, giải rối C# và tự đẩy kết quả về máy thật!",
         border_style="green"
     ))
 
@@ -1687,6 +1702,8 @@ def generate_vm_pipeline_script(ip: str, port: int, target_file: str = "vm_pilot
 # Tự động: Tải -> Làm rối S1-S4 -> Giải rối C# -> Đẩy ngược về Host
 # ==============================================================
 $ErrorActionPreference = "Continue"
+[Console]::OutputEncoding = [System.Text.Encoding]::UTF8
+$OutputEncoding = [System.Text.Encoding]::UTF8
 
 Write-Host "`n==========================================================" -ForegroundColor Cyan
 Write-Host "   LIGHT-WEIGHT AUTOMATION PIPELINE (Li et al., CCS '19)  " -ForegroundColor Cyan
@@ -1700,7 +1717,7 @@ $pkgDest = "C:\\Light-Weight\\{target_file}"
 Invoke-WebRequest -Uri $pkgUrl -OutFile $pkgDest -UseBasicParsing
 if ("{target_file}".EndsWith(".zip")) {{
     Expand-Archive -Path $pkgDest -DestinationPath "C:\\Light-Weight" -Force
-    Write-Host "✔ Da giai nen thanh cong vao C:\\Light-Weight" -ForegroundColor Green
+    Write-Host "[+] Da giai nen thanh cong vao C:\\Light-Weight" -ForegroundColor Green
 }}
 
 # [2/4] CHẠY LÀM RỐI VỚI INVOKE-OBFUSCATION (S1 Token, S2 Encoding, S3 Launcher, S4 Hex)
@@ -1722,12 +1739,12 @@ try {{
     Write-Host "Dang truyen file $outZip ve may that qua $uploadUrl..." -ForegroundColor Cyan
     Invoke-RestMethod -Uri $uploadUrl -Method Post -InFile $outZip -ContentType "application/zip"
     Write-Host "`n==========================================================" -ForegroundColor Green
-    Write-Host "✔ DA TU DONG DAY THANH CONG obfuscated_results.zip VE MAY THAT QUA WEBSERVER!" -ForegroundColor Green
-    Write-Host "  May that da tu dong giai nen vao data\\obfuscated!" -ForegroundColor Yellow
+    Write-Host "[+] DA TU DONG DAY THANH CONG obfuscated_results.zip VE MAY THAT QUA WEBSERVER!" -ForegroundColor Green
+    Write-Host "    May that da tu dong giai nen vao data\\obfuscated!" -ForegroundColor Yellow
     Write-Host "==========================================================" -ForegroundColor Green
 }} catch {{
-    Write-Host "`n⚠ Khong the day tu dong qua Webserver: $_" -ForegroundColor Yellow
-    Write-Host "  Ban co the copy file thu cong tai: $outZip" -ForegroundColor Cyan
+    Write-Host "`n[!] Khong the day tu dong qua Webserver: $_" -ForegroundColor Yellow
+    Write-Host "    Ban co the copy file thu cong tai: $outZip" -ForegroundColor Cyan
 }}
 """
     try:
