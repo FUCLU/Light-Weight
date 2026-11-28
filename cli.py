@@ -1330,7 +1330,10 @@ def cmd_serve_guide():
         "[bold yellow]3. Xử lý sự cố thường gặp (Troubleshooting):[/]\n"
         "• [dim]Không tải được trong máy ảo?[/] Kiểm tra card mạng máy ảo: Khuyên dùng chế độ [bold cyan]Host-Only[/] hoặc [bold cyan]NAT[/].\n"
         "• [dim]Lỗi Internet Explorer engine?[/] Luôn thêm cờ [bold green]-UseBasicParsing[/] vào cuối lệnh Invoke-WebRequest.\n"
-        "• [dim]Windows Defender tự xóa file?[/] Vào Windows Security trong VM tắt Real-time protection trước khi chạy."
+        "• [dim]Windows Defender tự xóa file?[/] Vào Windows Security trong VM tắt Real-time protection trước khi chạy.\n\n"
+        "[bold yellow]4. Bước tiếp theo sau khi chạy xong trong máy ảo:[/]\n"
+        "• Nén thư mục kết quả [bold cyan]data/obfuscated[/] đưa về máy thật.\n"
+        "• Chuyển sang menu [bold yellow]10 (kaggle)[/] để đẩy notebook và huấn luyện mô hình phân loại (Table 4) trên Cloud!"
     )
     console.print(Panel(guide_text, title="[bold cyan]Hướng dẫn & Tham khảo từ A-Z[/]", box=box.ROUNDED, border_style="cyan"))
     Prompt.ask("\n[dim]Nhấn Enter để quay lại bảng điều khiển Web Server...[/]", default="")
@@ -1468,6 +1471,7 @@ def cmd_serve(port: int = 8080, directory: Optional[str] = None):
         action_tbl.add_row("6 hoặc guide", "Hướng dẫn từ A-Z", "Xem tài liệu quy trình truyền tải và xử lý sự cố mạng")
         action_tbl.add_row("f1, f2, fa", "Đổi tệp chia sẻ nhanh", "Chọn trực tiếp tệp theo mã phím trên bảng tệp")
         action_tbl.add_row("ip hoặc net", "Đổi card mạng Host", f"Chuyển giữa NAT (192.168.200.1) và Host-Only (192.168.1.1)")
+        action_tbl.add_row("10 hoặc kaggle", "Chuyển sang Kaggle", "Mở menu Kaggle Cloud để xem hướng dẫn và đẩy mô hình")
         if not has_zip:
             action_tbl.add_row("[bold yellow]pack[/]", "[bold yellow]Đóng gói Pilot Zip[/]", "Tự động đóng gói vm_pilot_package.zip")
         if has_zip:
@@ -1595,6 +1599,9 @@ def cmd_serve(port: int = 8080, directory: Optional[str] = None):
 
         elif choice in ["6", "guide", "help", "h", "tham-khao", "huong-dan", "?"]:
             cmd_serve_guide()
+
+        elif choice in ["10", "kaggle", "cloud"]:
+            cmd_kaggle()
 
         elif choice in ["del-zip", "del", "delete", "rm"]:
             if has_zip:
@@ -1788,8 +1795,80 @@ def cmd_cleanup():
         console.print("[bold green]✔ Đã dọn dẹp xong! Ổ đĩa của bạn đã được giải phóng hoàn toàn.[/]")
 
 
+def cmd_kaggle_syntax():
+    """Bóc tách cú pháp, tham số và mục đích của từng câu lệnh trong quy trình Kaggle Cloud."""
+    render_header()
+    console.print(Panel(
+        "[bold cyan]── BẢNG TRA CỨU CÚ PHÁP & MỤC ĐÍCH CÁC CÂU LỆNH KAGGLE CLOUD ─────[/]\n"
+        "Bóc tách chi tiết từng câu lệnh, ý nghĩa tham số, đầu vào và kết quả đầu ra trên Cloud.",
+        border_style="cyan"
+    ))
+
+    tbl = Table(box=box.ROUNDED, show_header=True, header_style="bold yellow", pad_edge=False)
+    tbl.add_column("Bước / Lệnh", style="bold cyan", width=18)
+    tbl.add_column("Cú pháp thực thi đầy đủ", style="bold white", width=36)
+    tbl.add_column("Mục đích thực hiện", style="bold green", width=34)
+    tbl.add_column("Đầu vào / Đầu ra tương ứng", style="dim magenta")
+
+    tbl.add_row(
+        "1. Đẩy Notebook\n[dim](kernels push)[/]",
+        "kaggle kernels push -p notebooks\n[dim]hoặc: python manage_kaggle.py push[/]",
+        "Tải file mã nguồn Notebook (.ipynb) và metadata cấu hình GPU/Internet lên tài khoản Kaggle của bạn.",
+        "• Vào: notebooks/kaggle_classifier.ipynb\n• Ra: Kernel mới trên Kaggle Cloud"
+    )
+    tbl.add_row(
+        "2. Khởi động chạy\n[dim](Manual Start)[/]",
+        "Mở link trên trình duyệt Web:\n[bold yellow]https://www.kaggle.com/code/...[/]\n➔ Nhấp nút [bold green]Run All[/]",
+        "Cấp phát GPU/CPU trên Cloud của Google để chạy huấn luyện 5-fold GroupKFold theo Repo (chống rò rỉ dữ liệu).",
+        "• Vào: 76 AST features / Dataset\n• Ra: table4_results.json, lr_weights.json"
+    )
+    tbl.add_row(
+        "3. Theo dõi tiến độ\n[dim](kernels status)[/]",
+        "kaggle kernels status luhngfuc/lightweight-classifier\n[dim]hoặc: python manage_kaggle.py watch[/]",
+        "Truy vấn liên tục trạng thái thực thi của kernel (queued ➔ running ➔ complete) theo thời gian thực.",
+        "• Vào: Kernel ID\n• Ra: Trạng thái & Thời gian chạy (giây/phút)"
+    )
+    tbl.add_row(
+        "4. Kéo kết quả về\n[dim](kernels output)[/]",
+        "kaggle kernels output luhngfuc/lightweight-classifier -p results/kaggle\n[dim]hoặc: python manage_kaggle.py pull[/]",
+        "Tải toàn bộ file kết quả đánh giá (Table 4) và trọng số mô hình đã huấn luyện về máy thật, tự động giải nén.",
+        "• Vào: Output artifacts trên Kaggle\n• Ra: results/table4_results.json & lr_weights.json"
+    )
+
+    console.print(tbl)
+    Prompt.ask("\n[dim]Nhấn Enter để quay lại bảng điều khiển Kaggle...[/]", default="")
+
+
+def cmd_kaggle_guide():
+    """Hiển thị tài liệu cẩm nang từ A-Z về quy trình phối hợp Kaggle Cloud."""
+    render_header()
+    cfg = load_config()
+    k_user = cfg.get("kaggle", {}).get("username", "luhngfuc")
+    guide_text = (
+        "[bold cyan]── CẨM NANG HƯỚNG DẪN KAGGLE CLOUD TỪ A-Z (STAGE 3) ───────────────[/]\n\n"
+        "[bold yellow]1. Tại sao lại dùng Kaggle trong dự án Light-Weight?[/]\n"
+        "• [bold green]Bảo vệ máy thật:[/]\n"
+        "  Quá trình huấn luyện mô hình phân loại trên tập dữ liệu lớn 27,178 scripts và thuật toán cross-validation "
+        "5-fold GroupKFold đòi hỏi tính toán ma trận lớn. Dùng Kaggle giúp máy thật chạy êm ái, giải phóng CPU/RAM.\n"
+        "• [bold green]Chuẩn hóa môi trường Cloud:[/]\n"
+        "  Kaggle cung cấp sẵn GPU T4 / CPU đa nhân, môi trường Python 3.10+ đồng bộ với đầy đủ thư viện chuẩn.\n\n"
+        "[bold yellow]2. Quy trình thao tác 4 bước chuẩn hóa (Giống phong cách Next-Gen):[/]\n"
+        f"  [bold white]Bước 1: Đẩy mã nguồn[/] ➔ Chọn [bold cyan]1[/] trong menu Kaggle để đẩy [italic]notebooks/kaggle_classifier.ipynb[/italic].\n"
+        f"  [bold white]Bước 2: Chạy bằng tay[/] ➔ Mở link web [bold cyan link=https://www.kaggle.com/code/{k_user}/lightweight-classifier]https://www.kaggle.com/code/{k_user}/lightweight-classifier[/link].\n"
+        "         Kiểm tra cột phải: Accelerator chọn [bold yellow]GPU T4 x2[/] (hoặc CPU) và Internet chọn [bold green]On[/]. Bấm [bold white on #1565c0] Run All [/].\n"
+        "  [bold white]Bước 3: Theo dõi trạng thái[/] ➔ Bạn có thể xem trên web hoặc mở terminal chọn [bold cyan]3 (watch)[/] để xem live progress.\n"
+        "  [bold white]Bước 4: Tự động kéo kết quả[/] ➔ Sau khi Kaggle báo Complete, chọn [bold cyan]4 (pull)[/]. Hệ thống tự động tải file zip, "
+        "giải nén và in bảng kết quả [bold green]Table 4 Reproduction[/] trực tiếp lên màn hình!\n\n"
+        "[bold yellow]3. Lưu ý & Mẹo tránh lỗi:[/]\n"
+        "• Không bao giờ commit API Token lên Git công khai (hệ thống đã tự động bảo mật file ~/.kaggle/kaggle.json).\n"
+        "• Kết quả tải về sẽ tự động đồng bộ vào thư mục [bold cyan]results/[/bold cyan] để phục vụ cho Stage 4 ([bold yellow]python cli.py detect[/bold yellow])."
+    )
+    console.print(Panel(guide_text, title="[bold cyan]Cẩm nang Kaggle Cloud (CCS '19 Table 4)[/]", box=box.ROUNDED, border_style="cyan"))
+    Prompt.ask("\n[dim]Nhấn Enter để quay lại bảng điều khiển Kaggle...[/]", default="")
+
+
 def cmd_kaggle(subaction: Optional[str] = None):
-    """Module for Stage 3: Kaggle Cloud Management (Push notebook, Manual run guide, Live watcher, Pull results)."""
+    """Bảng điều khiển Kaggle Cloud hỗ trợ đẩy notebook, hướng dẫn thao tác web, live watcher và kéo kết quả về máy."""
     render_header()
     import manage_kaggle
     kernel_id = manage_kaggle.get_kernel_id()
@@ -1809,42 +1888,67 @@ def cmd_kaggle(subaction: Optional[str] = None):
         elif act in ["pull", "fetch"]:
             manage_kaggle.pull_results(kernel_id)
             return
+        elif act in ["syntax", "cú-pháp"]:
+            cmd_kaggle_syntax()
+            return
         elif act in ["run-all", "all"]:
             if manage_kaggle.push_notebook():
                 manage_kaggle.watch_kernel(kernel_id)
                 manage_kaggle.pull_results(kernel_id)
             return
 
+    cfg = load_config()
+    k_user = cfg.get("kaggle", {}).get("username", "luhngfuc")
+    has_key = bool(cfg.get("kaggle", {}).get("key"))
+    nb_path = os.path.join(NOTEBOOKS_DIR, "kaggle_classifier.ipynb")
+    has_nb = os.path.exists(nb_path)
+
     while True:
         render_header()
-        console.print(Panel(
-            f"[bold cyan]── QUẢN LÝ HUẤN LUYỆN TRÊN KAGGLE CLOUD (STAGE 3) ──[/]\n"
-            f"Target Kernel: [bold yellow]{kernel_id}[/]  •  URL: [bold cyan link={kaggle_url}]{kaggle_url}[/]\n"
-            f"[dim]Quy trình: Đẩy Notebook ➔ Mở Web Kaggle bấm 'Run All' bằng tay ➔ Quay lại máy thật kéo kết quả về.[/]",
-            border_style="cyan"
-        ))
+        status_badge = "[bold green]● SẴN SÀNG ĐẨY LÊN KAGGLE CLOUD[/]" if (has_key and has_nb) else "[bold red]● CHƯA ĐỦ THÔNG TIN CẤU HÌNH[/]"
+        
+        # 1. BẢNG TRẠNG THÁI TỔNG QUAN TINH GỌN (Dashboard)
+        overview_content = (
+            f" [bold white]Đánh giá[/]  : {status_badge}\n"
+            f" [bold white]Tài khoản[/] : [bold cyan]{k_user}[/] ({'[green]API Key Configured[/]' if has_key else '[red]Missing Key[/]'})\n"
+            f" [bold white]Đích đến[/]  : [bold yellow]{kernel_id}[/]\n"
+            f" [bold white]Đường dẫn[/] : [bold cyan link={kaggle_url}]{kaggle_url}[/]\n"
+            f" [bold white]Notebook[/]  : [bold green]notebooks/kaggle_classifier.ipynb[/] [dim]({os.path.getsize(nb_path)/1024:.1f} KB)[/]"
+        )
+        console.print(Panel(overview_content, title="[bold cyan]BẢNG ĐIỀU KHIỂN KAGGLE CLOUD (STAGE 3: CLOUD TRAINER & ARTIFACT BRIDGE)[/]", box=box.ROUNDED, border_style="cyan"))
 
-        k_tbl = Table(box=box.ROUNDED, show_header=True, header_style="bold yellow")
-        k_tbl.add_column("STT", style="bold cyan", justify="center", width=6)
-        k_tbl.add_column("Thao tác thực hiện", style="bold white", width=28)
-        k_tbl.add_column("Mô tả chi tiết")
+        # 2. KHUNG XEM TRƯỚC CÂU LỆNH ĐỘNG
+        preview_text = (
+            f"[bold green]LỆNH ĐẨY NOTEBOOK:[/]    [bold white]python manage_kaggle.py push[/]  [dim]➔ Tải mã nguồn lên Kaggle[/]\n"
+            f"[bold yellow]THAO TÁC WEB TRÌNH DUYỆT:[/] Mở [bold cyan link={kaggle_url}]{kaggle_url}[/] ➔ Nhấp [bold green]Run All[/]\n"
+            f"[bold green]LỆNH KÉO KẾT QUẢ VỀ:[/] [bold white]python manage_kaggle.py pull[/]  [dim]➔ Tải Table 4 & trọng số về máy thật[/]"
+        )
+        console.print(Panel(preview_text, title="[bold green]CÁC CÂU LỆNH CHÍNH TRONG QUY TRÌNH[/]", box=box.ROUNDED, border_style="green"))
 
-        k_tbl.add_row("1", "Đẩy Notebook (Push)", f"Upload notebook kaggle_classifier.ipynb lên Kaggle")
-        k_tbl.add_row("2", "Xem hướng dẫn chạy", "Các bước mở Web Kaggle và bấm 'Run All' bằng tay")
-        k_tbl.add_row("3", "Theo dõi Kernel (Watch)", "Xem tiến độ và trạng thái thực thi trực tiếp trên Kaggle")
-        k_tbl.add_row("4", "Kéo kết quả (Pull / Fetch)", "Tải bảng Table 4 và trọng số lr_weights.json về máy thật")
-        k_tbl.add_row("5", "Chạy trọn gói (Push ➔ Pull)", "Tự động đẩy, chờ theo dõi và kéo kết quả khi hoàn tất")
-        k_tbl.add_row("0", "Quay lại", "Trở về menu chính")
+        # 3. BẢNG LỰA CHỌN THAO TÁC (Có số thứ tự trước, tên lệnh sau)
+        action_tbl = Table(box=box.ROUNDED, show_header=True, header_style="bold yellow")
+        action_tbl.add_column("Số thứ tự / Phím", style="bold cyan", justify="center", width=18)
+        action_tbl.add_column("Thao tác thực hiện", style="bold white", width=28)
+        action_tbl.add_column("Mô tả chi tiết & Mục đích")
 
-        console.print(k_tbl)
+        action_tbl.add_row("1 hoặc push", "Đẩy Notebook (Push)", "Upload notebook và metadata lên tài khoản Kaggle của bạn")
+        action_tbl.add_row("2 hoặc manual", "Xem hướng dẫn chạy", "Chi tiết các bước mở Web Kaggle và bấm 'Run All' bằng tay")
+        action_tbl.add_row("3 hoặc watch", "Theo dõi Kernel (Watch)", "Xem tiến độ và trạng thái thực thi trực tiếp trên Kaggle (Live)")
+        action_tbl.add_row("4 hoặc pull", "Kéo kết quả (Pull / Fetch)", "Tự động tải bảng Table 4 và trọng số lr_weights.json về máy thật")
+        action_tbl.add_row("5 hoặc syntax", "Cú pháp & Mục đích lệnh", "Bóc tách chi tiết từng tham số và ý nghĩa của các lệnh Kaggle")
+        action_tbl.add_row("6 hoặc guide", "Cẩm nang từ A-Z", "Toàn bộ kiến thức, lý thuyết và cách xử lý sự cố Kaggle Cloud")
+        action_tbl.add_row("7 hoặc all", "Chạy trọn gói (Push ➔ Pull)", "Tự động đẩy, chờ theo dõi và kéo kết quả khi hoàn tất")
+        action_tbl.add_row("0 hoặc back", "Quay lại", "Trở về menu chính của CLI")
 
-        choice = Prompt.ask("\n[bold cyan]Chọn thao tác (0-5)[/]", default="2").strip().lower()
+        console.print(action_tbl)
+
+        choice = Prompt.ask("\n[bold cyan]Lựa chọn thao tác (0-7 hoặc gõ tên lệnh)[/]", default="2").strip().lower()
         if choice in ["0", "back", "b", "exit", "q"]:
             break
         elif choice in ["1", "push"]:
             manage_kaggle.push_notebook()
             Prompt.ask("\n[dim]Nhấn Enter để tiếp tục...[/]", default="")
-        elif choice in ["2", "guide", "manual"]:
+        elif choice in ["2", "manual", "guide-web"]:
             manage_kaggle.show_manual_run_guide(kernel_id)
             Prompt.ask("\n[dim]Nhấn Enter để tiếp tục...[/]", default="")
         elif choice in ["3", "watch", "status"]:
@@ -1853,7 +1957,11 @@ def cmd_kaggle(subaction: Optional[str] = None):
         elif choice in ["4", "pull", "fetch"]:
             manage_kaggle.pull_results(kernel_id)
             Prompt.ask("\n[dim]Nhấn Enter để tiếp tục...[/]", default="")
-        elif choice in ["5", "run-all", "all"]:
+        elif choice in ["5", "syntax", "cú-pháp"]:
+            cmd_kaggle_syntax()
+        elif choice in ["6", "guide", "doc"]:
+            cmd_kaggle_guide()
+        elif choice in ["7", "all", "run-all"]:
             if manage_kaggle.push_notebook():
                 manage_kaggle.watch_kernel(kernel_id)
                 manage_kaggle.pull_results(kernel_id)
