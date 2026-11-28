@@ -11,12 +11,29 @@ if (-not (Test-Path $OutputDir)) { New-Item -ItemType Directory -Path $OutputDir
 $files = Get-ChildItem -Path $InputDir -Filter "*.ps1"
 $total = $files.Count
 $idx = 0
+$startTime = Get-Date
 
-Write-Host "=== Bắt đầu làm rối $total scripts với Invoke-Obfuscation (S1-S4) ===" -ForegroundColor Cyan
+Write-Host "`n=== BẮT ĐẦU LÀM RỐI $total SCRIPTS (INVOKE-OBFUSCATION S1-S3) ===" -ForegroundColor Cyan
+Write-Host "Mỗi script sẽ sinh ra 3 biến thể: S1 Token, S2 Encoding, S3 Launcher`n" -ForegroundColor DarkGray
+
 foreach ($f in $files) {
     $idx++
-    Write-Progress -Activity "Obfuscating Pilot Scripts" -Status "[$idx / $total] $($f.Name)" -PercentComplete (($idx / $total) * 100)
+    $elapsed = ((Get-Date) - $startTime).TotalSeconds
+    $secRemain = if ($idx -gt 0) { [math]::Round(($total - $idx) * ($elapsed / $idx)) } else { 0 }
+    $percent = [math]::Round(($idx / $total) * 100, 1)
+    $remainMin = [int]($secRemain / 60)
+    $remainSec = [int]($secRemain % 60)
     
+    # 1. Thanh tiến trình đồ họa phía trên PowerShell
+    Write-Progress -Activity "Đang làm rối Scripts Pilot (CCS '19)" `
+                   -Status "[$idx / $total - $percent%] $($f.Name)" `
+                   -PercentComplete $percent `
+                   -SecondsRemaining $secRemain
+    
+    # 2. Dòng trạng thái động trong Terminal
+    $statusMsg = "`r  [$idx/$total - $percent%] Đang xử lý: $($f.Name) | Còn lại: {0:D2}:{1:D2} " -f $remainMin, $remainSec
+    Write-Host -NoNewline $statusMsg
+
     $outSub = Join-Path $OutputDir ($f.BaseName)
     if (-not (Test-Path $outSub)) { New-Item -ItemType Directory -Path $outSub -Force | Out-Null }
     
@@ -42,4 +59,9 @@ foreach ($f in $files) {
     } catch { }
 }
 
-Write-Host "Hoàn tất làm rối tập Pilot!" -ForegroundColor Green
+Write-Progress -Activity "Đang làm rối Scripts Pilot (CCS '19)" -Completed
+$totalElapsed = [math]::Round(((Get-Date) - $startTime).TotalSeconds)
+$totalMin = [int]($totalElapsed / 60)
+$totalSec = [int]($totalElapsed % 60)
+Write-Host "`n`n✔ HOÀN TẤT LÀM RỐI $total SCRIPTS TRONG {0:D2}:{1:D2}!" -f $totalMin, $totalSec -ForegroundColor Green
+Write-Host "Tổng số mẫu đã tạo tại $OutputDir (mỗi mẫu 3 biến thể rối + 1 bản gốc)." -ForegroundColor Cyan
