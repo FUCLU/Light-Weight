@@ -5,13 +5,24 @@
     [int]$Limit = 0
 )
 
-$ErrorActionPreference = "SilentlyContinue"
+$ErrorActionPreference = "Stop"
 $ProgressPreference = "SilentlyContinue"
 
-Write-Host "=== TRÍCH XUẤT 71 ĐẶC TRƯNG AST (Li et al., CCS '19) ==="
-$asm = [System.Reflection.Assembly]::LoadFrom($Exe)
+# PowershellDeobfuscation.exe là binary .NET 4.8 x86 -> tự chuyển sang PowerShell 32-bit nếu đang chạy x64
+if ([Environment]::Is64BitProcess) {
+    $ps32 = Join-Path $env:WINDIR "SysWOW64\WindowsPowerShell\v1.0\powershell.exe"
+    if (Test-Path $ps32) {
+        & $ps32 -ExecutionPolicy Bypass -File $PSCommandPath -ObfDir $ObfDir -Exe $Exe -OutCsv $OutCsv -Limit $Limit
+        exit $LASTEXITCODE
+    }
+}
 
-$subdirs = Get-ChildItem -Path $ObfDir -Directory
+Write-Host "=== TRÍCH XUẤT 75 ĐẶC TRƯNG AST + ENTROPY/TOKEN (Li et al., CCS '19) ==="
+$asm = [System.Reflection.Assembly]::LoadFrom($Exe)
+$fbField = [PowershellDeobfuscation.Script2Vector].GetField("featureVectorB", [System.Reflection.BindingFlags]"Instance,NonPublic")
+$inv = [System.Globalization.CultureInfo]::InvariantCulture
+
+$subdirs = Get-ChildItem -Path $ObfDir -Recurse -Filter "original.ps1" -File | ForEach-Object { $_.Directory }
 if ($Limit -gt 0) {
     $subdirs = $subdirs | Select-Object -First $Limit
 }
@@ -20,9 +31,20 @@ Write-Host "Tổng số mẫu cần trích xuất: $total"
 
 $w = [System.IO.StreamWriter]::new($OutCsv, $false, [System.Text.Encoding]::UTF8)
 
-# Header: 71 features (f_0 to f_70)
-$featCols = (0..70 | ForEach-Object { "f_$_" }) -join ","
+# Header: 75 features (f_0..f_70 AST node counts + f_71 entropy, f_72 length, f_73 maxToken, f_74 meanToken)
+$featCols = (0..74 | ForEach-Object { "f_$_" }) -join ","
 $w.WriteLine("repo,$featCols,label")
+
+function Get-FeatureVector75([string]$code) {
+    $s2v = [PowershellDeobfuscation.Script2Vector]::new($code)
+    $vecA = $s2v.ToAstString().TrimEnd(',')
+    $fb = $fbField.GetValue($s2v)
+    if ($fb -and $fb.Count -ge 4) {
+        $vecB = ($fb | ForEach-Object { ([double]$_).ToString("G17", $inv) }) -join ","
+        return "$vecA,$vecB"
+    }
+    return "$vecA,0,0,0,0"
+}
 
 $count = 0
 $sw = [System.Diagnostics.Stopwatch]::StartNew()
@@ -36,8 +58,7 @@ foreach ($dir in $subdirs) {
     if (Test-Path $origFile) {
         try {
             $code = [System.IO.File]::ReadAllText($origFile)
-            $s2v = [PowershellDeobfuscation.Script2Vector]::new($code)
-            $v = $s2v.ToAstString().TrimEnd(',')
+            $v = Get-FeatureVector75 $code
             $w.WriteLine(('"{0}",{1},0' -f $repo, $v))
         } catch {}
     }
@@ -48,8 +69,7 @@ foreach ($dir in $subdirs) {
         if (Test-Path $vFile) {
             try {
                 $code = [System.IO.File]::ReadAllText($vFile)
-                $s2v = [PowershellDeobfuscation.Script2Vector]::new($code)
-                $v = $s2v.ToAstString().TrimEnd(',')
+                $v = Get-FeatureVector75 $code
                 $w.WriteLine(('"{0}",{1},1' -f $repo, $v))
             } catch {}
         }

@@ -228,8 +228,87 @@ def setup_auth(key: str, username: str = None):
     ))
 
 
-def push_notebook() -> bool:
-    """Push notebook to Kaggle via Kaggle CLI."""
+def push_dataset(features_csv: str = None, slug: str = "lightweight-features") -> bool:
+    """Upload features.csv to Kaggle Datasets and attach it to kernel-metadata.json."""
+    cfg = load_config()
+    user = cfg.get("kaggle", {}).get("username", "luhngfuc")
+    env = get_kaggle_env(cfg)
+
+    cand_paths = [
+        features_csv,
+        os.path.join(BASE_DIR, "results", "vm_pulled", "features.csv"),
+        os.path.join(BASE_DIR, "data", "features.csv"),
+    ]
+    src_csv = next((p for p in cand_paths if p and os.path.exists(p)), None)
+    if not src_csv:
+        console.print("[yellow]⚠ Không tìm thấy features.csv để đẩy lên Kaggle Dataset.[/]")
+        return False
+
+    stage_dir = os.path.join(BASE_DIR, "data", "_kaggle_dataset")
+    os.makedirs(stage_dir, exist_ok=True)
+    shutil.copy2(src_csv, os.path.join(stage_dir, "features.csv"))
+    manifest_src = os.path.join(os.path.dirname(src_csv), "manifest_clean.jsonl")
+    if not os.path.exists(manifest_src):
+        manifest_src = os.path.join(BASE_DIR, "data", "manifest_clean.jsonl")
+    if os.path.exists(manifest_src):
+        shutil.copy2(manifest_src, os.path.join(stage_dir, "manifest_clean.jsonl"))
+
+    dataset_id = f"{user}/{slug}"
+    meta = {
+        "title": slug,
+        "id": dataset_id,
+        "licenses": [{"name": "CC0-1.0"}],
+    }
+    with open(os.path.join(stage_dir, "dataset-metadata.json"), "w", encoding="utf-8") as f:
+        json.dump(meta, f, indent=2)
+
+    status_res = subprocess.run(
+        get_kaggle_cmd() + ["datasets", "status", dataset_id],
+        capture_output=True,
+        text=True,
+        env=env,
+    )
+    if status_res.returncode == 0:
+        cmd = get_kaggle_cmd() + ["datasets", "version", "-p", stage_dir, "-m", f"Sync features ({time.strftime('%Y-%m-%d %H:%M')})"]
+    else:
+        cmd = get_kaggle_cmd() + ["datasets", "create", "-p", stage_dir]
+
+    with console.status(f"[bold green]Đang đẩy {src_csv} lên Kaggle Dataset ({dataset_id})...", spinner="dots"):
+        res = subprocess.run(cmd, capture_output=True, text=True, env=env)
+
+    if res.returncode != 0:
+        err = res.stderr.strip() or res.stdout.strip()
+        console.print(f"[bold red]✘ Lỗi đẩy Dataset lên Kaggle:[/] {err}")
+        return False
+
+    if os.path.exists(METADATA_PATH):
+        with open(METADATA_PATH, "r", encoding="utf-8") as f:
+            kmeta = json.load(f)
+        sources = kmeta.get("dataset_sources", [])
+        if dataset_id not in sources:
+            sources.append(dataset_id)
+            kmeta["dataset_sources"] = sources
+            with open(METADATA_PATH, "w", encoding="utf-8") as f:
+                json.dump(kmeta, f, indent=2)
+
+    console.print(f"[bold green]✔ Đã đồng bộ Dataset [cyan]{dataset_id}[/] và gắn vào kernel-metadata.json![/]")
+    return True
+
+
+def push_notebook(features_csv: str = None) -> bool:
+    """Push notebook to Kaggle via Kaggle CLI (auto-syncing selected features CSV dataset)."""
+    if features_csv and os.path.exists(features_csv):
+        if not push_dataset(features_csv=features_csv):
+            return False
+    else:
+        feat_candidates = [
+            os.path.join(BASE_DIR, "results", "vm_pulled", "features.csv"),
+            os.path.join(BASE_DIR, "data", "features.csv"),
+        ]
+        if any(os.path.exists(p) for p in feat_candidates):
+            if not push_dataset():
+                return False
+
     kernel_id = get_kernel_id()
     cfg = load_config()
     user = cfg.get("kaggle", {}).get("username", "luhngfuc")
@@ -355,16 +434,45 @@ def pull_results(kernel_id: str = None, destination: str = None) -> bool:
         border_style="cyan"
     ))
 
-    with console.status("[bold green]Đang gọi Kaggle API để lấy kết quả output...", spinner="arrow3"):
-        res = subprocess.run(
-            get_kaggle_cmd() + ["kernels", "output", kernel_id, "-p", target_dir],
-            capture_output=True,
-            text=True,
-            env=get_kaggle_env(cfg)
+    env = get_kaggle_env(cfg)
+    max_attempts = 3
+    res = None
+    err = ""
+    for attempt in range(1, max_attempts + 1):
+        spinner_msg = (
+            f"[bold green]Đang gọi Kaggle API để lấy kết quả output (lần {attempt}/{max_attempts})..."
+            if attempt > 1 else
+            "[bold green]Đang gọi Kaggle API để lấy kết quả output..."
         )
+        with console.status(spinner_msg, spinner="arrow3"):
+            try:
+                res = subprocess.run(
+                    get_kaggle_cmd() + ["kernels", "output", kernel_id, "-p", target_dir, "--force"],
+                    capture_output=True,
+                    text=True,
+                    env=env,
+                    timeout=60,
+                )
+            except subprocess.TimeoutExpired:
+                res = None
+                err = "Quá thời gian kết nối tới Kaggle (timeout 60s)."
+                if attempt < max_attempts:
+                    console.print(f"[yellow]⚠ Lần {attempt} bị timeout, đang thử lại sau 2 giây...[/]")
+                    time.sleep(2)
+                continue
 
-    if res.returncode != 0:
+        if res.returncode == 0:
+            break
+
         err = res.stderr.strip() or res.stdout.strip() or f"Mã thoát {res.returncode}"
+        is_transient = any(k in err.lower() for k in ("timed out", "timeout", "connection", "max retries"))
+        if is_transient and attempt < max_attempts:
+            console.print(f"[yellow]⚠ Lỗi mạng tạm thời (lần {attempt}/{max_attempts}), đang thử lại sau 2 giây...[/]")
+            time.sleep(2)
+            continue
+        break
+
+    if res is None or res.returncode != 0:
         console.print(f"[bold red]✘ Lỗi khi tải kết quả:[/] {err}")
         if "403" in err or "404" in err or "forbidden" in err.lower():
             console.print(Panel(
@@ -372,7 +480,15 @@ def pull_results(kernel_id: str = None, destination: str = None) -> bool:
                 f"1. Mở link Web Kaggle: [cyan link=https://www.kaggle.com/code/{kernel_id}]https://www.kaggle.com/code/{kernel_id}[/]\n"
                 "2. Kiểm tra xem notebook đã được chạy xong chưa (Trạng thái Complete).\n"
                 "3. Nếu chưa chạy, bấm nút [bold green]Run All[/] trên thanh công cụ web.\n"
-                "4. Sau khi chạy xong trên web, hãy quay lại đây và chọn lại [bold cyan]4 (pull)[/] để tải file!",
+                "4. Sau khi chạy xong trên web, hãy quay lại đây và chọn lại [bold cyan]3 (pull)[/] để tải file!",
+                border_style="yellow"
+            ))
+        elif any(k in err.lower() for k in ("timed out", "timeout", "connection", "max retries")):
+            console.print(Panel(
+                "[bold yellow]GỢI Ý KHẮC PHỤC LỖI MẠNG (TIMEOUT):[/]\n"
+                "• Kết nối tới [cyan]www.kaggle.com[/] / [cyan]www.kaggleusercontent.com[/] đang bị nghẽn hoặc chặn.\n"
+                "• Hãy thử chạy lại [bold cyan]3 (pull)[/] sau vài giây, đổi DNS (1.1.1.1 / 8.8.8.8), hoặc bật/tắt VPN.\n"
+                f"• Hoặc tải thủ công từ tab Output tại: [cyan link=https://www.kaggle.com/code/{kernel_id}]https://www.kaggle.com/code/{kernel_id}[/]",
                 border_style="yellow"
             ))
         return False
@@ -401,26 +517,57 @@ def pull_results(kernel_id: str = None, destination: str = None) -> bool:
         except Exception as e:
             console.print(f"[yellow]Không thể giải nén {zf}: {e}[/]")
 
-    # Sao chép file kết quả quan trọng sang results/ và data/ nếu có
+    # Sao chép file kết quả quan trọng sang results/evaluation/ (cấu trúc 5 nhánh thống nhất)
+    eval_dir = os.path.join(RESULTS_DIR, "evaluation")
+    os.makedirs(eval_dir, exist_ok=True)
     t4_src = os.path.join(target_dir, "table4_results.json")
     if os.path.exists(t4_src):
-        shutil.copy2(t4_src, os.path.join(RESULTS_DIR, "table4_results.json"))
+        shutil.copy2(t4_src, os.path.join(eval_dir, "table4_results.json"))
         try:
             with open(t4_src, "r", encoding="utf-8") as f:
                 res_data = json.load(f)
-            t_tbl = Table(title="[bold green]Kết quả Huấn luyện từ Kaggle (Table 4)[/]", box=box.ROUNDED)
+            log_path = os.path.join(target_dir, f"{kernel_id.split('/')[-1]}.log")
+            ds_note = ""
+            if os.path.exists(log_path):
+                try:
+                    log_txt = open(log_path, "r", encoding="utf-8", errors="replace").read()
+                    import re as _re
+                    m_fm = _re.search(r"Feature matrix:\s*\((\d+),\s*(\d+)\)", log_txt)
+                    m_rp = _re.search(r"Unique Repositories for GroupKFold:\s*(\d+)", log_txt)
+                    if m_fm:
+                        ds_note = f" ({int(m_fm.group(1)):,} mẫu × {m_fm.group(2)} features"
+                        ds_note += f", {m_rp.group(1)} nhóm)" if m_rp else ")"
+                except Exception:
+                    pass
+            try:
+                import pandas as pd
+                rows = []
+                for m_name, m_metrics in res_data.items():
+                    if isinstance(m_metrics, dict):
+                        for mk, mv in m_metrics.items():
+                            rows.append({"Model": m_name, "Metric": mk, "Value": mv})
+                if rows:
+                    pd.DataFrame(rows).to_csv(os.path.join(eval_dir, "table4_results.csv"), index=False)
+            except Exception:
+                pass
+            t_tbl = Table(title=f"[bold green]Bảng Table 4 (Phân loại Subtree - Kaggle){ds_note}[/]", box=box.ROUNDED)
             t_tbl.add_column("Mô hình / Nhóm đánh giá", style="bold cyan")
+            t_tbl.add_column("TPR (Recall)", justify="right", style="bold green")
+            t_tbl.add_column("FPR", justify="right", style="bold yellow")
             t_tbl.add_column("Precision", justify="right")
-            t_tbl.add_column("Recall", justify="right")
-            t_tbl.add_column("F1-Score", justify="right", style="bold green")
+            t_tbl.add_column("F1-Score", justify="right", style="bold white")
             t_tbl.add_column("Accuracy", justify="right")
 
             for m_name, m_metrics in res_data.items():
                 if isinstance(m_metrics, dict):
+                    tpr_v = m_metrics.get("TPR (Recall)", m_metrics.get("Recall", 0))
+                    fpr_v = m_metrics.get("FPR")
+                    fpr_s = f"{fpr_v*100:.2f}%" if isinstance(fpr_v, (int, float)) else "—"
                     t_tbl.add_row(
                         m_name,
+                        f"{tpr_v*100:.2f}%",
+                        fpr_s,
                         f"{m_metrics.get('Precision', 0)*100:.2f}%",
-                        f"{m_metrics.get('Recall', 0)*100:.2f}%",
                         f"{m_metrics.get('F1-Score', 0)*100:.2f}%",
                         f"{m_metrics.get('Accuracy', 0)*100:.2f}%"
                     )
@@ -430,8 +577,8 @@ def pull_results(kernel_id: str = None, destination: str = None) -> bool:
 
     weights_src = os.path.join(target_dir, "lr_weights.json")
     if os.path.exists(weights_src):
-        shutil.copy2(weights_src, os.path.join(RESULTS_DIR, "lr_weights.json"))
-        console.print("[bold green]✔ Đã đồng bộ trọng số mô hình [white]lr_weights.json[/white] vào results/![/]")
+        shutil.copy2(weights_src, os.path.join(eval_dir, "lr_weights.json"))
+        console.print("[bold green]✔ Đã đồng bộ trọng số mô hình [white]lr_weights.json[/white] vào results/evaluation/![/]")
 
     # Cây cấu trúc đồ họa kết quả (Results Artifacts Tree with Timestamps & Sizes)
     from rich.tree import Tree
@@ -444,7 +591,14 @@ def pull_results(kernel_id: str = None, destination: str = None) -> bool:
 
     if os.path.exists(weights_src):
         sz = os.path.getsize(weights_src)
-        root_tree.add(f"[bold yellow]⚖️ lr_weights.json[/] [dim magenta]({sz:,} B)[/] ➔ [white]76 hệ số trọng số phân lớp Logistic Regression[/]")
+        n_w = "?"
+        try:
+            with open(weights_src, "r", encoding="utf-8") as wf:
+                w_data = json.load(wf)
+            n_w = len(w_data.get("coefficients", {}))
+        except Exception:
+            pass
+        root_tree.add(f"[bold yellow]⚖️ lr_weights.json[/] [dim magenta]({sz:,} B)[/] ➔ [white]{n_w} hệ số trọng số phân lớp Logistic Regression[/]")
 
     kg_branch = root_tree.add(f"[bold cyan]☁️ kaggle/[/] [dim]• Thư mục lưu trữ artifact gốc từ Cloud ({target_dir})[/]")
     if os.path.exists(target_dir):

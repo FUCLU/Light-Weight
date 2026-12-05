@@ -1,14 +1,19 @@
-"""Clean, filter, and deduplicate collected benign PowerShell scripts.
+"""Clean, filter, and deduplicate PowerShell scripts into the 2x2 matrix layout.
 
-Calls scripts/clean_benign.ps1 for pure static AST parsing (no execution),
-then filters by byte size, offensive keywords, SHA-256, and AST hash.
-Uses tqdm for real progress bar, elapsed time, and ETA.
+Supports both legacy single-folder mode (--raw-dir / --clean-dir) and 2x2 matrix mode
+(--matrix), separating:
+  - benign/full_scripts, benign/execution_oneliners
+  - malicious/full_scripts, malicious/execution_oneliners
+
+Calls scripts/clean_benign.ps1 for pure static AST parsing (no execution) using
+either `pwsh` or Windows PowerShell 5.1 (`powershell`).
 """
 
 import argparse
 import hashlib
 import json
 import re
+import shutil
 import subprocess
 from collections import Counter
 from datetime import datetime
@@ -24,78 +29,121 @@ OFFENSIVE_PATTERN = re.compile(
     re.IGNORECASE,
 )
 
+REDTEAM_REPO_PATTERN = re.compile(
+    r"(pentest|revshell|redteam|stealer|bypass|exploit|powershell-rat|\bc2\b|oscp|offensive|payload)",
+    re.IGNORECASE,
+)
 
-def main() -> None:
-    parser = argparse.ArgumentParser(description="Clean and deduplicate benign .ps1 scripts")
-    parser.add_argument("--raw-dir", default="data/benign_raw")
-    parser.add_argument("--clean-dir", default="data/benign_clean")
-    parser.add_argument("--min-bytes", type=int, default=200)
-    parser.add_argument("--max-bytes", type=int, default=51200)
-    parser.add_argument("--skip-parse", action="store_true", help="Reuse existing parse_index.jsonl")
-    args = parser.parse_args()
 
-    raw_dir = Path(args.raw_dir)
-    clean_dir = Path(args.clean_dir)
-    manifest_path = raw_dir / "manifest.jsonl"
-    if not manifest_path.exists():
-        raise SystemExit(f"Khong tim thay {manifest_path}. Hay chay collect_benign.py truoc.")
+def classify_granularity(text: str, byte_len: int) -> str:
+    """Classify a script into 'execution_oneliners' or 'full_scripts'."""
+    non_empty = [ln.strip() for ln in text.splitlines() if ln.strip() and not ln.strip().startswith("#")]
+    if len(non_empty) <= 5 and byte_len <= 1500:
+        return "execution_oneliners"
+    return "full_scripts"
 
-    parse_index_path = raw_dir / "parse_index.jsonl"
-    if args.skip_parse and parse_index_path.exists():
-        print(f"[*] Reusing existing parse index: {parse_index_path}")
-    else:
-        ps_script = Path(__file__).with_name("clean_benign.ps1")
-        print("[*] Running static PowerShell AST parser...")
-        subprocess.run(
-            [
-                "pwsh",
-                "-NoProfile",
-                "-ExecutionPolicy",
-                "Bypass",
-                "-File",
-                str(ps_script),
-                "-RawDir",
-                str(raw_dir),
-                "-OutIndex",
-                str(parse_index_path),
-            ],
-            check=True,
-        )
 
+def find_ps_exe() -> str:
+    """Return pwsh if available, else Windows PowerShell 5.1 (powershell)."""
+    return shutil.which("pwsh") or shutil.which("powershell") or "powershell"
+
+
+def run_ast_parser(raw_dir: Path, parse_index_path: Path) -> dict[str, dict]:
+    """Run static PowerShell AST parser and load parse_index.jsonl."""
+    ps_script = Path(__file__).with_name("clean_benign.ps1")
+    ps_exe = find_ps_exe()
+    print(f"[*] Running static PowerShell AST parser ({ps_exe})...")
+    subprocess.run(
+        [
+            ps_exe,
+            "-NoProfile",
+            "-ExecutionPolicy",
+            "Bypass",
+            "-File",
+            str(ps_script),
+            "-RawDir",
+            str(raw_dir),
+            "-OutIndex",
+            str(parse_index_path),
+        ],
+        check=True,
+    )
     parse_map: dict[str, dict] = {}
     for line in parse_index_path.read_text(encoding="utf-8").splitlines():
         if not line.strip():
             continue
         item = json.loads(line)
         parse_map[str(Path(item["local_path"]).resolve()).lower()] = item
+    return parse_map
 
-    raw_lines = [ln for ln in manifest_path.read_text(encoding="utf-8").splitlines() if ln.strip()]
 
-    clean_dir.mkdir(parents=True, exist_ok=True)
-    for old_ps1 in clean_dir.glob("*.ps1"):
-        old_ps1.unlink()
-
+def clean_category(
+    category: str,
+    raw_dir: Path,
+    out_base: Path,
+    min_bytes: int,
+    max_bytes: int,
+    skip_parse: bool,
+) -> tuple[Counter, Counter, list[str]]:
+    """Clean one category ('benign' or 'malicious') into 2x2 granularity subfolders."""
     stats = Counter()
     license_counts = Counter()
-    seen_sha: set[str] = set()
-    seen_ast: set[str] = set()
     clean_records: list[str] = []
 
-    pbar = tqdm(raw_lines, desc="Filtering & dedup", unit="file")
-    for line in pbar:
+    if not raw_dir.exists():
+        return stats, license_counts, clean_records
+
+    manifest_path = raw_dir / "manifest.jsonl"
+    parse_index_path = raw_dir / "parse_index.jsonl"
+    if skip_parse and parse_index_path.exists():
+        parse_map = {
+            str(Path(json.loads(ln)["local_path"]).resolve()).lower(): json.loads(ln)
+            for ln in parse_index_path.read_text(encoding="utf-8").splitlines()
+            if ln.strip()
+        }
+    else:
+        parse_map = run_ast_parser(raw_dir, parse_index_path)
+
+    if manifest_path.exists():
+        raw_items = [json.loads(ln) for ln in manifest_path.read_text(encoding="utf-8").splitlines() if ln.strip()]
+    else:
+        raw_items = [
+            {"local_path": str(p), "repo": p.parent.name, "rel_path": p.name, "license": "NONE"}
+            for p in sorted(raw_dir.rglob("*.ps1"))
+        ]
+
+    for sub in ("full_scripts", "execution_oneliners"):
+        sub_dir = out_base / category / sub
+        sub_dir.mkdir(parents=True, exist_ok=True)
+        for old_ps1 in sub_dir.glob("*.ps1"):
+            old_ps1.unlink()
+
+    seen_sha: set[str] = set()
+    seen_ast: set[str] = set()
+
+    for rec in tqdm(raw_items, desc=f"Cleaning {category}", unit="file"):
         stats["total_raw"] += 1
-        rec = json.loads(line)
         src = Path(rec["local_path"])
         if not src.exists():
             stats["missing"] += 1
             continue
+
+        repo_name = str(rec.get("repo") or src.parent.name)
+        if category == "benign":
+            if REDTEAM_REPO_PATTERN.search(repo_name):
+                stats["redteam_repo_filtered"] += 1
+                continue
+            if src.name.lower().endswith(".tests.ps1"):
+                stats["pester_test_filtered"] += 1
+                continue
 
         try:
             raw_bytes = src.read_bytes()
         except OSError:
             stats["read_blocked"] += 1
             continue
-        if len(raw_bytes) < args.min_bytes or len(raw_bytes) > args.max_bytes:
+
+        if len(raw_bytes) < min_bytes or len(raw_bytes) > max_bytes:
             stats["size_filtered"] += 1
             continue
 
@@ -106,7 +154,7 @@ def main() -> None:
         seen_sha.add(sha_hex)
 
         text = raw_bytes.decode("utf-8", errors="ignore")
-        if OFFENSIVE_PATTERN.search(text):
+        if category == "benign" and OFFENSIVE_PATTERN.search(text):
             stats["offensive_hit"] += 1
             continue
 
@@ -121,14 +169,17 @@ def main() -> None:
             continue
         seen_ast.add(ast_hash)
 
-        idx = stats["kept_clean"] + 1
-        dst = clean_dir / f"{idx:05d}_{src.name}"
+        granularity = classify_granularity(text, len(raw_bytes))
+        stats[f"kept_{granularity}"] += 1
+        stats["kept_clean"] += 1
+        idx = stats["kept_clean"]
+
+        dst = out_base / category / granularity / f"{idx:05d}_{src.name}"
         try:
             dst.write_bytes(raw_bytes)
         except OSError:
             stats["read_blocked"] += 1
             continue
-        stats["kept_clean"] = idx
 
         lic = rec.get("license") or "NONE"
         license_counts[lic] += 1
@@ -136,9 +187,11 @@ def main() -> None:
             json.dumps(
                 {
                     "id": idx,
-                    "repo": rec["repo"],
+                    "category": category,
+                    "granularity": granularity,
+                    "repo": repo_name,
                     "license": lic,
-                    "rel_path": rec["rel_path"],
+                    "rel_path": rec.get("rel_path", src.name),
                     "clean_path": str(dst),
                     "bytes": len(raw_bytes),
                     "sha256": sha_hex,
@@ -147,41 +200,67 @@ def main() -> None:
                 ensure_ascii=False,
             )
         )
-        pbar.set_postfix(kept=stats["kept_clean"])
 
-    out_manifest = clean_dir / "manifest_clean.jsonl"
-    out_manifest.write_text("\n".join(clean_records) + ("\n" if clean_records else ""), encoding="utf-8")
+    return stats, license_counts, clean_records
 
-    lic_rows = "\n".join(f"| {lic} | {cnt} |" for lic, cnt in license_counts.most_common())
-    card = f"""# Data Card: Benign PowerShell Scripts (Light-Weight)
 
-- **Generated:** {datetime.now().strftime("%Y-%m-%d %H:%M:%S")}
-- **Source:** GitHub public repositories (`language:PowerShell`, sorted by stars)
-- **Safety:** Parse-only (`Parser::ParseFile`), no scripts executed on host
+def main() -> None:
+    parser = argparse.ArgumentParser(description="Clean and deduplicate PowerShell scripts (2x2 matrix)")
+    parser.add_argument("--data-dir", default="data")
+    parser.add_argument("--raw-dir", default="")
+    parser.add_argument("--clean-dir", default="")
+    parser.add_argument("--min-bytes", type=int, default=45)
+    parser.add_argument("--max-bytes", type=int, default=51200)
+    parser.add_argument("--skip-parse", action="store_true", help="Reuse existing parse_index.jsonl")
+    args = parser.parse_args()
 
-## Filtering Summary
-| Stage | Count |
-|---|---|
-| Total raw scripts | {stats['total_raw']} |
-| Missing files | {stats['missing']} |
-| Read blocked (Defender/IO error) | {stats['read_blocked']} |
-| Size out of range ({args.min_bytes}..{args.max_bytes} B) | {stats['size_filtered']} |
-| Exact SHA-256 duplicates | {stats['dup_sha256']} |
-| Offensive keyword matches | {stats['offensive_hit']} |
-| Syntax / parse errors | {stats['parse_error']} |
-| Structural AST duplicates | {stats['dup_ast']} |
-| **Final clean benign scripts** | **{stats['kept_clean']}** |
+    data_dir = Path(args.data_dir)
+    all_records: list[str] = []
+    summary_sections: list[str] = []
 
-## License Distribution
-| License | Count |
-|---|---|
-{lic_rows}
-"""
-    card_path = clean_dir / "DATA_CARD.md"
+    categories = [
+        ("benign", Path(args.raw_dir) if args.raw_dir else data_dir / "benign_raw"),
+        ("malicious", data_dir / "malicious_raw"),
+    ]
+
+    for cat, rdir in categories:
+        if not rdir.exists():
+            continue
+        stats, lic_counts, recs = clean_category(cat, rdir, data_dir, args.min_bytes, args.max_bytes, args.skip_parse)
+        all_records.extend(recs)
+        summary_sections.append(
+            f"## Category: `{cat}` (Raw: `{rdir}`)\n"
+            f"| Stage | Count |\n|---|---|\n"
+            f"| Total raw scripts | {stats['total_raw']} |\n"
+            f"| Missing / Read blocked | {stats['missing'] + stats['read_blocked']} |\n"
+            f"| Red-Team repo / Pester test filtered | {stats['redteam_repo_filtered'] + stats['pester_test_filtered']} |\n"
+            f"| Size out of range ({args.min_bytes}..{args.max_bytes} B) | {stats['size_filtered']} |\n"
+            f"| Exact SHA-256 duplicates | {stats['dup_sha256']} |\n"
+            f"| Offensive keyword matches (benign) | {stats['offensive_hit']} |\n"
+            f"| Syntax / parse errors | {stats['parse_error']} |\n"
+            f"| Structural AST duplicates | {stats['dup_ast']} |\n"
+            f"| Kept `full_scripts` | **{stats['kept_full_scripts']}** |\n"
+            f"| Kept `execution_oneliners` | **{stats['kept_execution_oneliners']}** |\n"
+            f"| **Total clean `{cat}`** | **{stats['kept_clean']}** |\n"
+        )
+
+    if not all_records:
+        print("[!] Khong co du lieu nao duoc lam sach (kiem tra data/benign_raw hoac data/malicious_raw).")
+        return
+
+    out_manifest = data_dir / "manifest_clean.jsonl"
+    out_manifest.write_text("\n".join(all_records) + "\n", encoding="utf-8")
+
+    card_path = data_dir / "DATA_CARD.md"
+    card = (
+        f"# Data Card: 2x2 PowerShell Matrix (Light-Weight)\n\n"
+        f"- **Generated:** {datetime.now().strftime('%Y-%m-%d %H:%M:%S')}\n"
+        f"- **Safety:** Pure static AST parsing (`Parser::ParseFile`), no scripts executed\n\n"
+        + "\n".join(summary_sections)
+    )
     card_path.write_text(card, encoding="utf-8")
 
-    print(f"[+] Clean complete: {stats['kept_clean']} / {stats['total_raw']} scripts kept.")
-    print(f"    Clean dir : {clean_dir}")
+    print(f"[+] Clean 2x2 complete: {len(all_records)} clean scripts saved.")
     print(f"    Manifest  : {out_manifest}")
     print(f"    Data Card : {card_path}")
 

@@ -12,13 +12,19 @@ import time
 import zipfile
 import shutil
 import argparse
+import importlib
+import importlib.metadata
+import importlib.util
 import subprocess
 import re
 import socket
 import threading
+import contextlib
 import functools
+from datetime import datetime
 from http.server import HTTPServer, SimpleHTTPRequestHandler
-from typing import Optional, List, Dict
+from typing import Optional, List, Dict, Tuple
+from collections import defaultdict
 
 BASE_DIR = os.path.dirname(os.path.abspath(__file__))
 sys.path.insert(0, BASE_DIR)
@@ -60,16 +66,66 @@ SCRIPTS_DIR = os.path.join(BASE_DIR, "scripts")
 SRC_DIR = os.path.join(BASE_DIR, "src")
 VM_SCRIPTS_DIR = os.path.join(BASE_DIR, "vm_scripts")
 RESULTS_DIR = os.path.join(BASE_DIR, "results")
+VM_BRIDGE_DIR = os.path.join(RESULTS_DIR, "vm_bridge")
+VM_PULLED_DIR = os.path.join(RESULTS_DIR, "vm_pulled")
+EVAL_DIR = os.path.join(RESULTS_DIR, "evaluation")
+KAGGLE_RES_DIR = os.path.join(RESULTS_DIR, "kaggle")
+SESSIONS_DIR = os.path.join(RESULTS_DIR, "sessions")
 TOOLS_DIR = os.path.join(BASE_DIR, "tools")
 DEOB_DIR = os.path.join(TOOLS_DIR, "deobfuscator")
 NOTEBOOKS_DIR = os.path.join(BASE_DIR, "notebooks")
 
 # Official Windows Git detection (avoid MSYS2 shared memory collision)
 GIT_EXE = "git"
-for cand in ["C:\\Program Files\\Git\\cmd\\git.exe", "C:\\Program Files (x86)\\Git\\cmd\\git.exe"]:
+for cand in ["C:\\Program Files\\Git\\cmd\\git.exe", "C:\\Program Files (x86)\\Git\\cmd\\git.exe", "C:\\Program Files\\Git\\bin\\git.exe"]:
     if os.path.exists(cand):
         GIT_EXE = cand
         break
+
+
+def _find_git_bin() -> Optional[str]:
+    """Return a working git executable path (preferring Git for Windows over MSYS2)."""
+    candidates = []
+    for cand in (
+        GIT_EXE,
+        r"C:\Program Files\Git\cmd\git.exe",
+        r"C:\Program Files (x86)\Git\cmd\git.exe",
+        r"C:\Program Files\Git\bin\git.exe",
+        shutil.which("git"),
+    ):
+        if cand and cand not in candidates:
+            candidates.append(cand)
+    for cand in candidates:
+        try:
+            probe = subprocess.run([cand, "--version"], capture_output=True, text=True, timeout=5)
+            if probe.returncode == 0:
+                return cand
+        except Exception:
+            continue
+    return None
+
+
+def _run_git(
+    git_bin: str,
+    args: list,
+    timeout: int = 10,
+    non_interactive: bool = False,
+) -> subprocess.CompletedProcess:
+    env = None
+    if non_interactive:
+        env = os.environ.copy()
+        env["GIT_TERMINAL_PROMPT"] = "0"
+        env["GCM_INTERACTIVE"] = "never"
+    prefix = ["-c", "core.filemode=false"] if (os.name == "nt" or str(BASE_DIR).startswith("/mnt/")) else []
+    return subprocess.run(
+        [git_bin, "-C", BASE_DIR] + prefix + args,
+        capture_output=True,
+        text=True,
+        encoding="utf-8",
+        errors="replace",
+        timeout=timeout,
+        env=env,
+    )
 
 LOCAL_CS_EXE = os.path.join(DEOB_DIR, "PowershellDeobfuscation.exe")
 EXTERNAL_CS_EXE = "D:\\Project\\Effective-and-Light-Weight-Deobfuscation-and-Semantic-Aware-Attack-Detection-for-PowerShell-Scripts\\bin\\Debug\\PowershellDeobfuscation.exe"
@@ -82,7 +138,7 @@ def load_config() -> dict:
         "github_token": "",
         "kaggle": {
             "username": "luhngfuc",
-            "key": "KGAT_fba0a790c58ac51933b3bc512f1efb2a"
+            "key": ""
         },
         "vmware": {
             "vm_name": "Win10-Lab",
@@ -204,28 +260,82 @@ def count_files(folder: str, ext: str = ".ps1") -> int:
     return cnt
 
 
+def _inspect_manifest_count(filename: str) -> int:
+    """Count non-empty lines in a manifest jsonl file."""
+    path = os.path.join(DATA_DIR, filename)
+    if not os.path.exists(path):
+        return 0
+    try:
+        with open(path, "r", encoding="utf-8") as fp:
+            return sum(1 for ln in fp if ln.strip())
+    except Exception:
+        return 0
+
+
+def _inspect_features_stats() -> Tuple[int, int]:
+    """Return (num_samples, num_features) dynamically from features.csv or lr_weights.json."""
+    for cand in (os.path.join(DATA_DIR, "features.csv"), os.path.join(VM_PULLED_DIR, "features.csv")):
+        if os.path.exists(cand):
+            try:
+                with open(cand, "r", encoding="utf-8-sig") as fp:
+                    header = [c.strip() for c in fp.readline().strip().split(",")]
+                    n_rows = sum(1 for ln in fp if ln.strip())
+                n_feats = sum(1 for c in header if c not in ("repo", "label", "script_path", "script_name", "path", "obf_type"))
+                return n_rows, n_feats
+            except Exception:
+                pass
+    for w_cand in (os.path.join(EVAL_DIR, "lr_weights.json"), os.path.join(KAGGLE_RES_DIR, "lr_weights.json")):
+        if os.path.exists(w_cand):
+            try:
+                with open(w_cand, "r", encoding="utf-8") as fp:
+                    w = json.load(fp)
+                return 0, len(w.get("coefficients", {}))
+            except Exception:
+                pass
+    return 0, 0
+
+
+def _first_existing(*paths: str) -> Optional[str]:
+    return next((p for p in paths if os.path.exists(p)), None)
+
+
 def get_git_info() -> Dict[str, str]:
     """Inspect current git repository status."""
     info = {
         "branch": "main",
         "remote": "none",
         "status": "[bold green]Sạch (Đã đồng bộ)[/]",
-        "dirty_count": 0
+        "dirty_count": 0,
+        "unpushed_count": 0,
     }
+    git_bin = _find_git_bin()
+    if not git_bin:
+        info["status"] = "[red]Không tìm thấy git[/]"
+        return info
     try:
-        p_br = subprocess.run([GIT_EXE, "-C", BASE_DIR, "branch", "--show-current"], capture_output=True, text=True)
+        p_br = _run_git(git_bin, ["branch", "--show-current"], timeout=5)
         if p_br.returncode == 0 and p_br.stdout.strip():
             info["branch"] = p_br.stdout.strip()
 
-        p_rem = subprocess.run([GIT_EXE, "-C", BASE_DIR, "remote", "get-url", "origin"], capture_output=True, text=True)
+        p_rem = _run_git(git_bin, ["remote", "get-url", "origin"], timeout=5)
         if p_rem.returncode == 0 and p_rem.stdout.strip():
             info["remote"] = p_rem.stdout.strip()
 
-        p_st = subprocess.run([GIT_EXE, "-C", BASE_DIR, "status", "--porcelain"], capture_output=True, text=True)
+        p_st = _run_git(git_bin, ["status", "--porcelain"], timeout=10)
         if p_st.returncode == 0:
             lines = [l for l in p_st.stdout.splitlines() if l.strip()]
             info["dirty_count"] = len(lines)
-            info["status"] = f"[bold yellow]{len(lines)} file thay đổi[/]" if lines else "[bold green]Sạch (Đã đồng bộ)[/]"
+
+        p_up = _run_git(git_bin, ["rev-list", "--count", "@{u}..HEAD"], timeout=5)
+        if p_up.returncode == 0 and p_up.stdout.strip().isdigit():
+            info["unpushed_count"] = int(p_up.stdout.strip())
+
+        parts = []
+        if info["dirty_count"]:
+            parts.append(f"[bold yellow]{info['dirty_count']} file thay đổi[/]")
+        if info["unpushed_count"]:
+            parts.append(f"[bold magenta]{info['unpushed_count']} commit chưa push[/]")
+        info["status"] = " | ".join(parts) if parts else "[bold green]Sạch (Đã đồng bộ)[/]"
     except Exception as e:
         info["status"] = f"[red]Lỗi Git: {e}[/]"
     return info
@@ -261,19 +371,23 @@ def cmd_status():
     # Section 2: 4 Core Research Phases (Li et al., CCS '19)
     n_raw = count_files(RAW_DIR)
     raw_zip = os.path.exists(os.path.join(DATA_DIR, "benign_raw.zip"))
-    n_clean = count_files(CLEAN_DIR)
-    n_train = count_files(os.path.join(SPLITS_DIR, "train"))
-    n_val = count_files(os.path.join(SPLITS_DIR, "val"))
-    n_test = count_files(os.path.join(SPLITS_DIR, "test"))
-    n_pilot = count_files(PILOT_DIR)
+    n_clean = count_files(CLEAN_DIR) or _inspect_manifest_count("manifest_clean.jsonl")
+    n_train = count_files(os.path.join(SPLITS_DIR, "train")) or _inspect_manifest_count("manifest_train.jsonl")
+    n_val = count_files(os.path.join(SPLITS_DIR, "val")) or _inspect_manifest_count("manifest_val.jsonl")
+    n_test = count_files(os.path.join(SPLITS_DIR, "test")) or _inspect_manifest_count("manifest_test.jsonl")
+    n_pilot = count_files(PILOT_DIR) or _inspect_manifest_count("manifest_pilot.jsonl")
+    n_feat_rows, n_feat_cols = _inspect_features_stats()
 
-    vm_pack = os.path.join(RESULTS_DIR, "vm_pilot_package.zip")
-    has_vm_pack = os.path.exists(vm_pack)
+    vm_pack = _first_existing(os.path.join(VM_BRIDGE_DIR, "vm_pilot_package.zip"), os.path.join(RESULTS_DIR, "vm_pilot_package.zip"))
+    has_vm_pack = vm_pack is not None
+    obf_zip_path = os.path.join(DATA_DIR, "obfuscated_results.zip")
+    has_obf_zip = os.path.exists(obf_zip_path)
     obf_pairs = count_files(os.path.join(DATA_DIR, "obfuscated"))
-    has_weights = os.path.exists(os.path.join(RESULTS_DIR, "lr_weights.json"))
-    has_table4 = os.path.exists(os.path.join(RESULTS_DIR, "table4_results.csv"))
-    has_table5 = os.path.exists(os.path.join(RESULTS_DIR, "table5_similarity.csv"))
-    has_table6 = os.path.exists(os.path.join(RESULTS_DIR, "table6_rules.csv"))
+    has_stage2_data = obf_pairs > 0 or has_obf_zip or n_feat_rows > 0
+    has_weights = _first_existing(os.path.join(EVAL_DIR, "lr_weights.json"), os.path.join(KAGGLE_RES_DIR, "lr_weights.json"), os.path.join(RESULTS_DIR, "lr_weights.json")) is not None
+    has_table4 = _first_existing(os.path.join(EVAL_DIR, "table4_results.json"), os.path.join(EVAL_DIR, "table4_results.csv"), os.path.join(RESULTS_DIR, "table4_results.csv")) is not None
+    has_table5 = _first_existing(os.path.join(EVAL_DIR, "table5_similarity.json"), os.path.join(EVAL_DIR, "table5_similarity.csv"), os.path.join(RESULTS_DIR, "table5_similarity.csv")) is not None
+    has_table6 = _first_existing(os.path.join(EVAL_DIR, "table6_rules.json"), os.path.join(EVAL_DIR, "table6_rules.csv"), os.path.join(RESULTS_DIR, "table6_rules.csv")) is not None
 
     pipe_table = Table(box=box.ROUNDED, header_style="bold cyan", border_style="dim", expand=True)
     pipe_table.add_column("Research Phase", style="bold white", width=22)
@@ -289,15 +403,17 @@ def cmd_status():
     else:
         st1 = "[bold red]EMPTY (Need Collect)[/]"
     pipe_table.add_row(
-        "Stage 1: Benign Data",
+        "Stage 1: Data & Splits",
         "GitHub Crawler, 6-Stage Clean, GroupKFold",
-        f"raw:{n_raw:,} | clean:{n_clean:,} | splits",
+        f"clean:{n_clean:,} | tr:{n_train:,} | p:{n_pilot}",
         st1
     )
 
     # Phase 2
     if obf_pairs > 0:
-        st2 = f"[bold green]OBF READY ({obf_pairs} pairs)[/]"
+        st2 = f"[bold green]OBF READY ({obf_pairs:,} files)[/]"
+    elif has_obf_zip:
+        st2 = "[bold green]ZIP READY (An toàn trên Host)[/]"
     elif has_vm_pack:
         st2 = "[bold yellow]PILOT PACKED (Chờ chạy trong VM)[/]"
     else:
@@ -305,35 +421,36 @@ def cmd_status():
     pipe_table.add_row(
         "Stage 2: Obfuscation",
         "Invoke-Obfuscation S1-S4 & C# Deobfuscator",
-        f"vm_pilot_package.zip | obf_pairs",
+        "data/obfuscated_results.zip" if has_obf_zip else f"data/obfuscated ({obf_pairs:,} .ps1)",
         st2
     )
 
     # Phase 3: Chỉ coi là hoàn thành khi có dữ liệu giải rối thật từ Stage 2
-    if obf_pairs > 0 and (has_table4 or has_weights):
-        st3 = "[bold green]TABLE 4 GENERATED (Dữ liệu thật)[/]"
-    elif (has_table4 or has_weights) and obf_pairs == 0:
-        st3 = "[bold yellow]BENCHMARK ONLY (Chưa chạy VM)[/]"
+    feat_label = f"{n_feat_cols} AST Features" if n_feat_cols > 0 else "AST Features"
+    if has_stage2_data and (has_table4 or has_weights):
+        st3 = f"[bold green]TABLE 4 READY ({n_feat_rows:,} mẫu)[/]" if n_feat_rows > 0 else "[bold green]TABLE 4 GENERATED[/]"
+    elif has_stage2_data:
+        st3 = "[bold cyan]SẴN SÀNG TRAIN[/]"
     else:
         st3 = "[dim yellow]PENDING (Cần hoàn thành Stage 2 trước)[/]"
     pipe_table.add_row(
         "Stage 3: Classifier",
-        "76 AST Features, Logistic Regression (T4)",
-        "results/lr_weights.json",
+        f"{feat_label}, Logistic Regression (T4)",
+        "results/evaluation/lr_weights.json",
         st3
     )
 
     # Phase 4: Cần cả dữ liệu Stage 2 và mô hình Stage 3
-    if obf_pairs > 0 and (has_table5 and has_table6):
+    if has_stage2_data and (has_table5 and has_table6):
         st4 = "[bold green]TABLE 5 & 6 READY[/]"
-    elif obf_pairs > 0 and has_weights:
+    elif has_stage2_data:
         st4 = "[bold cyan]SẴN SÀNG CHẠY[/]"
     else:
         st4 = "[dim yellow]PENDING (Cần hoàn thành Stage 2 & 3)[/]"
     pipe_table.add_row(
         "Stage 4: Detection",
         "Algorithm 1 AST Sim (T5) & FP-Growth (T6)",
-        "results/table5_similarity.csv",
+        "results/evaluation/table5_similarity.csv",
         st4
     )
 
@@ -344,37 +461,26 @@ def cmd_status():
 
 
 def verify_stage3_prerequisites(interactive: bool = True) -> bool:
-    """Kiểm tra xem Stage 2 đã hoàn thành trong VMware chưa trước khi chạy Stage 3."""
-    obf_dir = os.path.join(DATA_DIR, "obfuscated")
-    has_obf = os.path.isdir(obf_dir) and (count_files(obf_dir) > 0 or len(os.listdir(obf_dir)) > 0)
-    feat_csv = os.path.join(DATA_DIR, "features.csv")
-    has_feat = os.path.exists(feat_csv)
+    """Kiểm tra xem Stage 2 đã tạo features.csv thật chưa trước khi chạy Stage 3 (không dùng dữ liệu giả lập)."""
+    feat_csv = _first_existing(os.path.join(DATA_DIR, "features.csv"), os.path.join(VM_PULLED_DIR, "features.csv"))
+    has_feat = feat_csv is not None
 
-    if not has_obf and not has_feat:
+    if not has_feat:
         console.print(Panel(
-            "[bold yellow]⚠️ CẢNH BÁO TIỀN ĐIỀU KIỆN (STAGE 3 PRE-FLIGHT CHECK):[/]\n\n"
-            "Hệ thống phát hiện: [bold red]Chưa có dữ liệu giải rối từ máy ảo VMware![/]\n"
-            "  • Thư mục [cyan]data/obfuscated/[/]: [red]✘ Trống hoặc chưa nhận được từ VM[/]\n"
-            "  • File [cyan]data/features.csv[/]: [red]✘ Chưa trích xuất đặc trưng[/]\n\n"
-            "[bold white]Giải thích khoa học (Li et al., CCS '19):[/]\n"
-            "Stage 3 cần vector 76 đặc trưng AST từ các script đã giải rối trong VMware (S1-S4) để tái hiện Table 4.\n"
-            "Nếu chạy lúc này, hệ thống chỉ có thể dùng [bold yellow]Dữ liệu giả lập (Synthetic Benchmark)[/], "
-            "không phản ánh kết quả thực nghiệm thật của bạn!\n\n"
-            "[bold cyan]LỰA CHỌN THỰC THI:[/]\n"
-            "  [bold green]1 hoặc back[/]     : [Khuyên dùng] Quay lại để chạy Stage 2 trong VMware trước\n"
-            "  [bold yellow]2 hoặc test[/]     : Tiếp tục ở chế độ [italic]Kiểm thử kỹ thuật (Dry-Run / Benchmark Test)[/]",
-            title="[bold yellow]BƯỚC KIỂM TRA ĐIỀU KIỆN TIÊN QUYẾT (PRE-FLIGHT VALIDATION)[/]",
+            "[bold red]✘ THIẾU DỮ LIỆU THẬT ĐẦU VÀO CHO STAGE 3 (PRE-FLIGHT CHECK):[/]\n\n"
+            "  • File [cyan]data/features.csv[/] (hoặc [cyan]results/vm_pulled/features.csv[/]): [red]✘ Chưa có[/]\n\n"
+            "[bold white]Giải thích:[/]\n"
+            "Stage 3 chỉ huấn luyện trên đặc trưng AST thật trích xuất từ Stage 2 (VMware), "
+            "hệ thống đã tắt hoàn toàn nhánh giả lập (synthetic) để tránh sai lệch kết quả.\n\n"
+            "[bold cyan]HÀNH ĐỘNG CẦN LÀM:[/]\n"
+            "  Hãy hoàn thành Stage 2 trong VMware ([bold yellow]pack-vm[/] ➔ [bold yellow]serve[/]) "
+            "và trích xuất [italic]features.csv[/italic] trước khi chạy Stage 3.",
+            title="[bold red]CHƯA ĐỦ ĐIỀU KIỆN TIÊN QUYẾT[/]",
             box=box.ROUNDED,
-            border_style="yellow"
+            border_style="red"
         ))
         if interactive:
-            ans = Prompt.ask("\n[bold cyan]Lựa chọn của bạn (1 hoặc 2)[/]", default="1").strip().lower()
-            if ans in ["1", "back", "b", "exit", "q"]:
-                console.print("[dim green]✔ Đã hủy lệnh. Hãy gõ 'serve' (số 9) để chạy máy ảo VMware trước![/]\n")
-                return False
-            else:
-                console.print("[bold yellow]⚡ Bạn đã chọn tiếp tục ở chế độ Thử nghiệm Kỹ thuật (Benchmark Test).[/]\n")
-                return True
+            Prompt.ask("\n[dim]Nhấn Enter để quay lại...[/]", default="")
         return False
     return True
 
@@ -396,12 +502,14 @@ def cmd_check():
     # Stage 1 Checks
     n_raw = count_files(RAW_DIR)
     raw_zip = os.path.exists(os.path.join(DATA_DIR, "benign_raw.zip"))
-    n_clean = count_files(CLEAN_DIR)
-    n_pilot = count_files(PILOT_DIR)
+    n_clean = count_files(CLEAN_DIR) or _inspect_manifest_count("manifest_clean.jsonl")
+    n_pilot = count_files(PILOT_DIR) or _inspect_manifest_count("manifest_pilot.jsonl")
+    n_train = count_files(os.path.join(SPLITS_DIR, "train")) or _inspect_manifest_count("manifest_train.jsonl")
+    n_feat_rows, n_feat_cols = _inspect_features_stats()
 
-    if n_clean > 0 and n_pilot > 0:
+    if n_clean > 0 and (n_pilot > 0 or n_train > 0):
         st1_badge = "[bold green]✔ ĐẠT CHUẨN (READY)[/]"
-        st1_msg = f"Đã có {n_clean:,} script sạch & {n_pilot} pilot sẵn sàng"
+        st1_msg = f"Đã có {n_clean:,} script sạch (train={n_train:,}, pilot={n_pilot})"
     elif n_clean > 0:
         st1_badge = "[bold yellow]⚠ CẦN CHIA TẬP[/]"
         st1_msg = "Đã lọc sạch nhưng chưa chia tập (Cần chạy 'split')"
@@ -413,26 +521,31 @@ def cmd_check():
         st1_msg = "Chưa có dữ liệu thô (Cần chạy 'collect')"
 
     check_table.add_row(
-        "Stage 1: Benign Data",
-        "data/splits/pilot (200 scripts)",
+        "Stage 1: Data & Splits",
+        f"clean ({n_clean:,}) | train ({n_train:,}) | pilot ({n_pilot})",
         st1_badge,
         st1_msg
     )
 
     # Stage 2 Checks
-    has_vm_pack = os.path.exists(os.path.join(RESULTS_DIR, "vm_pilot_package.zip"))
+    has_vm_pack = _first_existing(os.path.join(VM_BRIDGE_DIR, "vm_pilot_package.zip"), os.path.join(RESULTS_DIR, "vm_pilot_package.zip")) is not None
     obf_dir = os.path.join(DATA_DIR, "obfuscated")
     obf_pairs = count_files(obf_dir) if os.path.exists(obf_dir) else 0
+    has_obf_zip = os.path.exists(os.path.join(DATA_DIR, "obfuscated_results.zip"))
+    has_stage2_data = obf_pairs > 0 or has_obf_zip or n_feat_rows > 0
 
-    if obf_pairs > 0:
+    if has_obf_zip and obf_pairs == 0:
+        st2_badge = "[bold green]✔ ĐÃ HOÀN THÀNH (ZIP)[/]"
+        st2_msg = "Đã lưu an toàn trong data/obfuscated_results.zip (không bung file độc ra đĩa)"
+    elif obf_pairs > 0:
         st2_badge = "[bold green]✔ ĐÃ HOÀN THÀNH[/]"
-        st2_msg = f"Đã nhận {obf_pairs} file từ máy ảo VMware"
+        st2_msg = f"Đã nhận {obf_pairs:,} file từ máy ảo VMware"
     elif has_vm_pack:
         st2_badge = "[bold yellow]⏳ CHỜ CHẠY TRONG VM[/]"
-        st2_msg = "Đã pack pilot zip ➔ Cần mở Webserver & chạy trong VM"
+        st2_msg = "Đã pack zip ➔ Cần mở Webserver & chạy trong VM"
     else:
         st2_badge = "[bold red]✘ CHƯA ĐÓNG GÓI[/]"
-        st2_msg = "Cần chạy 'pack-vm' để đóng gói pilot cho VMware"
+        st2_msg = "Cần chạy 'pack-vm' để đóng gói bộ công cụ cho VMware"
 
     check_table.add_row(
         "Stage 2: VMware Lab",
@@ -442,42 +555,39 @@ def cmd_check():
     )
 
     # Stage 3 Checks
-    has_table4 = os.path.exists(os.path.join(RESULTS_DIR, "table4_results.json")) or os.path.exists(os.path.join(RESULTS_DIR, "table4_results.csv"))
-    has_weights = os.path.exists(os.path.join(RESULTS_DIR, "lr_weights.json"))
+    has_table4 = _first_existing(os.path.join(EVAL_DIR, "table4_results.json"), os.path.join(EVAL_DIR, "table4_results.csv"), os.path.join(RESULTS_DIR, "table4_results.csv")) is not None
+    has_weights = _first_existing(os.path.join(EVAL_DIR, "lr_weights.json"), os.path.join(KAGGLE_RES_DIR, "lr_weights.json"), os.path.join(RESULTS_DIR, "lr_weights.json")) is not None
 
-    if obf_pairs > 0 and (has_table4 or has_weights):
+    if n_feat_rows > 0 and (has_table4 or has_weights):
         st3_badge = "[bold green]✔ HOÀN THÀNH THẬT[/]"
-        st3_msg = "Đã huấn luyện Table 4 trên dữ liệu giải rối thực tế"
-    elif obf_pairs == 0 and (has_table4 or has_weights):
-        st3_badge = "[bold yellow]⚠ KẾT QUẢ BENCHMARK[/]"
-        st3_msg = "Có file test cũ nhưng CHƯA chạy trên data VM thật"
-    elif obf_pairs > 0:
+        st3_msg = f"Đã huấn luyện Table 4 trên {n_feat_rows:,} mẫu ({n_feat_cols} features)"
+    elif n_feat_rows > 0:
         st3_badge = "[bold cyan]● SẴN SÀNG CHẠY[/]"
-        st3_msg = "Dữ liệu Stage 2 đã sẵn sàng ➔ Có thể chạy 'train' / 'all'"
+        st3_msg = f"Đã có features.csv ({n_feat_rows:,} mẫu) ➔ Có thể chạy 'train'"
     else:
         st3_badge = "[bold red]✘ CHƯA ĐỦ ĐIỀU KIỆN[/]"
-        st3_msg = "BỊ KHÓA: Phải hoàn thành Stage 2 trong VM trước!"
+        st3_msg = "BỊ KHÓA: Cần trích xuất data/features.csv từ Stage 2!"
 
     check_table.add_row(
         "Stage 3: Classifier (T4)",
-        "data/obfuscated ➔ results/lr_weights.json",
+        "data/features.csv ➔ results/evaluation/lr_weights.json",
         st3_badge,
         st3_msg
     )
 
     # Stage 4 Checks
-    has_table5 = os.path.exists(os.path.join(RESULTS_DIR, "table5_similarity.csv")) or os.path.exists(os.path.join(RESULTS_DIR, "table5_similarity.json"))
-    has_table6 = os.path.exists(os.path.join(RESULTS_DIR, "table6_rules.csv"))
+    has_table5 = _first_existing(os.path.join(EVAL_DIR, "table5_similarity.json"), os.path.join(EVAL_DIR, "table5_similarity.csv"), os.path.join(RESULTS_DIR, "table5_similarity.csv")) is not None
+    has_table6 = _first_existing(os.path.join(EVAL_DIR, "table6_rules.json"), os.path.join(EVAL_DIR, "table6_rules.csv"), os.path.join(RESULTS_DIR, "table6_rules.csv")) is not None
 
-    if obf_pairs > 0 and has_weights and (has_table5 or has_table6):
+    if has_stage2_data and (has_table5 and has_table6):
         st4_badge = "[bold green]✔ HOÀN THÀNH THẬT[/]"
         st4_msg = "Đã đo độ tương đồng AST Table 5 & luật OOA Table 6"
-    elif obf_pairs > 0 and has_weights:
+    elif has_stage2_data:
         st4_badge = "[bold cyan]● SẴN SÀNG CHẠY[/]"
-        st4_msg = "Đủ dữ liệu Stage 2 & Stage 3 ➔ Có thể chạy 'detect'"
+        st4_msg = "Đủ dữ liệu Stage 2 ➔ Có thể chạy 'detect'"
     else:
         st4_badge = "[bold red]✘ CHƯA ĐỦ ĐIỀU KIỆN[/]"
-        st4_msg = "BỊ KHÓA: Cần dữ liệu Stage 2 và mô hình Stage 3"
+        st4_msg = "BỊ KHÓA: Cần dữ liệu Stage 2"
 
     check_table.add_row(
         "Stage 4: Attack Detector",
@@ -598,26 +708,30 @@ def render_output_tree():
     if os.path.exists(p_index):
         d_tree.add(f"[bold white]📄 parse_index.jsonl[/] [dim]({os.path.getsize(p_index) / (1024*1024):.2f} MB)[/]")
 
-    # 1.4 obfuscated (Kết Quả Làm Rối & Giải Rối Nhận Từ VMware)
+    # 1.4 Ma trận 2x2 (benign / malicious) & obfuscated từ nhiều nguồn
+    for cls_name, cls_icon in [("benign", "🟢"), ("malicious", "🔴")]:
+        cls_dir = os.path.join(DATA_DIR, cls_name)
+        if os.path.isdir(cls_dir):
+            c_node = d_tree.add(f"[bold cyan]{cls_icon} {cls_name}/ (Ma trận 2×2)[/]")
+            for sub_name in ["full_scripts", "execution_oneliners"]:
+                sub_dir = os.path.join(cls_dir, sub_name)
+                cnt = count_files(sub_dir) if os.path.isdir(sub_dir) else 0
+                c_node.add(f"[white]{sub_name}/[/] [cyan]({cnt:,} files)[/]")
+
     obf_dir = os.path.join(DATA_DIR, "obfuscated")
     obf_zip = os.path.join(DATA_DIR, "obfuscated_results.zip")
     if os.path.isdir(obf_dir):
         mtime_obf = time.strftime("%Y-%m-%d %H:%M", time.localtime(os.path.getmtime(obf_dir)))
-        obf_tree = d_tree.add(f"[bold green]📁 obfuscated/[/] [dim cyan]📅 {mtime_obf}[/] [dim]➔ Kết quả giải rối & làm rối từ VMware[/]")
-        for sub, icon, desc in [
-            ("s1_token", "🔴", "S1 Token-Level (Backticks, Concat, Case)"),
-            ("s2_encoding", "🟠", "S2 Encoding (-f, [char] Array)"),
-            ("s3_launcher", "🟡", "S3 Launcher (Environment Slicing gV)"),
-            ("s4_multilayer", "🟣", "S4 Multi-Layer / Hex Encoding (-Hex, -NoNewLines)"),
-            ("deobfuscated", "🟢", "C# PowershellDeobfuscation.exe Output")
-        ]:
-            sub_p = os.path.join(obf_dir, sub)
-            if os.path.isdir(sub_p):
-                cnt = len([f for f in os.listdir(sub_p) if f.endswith(".ps1")])
-                tot_sz = sum(os.path.getsize(os.path.join(sub_p, f)) for f in os.listdir(sub_p) if os.path.isfile(os.path.join(sub_p, f)))
-                tot_sz_str = f"{tot_sz/1024:.1f} KB" if tot_sz > 1024 else f"{tot_sz} B"
-                sub_mtime = time.strftime("%Y-%m-%d %H:%M", time.localtime(os.path.getmtime(sub_p)))
-                obf_tree.add(f"{icon} [bold white]{sub}/[/] [cyan]({cnt} files, {tot_sz_str})[/] [dim cyan]📅 {sub_mtime}[/] [dim]• {desc}[/]")
+        obf_tree = d_tree.add(f"[bold green]📁 obfuscated/[/] [dim cyan]📅 {mtime_obf}[/] [dim]➔ Kết quả làm rối & giải rối[/]")
+        for cls_name in ["benign", "malicious"]:
+            cls_dir = os.path.join(obf_dir, cls_name)
+            if os.path.isdir(cls_dir):
+                c_node = obf_tree.add(f"[bold cyan]{cls_name}/[/]")
+                for sub_name in ["full_scripts", "execution_oneliners"]:
+                    sub_dir = os.path.join(cls_dir, sub_name)
+                    if os.path.isdir(sub_dir):
+                        cnt = len([d for d in os.listdir(sub_dir) if os.path.isdir(os.path.join(sub_dir, d))])
+                        c_node.add(f"[white]{sub_name}/[/] [cyan]({cnt} mẫu S1–S4 + deob)[/]")
     elif os.path.exists(obf_zip):
         z_sz = os.path.getsize(obf_zip) / (1024 * 1024)
         mtime_zip = time.strftime("%Y-%m-%d %H:%M", time.localtime(os.path.getmtime(obf_zip)))
@@ -671,85 +785,38 @@ def render_output_tree():
         s4_n.add("[white]ast_similarity.py[/] [dim](Algorithm 1: Độ tương đồng AST Table 5)[/]")
         s4_n.add("[white]ooa_miner.py[/] [dim](FP-Growth OOA Rules Table 6)[/]")
 
-    # 5. Results & Artifacts Tree
-    res_files = [f for f in glob.glob(os.path.join(RESULTS_DIR, "*")) if os.path.isfile(f)] if os.path.exists(RESULTS_DIR) else []
-    r_node = root_tree.add(f"[bold green]📁 results/ (Sản Phẩm & Kết Quả Thực Nghiệm)[/] [dim]({len(res_files)} artifacts)[/]")
-
-    # 5.1 Deobfuscated Tree subfolder
-    deob_dir = os.path.join(RESULTS_DIR, "deobfuscated")
-    if os.path.isdir(deob_dir):
-        sub_items = [d for d in os.listdir(deob_dir) if os.path.isdir(os.path.join(deob_dir, d))]
-        if sub_items:
-            d_node = r_node.add(f"[bold cyan]📁 deobfuscated/ (Cây Kết Quả Giải Mã Theo Ngày & Mẫu)[/]")
-            for item in sorted(sub_items, reverse=True):
-                item_path = os.path.join(deob_dir, item)
-                if re.match(r"^\d{4}-\d{2}-\d{2}$", item):
-                    date_node = d_node.add(f"[bold yellow]📅 {item}/[/]")
-                    sample_dirs = [d for d in os.listdir(item_path) if os.path.isdir(os.path.join(item_path, d))]
-                    for sname in sorted(sample_dirs):
-                        s_path = os.path.join(item_path, sname)
-                        s_leaf = date_node.add(f"[bold white]📂 {sname}/[/]")
-                        for sf in sorted(os.listdir(s_path)):
-                            s_file_path = os.path.join(s_path, sf)
-                            if os.path.isfile(s_file_path):
-                                s_leaf.add(f"[dim]{sf}[/] [dim magenta]({os.path.getsize(s_file_path)} B)[/]")
+    # 5. Results & Artifacts Tree (Unified 5-branch structure)
+    r_node = root_tree.add("[bold green]📁 results/ (Cấu Trúc Kết Quả Thống Nhất 5 Nhánh)[/]")
+    branch_defs = [
+        ("vm_bridge", VM_BRIDGE_DIR, "🔗", "Gói công cụ & script đồng bộ Host ➔ VM"),
+        ("vm_pulled", VM_PULLED_DIR, "📥", "File sạch kéo từ VM (features.csv, DATA_CARD, transactions)"),
+        ("evaluation", EVAL_DIR, "📊", "Kết quả đánh giá chuẩn paper (Table 4/5/6, lr_weights)"),
+        ("kaggle", KAGGLE_RES_DIR, "☁️", "Output & logs tải về từ Kaggle Cloud"),
+        ("sessions", SESSIONS_DIR, "📅", "Lịch sử các phiên đồng bộ theo Ngày-Giờ"),
+    ]
+    for bname, bpath, icon, bdesc in branch_defs:
+        if os.path.isdir(bpath) and os.listdir(bpath):
+            items = sorted(os.listdir(bpath))
+            b_node = r_node.add(f"[bold cyan]{icon} {bname}/[/] [dim]({len(items)} mục • {bdesc})[/]")
+            for it_name in items[:6]:
+                it_p = os.path.join(bpath, it_name)
+                if os.path.isfile(it_p):
+                    sz = os.path.getsize(it_p)
+                    sz_str = f"{sz/1024:.1f} KB" if sz < 1024*1024 else f"{sz/(1024*1024):.2f} MB"
+                    b_node.add(f"[white]{it_name}[/] [dim magenta]({sz_str})[/]")
                 else:
-                    s_leaf = d_node.add(f"[bold white]📂 {item}/[/]")
-                    for sf in sorted(os.listdir(item_path)):
-                        s_file_path = os.path.join(item_path, sf)
-                        if os.path.isfile(s_file_path):
-                            s_leaf.add(f"[dim]{sf}[/] [dim magenta]({os.path.getsize(s_file_path)} B)[/]")
+                    b_node.add(f"[bold white]📁 {it_name}/[/]")
+            if len(items) > 6:
+                b_node.add(f"[dim italic]... và {len(items) - 6} mục khác ...[/]")
+        else:
+            r_node.add(f"[dim]{icon} {bname}/ (Trống • {bdesc})[/]")
 
-    res_labels = {
-        "vm_pilot_package.zip": "📦 Gói 200 script pilot + tool cho VMware",
-        "table4_results.json": "📊 Bảng độ chính xác bộ phân lớp Table 4 (CCS '19)",
-        "table4_results.csv": "📊 Bảng độ chính xác bộ phân lớp Table 4",
-        "lr_weights.json": "⚖️ Trọng số 76 đặc trưng AST mô hình Logistic Regression",
-        "table5_similarity.csv": "📊 Điểm tương đồng AST Algorithm 1 Table 5",
-        "table6_rules.csv": "📊 Tập luật kết hợp OOA FP-Growth Table 6",
-        "last_deobfuscated.ps1": "📄 Kết quả giải mã AST của lần phân tích gần nhất"
-    }
-    obf_dir_chk = os.path.join(DATA_DIR, "obfuscated")
-    has_real_obf = os.path.isdir(obf_dir_chk) and count_files(obf_dir_chk) > 0
-
+    res_files = [f for f in glob.glob(os.path.join(RESULTS_DIR, "*")) if os.path.isfile(f)] if os.path.exists(RESULTS_DIR) else []
     for rf in res_files:
         bname = os.path.basename(rf)
-        desc = res_labels.get(bname, "Experimental Output")
-        if bname in ["table4_results.json", "table4_results.csv", "lr_weights.json"] and not has_real_obf:
-            desc = "[yellow]⚠️ Mẫu benchmark kiểm thử (Chưa có data từ máy ảo)[/]"
-        size_str = f"{os.path.getsize(rf)/1024:.1f} KB" if os.path.getsize(rf) < 1024*1024 else f"{os.path.getsize(rf)/(1024*1024):.2f} MB"
-        mtime_str = time.strftime("%Y-%m-%d %H:%M", time.localtime(os.path.getmtime(rf)))
-        r_node.add(f"[bold cyan]{bname}[/] [dim yellow]({desc})[/] [dim magenta]({size_str})[/] [dim cyan]📅 {mtime_str}[/]")
-
-    # 5.2 kaggle/ (Kaggle Cloud Artifacts)
-    kg_dir = os.path.join(RESULTS_DIR, "kaggle")
-    if os.path.isdir(kg_dir):
-        mtime_kg = time.strftime("%Y-%m-%d %H:%M", time.localtime(os.path.getmtime(kg_dir)))
-        kg_badge = "[dim yellow]⚠️ Mẫu benchmark[/]" if not has_real_obf else "[dim green]✔ Dữ liệu thật[/]"
-        kg_node = r_node.add(f"[bold cyan]☁️ kaggle/ (Output Artifacts Cloud)[/] {kg_badge} [dim cyan]📅 {mtime_kg}[/]")
-        for kf in sorted(os.listdir(kg_dir)):
-            k_path = os.path.join(kg_dir, kf)
-            if os.path.isfile(k_path):
-                k_sz = os.path.getsize(k_path)
-                k_sz_str = f"{k_sz/1024:.1f} KB" if k_sz > 1024 else f"{k_sz} B"
-                k_mtime = time.strftime("%Y-%m-%d %H:%M", time.localtime(os.path.getmtime(k_path)))
-                kg_node.add(f"[white]{kf}[/] [dim magenta]({k_sz_str})[/] [dim cyan]📅 {k_mtime}[/]")
-
-    # 5.3 sessions/ (Lưu trữ các phiên đồng bộ VMware theo Ngày_Giờ)
-    sess_dir = os.path.join(RESULTS_DIR, "sessions")
-    if os.path.isdir(sess_dir):
-        sub_sess = sorted([d for d in os.listdir(sess_dir) if os.path.isdir(os.path.join(sess_dir, d))], reverse=True)
-        if sub_sess:
-            s_root = r_node.add(f"[bold yellow]📁 sessions/ (Lịch sử các phiên VMware theo Ngày-Giờ)[/] [dim]({len(sub_sess)} phiên)[/]")
-            for sname in sub_sess:
-                s_path = os.path.join(sess_dir, sname)
-                s_zip = os.path.join(s_path, "obfuscated_results.zip")
-                sz_str = f"{os.path.getsize(s_zip)/(1024*1024):.2f} MB" if os.path.exists(s_zip) else "Thư mục"
-                disp_sname = sname.replace("_", " ")
-                s_root.add(f"[bold white]📅 {disp_sname}/[/] [dim cyan]({sz_str})[/]")
-
-    if not res_files and not (os.path.isdir(kg_dir) and os.listdir(kg_dir)) and not (os.path.isdir(sess_dir) and os.listdir(sess_dir)):
-        r_node.add("[dim yellow](Chưa có artifact kết quả - chạy train hoặc inspect để sinh)[/]")
+        sz = os.path.getsize(rf)
+        sz_str = f"{sz/1024:.1f} KB" if sz < 1024*1024 else f"{sz/(1024*1024):.2f} MB"
+        r_node.add(f"[dim white]{bname}[/] [dim magenta]({sz_str})[/]")
 
     console.print(Panel(root_tree, title="[bold green]CÂY PHÂN CẤP DỮ LIỆU & KẾT QUẢ THỰC NGHIỆM (ECOSYSTEM TREE)[/]", box=box.ROUNDED, border_style="green"))
 
@@ -1046,15 +1113,45 @@ def cmd_reset_data(target: str = "interactive"):
             safe_delete(SPLITS_DIR, "Tập chia splits")
 
 
+def _choose_execution_mode(task_label: str) -> str:
+    """Allow choosing between VMware Lab (recommended for 2x2 + malware safety) and Host Local."""
+    console.print(Panel(
+        f"[bold cyan]Chọn môi trường thực thi cho:[/] [bold yellow]{task_label}[/]\n"
+        f"  [bold green]1[/] • [bold white]VMware Lab (Win10-Lab)[/] [dim](Khuyên dùng: mở Server + chạy vm_cli.ps1 trong VM, nhấn Enter để kéo kết quả về Host)[/]\n"
+        f"  [bold cyan]2[/] • [bold white]Host Local[/] [dim](Chạy trực tiếp trên máy thật)[/]\n"
+        f"  [dim]0 • Quay lại[/]",
+        title="[bold cyan]CHỌN MÔI TRƯỜNG (VMWARE vs HOST)[/]",
+        box=box.ROUNDED,
+        border_style="cyan",
+    ))
+    sel = Prompt.ask("Chọn [1/2/0]", default="1").strip().lower()
+    if sel in ["0", "back", "b", "q"]:
+        return "cancel"
+    if sel in ["1", "vm", "vmware"]:
+        cmd_pack_vm(prompt_serve=False)
+        cmd_serve()
+        return "vm"
+    return "host"
+
+
 def cmd_collect(max_repos: Optional[int] = None, token: Optional[str] = None):
-    """Run GitHub crawler scripts/collect_benign.py to fetch fresh repositories."""
+    """Run GitHub crawler for benign and/or malicious datasets (on VMware or Host)."""
     render_header()
+    if _choose_execution_mode("Thu thập dữ liệu Benign & Malicious (collect)") != "host":
+        return
     cfg = load_config()
     console.print(Panel(
-        "[bold cyan]── STAGE 1.1: THU THẬP SCRIPT TỪ GITHUB (COLLECT BENIGN) ────[/]\n"
-        "Tải zipball từ các repo PowerShell có nhiều star nhất, trích xuất file .ps1 thô.",
+        "[bold cyan]── STAGE 1.1: THU THẬP SCRIPT TỪ GITHUB (BENIGN / MALICIOUS) ────[/]\n"
+        "• [green]Benign[/]: Tải zipball từ các repo PowerShell có nhiều star nhất.\n"
+        "• [red]Malicious[/]: Tải từ nguồn chuẩn paper (PowerSploit, Empire, Nishang, RAT, InQuest) — khuyến nghị chạy trong VMware.",
         border_style="cyan"
     ))
+    target_ds = Prompt.ask("Chọn loại dữ liệu muốn thu ([green]benign[/] / [red]malicious[/] / [yellow]both[/])", default="benign").strip().lower()
+    if target_ds in ["malicious", "both"]:
+        mal_script = os.path.join(SCRIPTS_DIR, "collect_malicious.py")
+        subprocess.run([sys.executable, mal_script, "--out-dir", os.path.join(DATA_DIR, "malicious_raw")])
+        if target_ds == "malicious":
+            return
 
     num_repos = max_repos or cfg.get("dataset", {}).get("max_repos", 500)
     num_str = Prompt.ask("Số lượng repository GitHub muốn cào ([dim]'back' để hủy[/])", default=str(num_repos))
@@ -1100,36 +1197,34 @@ def cmd_collect(max_repos: Optional[int] = None, token: Optional[str] = None):
 
 
 def cmd_clean(skip_parse: bool = False):
-    """Run 6-stage filtering and AST static clean on collected scripts."""
+    """Run 2x2 filtering and AST static clean (on VMware or Host)."""
     render_header()
+    if _choose_execution_mode("Làm sạch & Phân loại 2×2 (clean)") != "host":
+        return
     console.print(Panel(
-        "[bold cyan]── STAGE 1.2: LỌC SẠCH & KHỬ TRÙNG LẶP (CLEAN BENIGN) ───────[/]\n"
-        "Thực hiện parse AST tĩnh thuần túy (PowerShell), lọc kích thước, từ khóa độc hại, hash SHA-256 và AST hash.",
+        "[bold cyan]── STAGE 1.2: LỌC SẠCH & PHÂN LOẠI 2×2 (CLEAN) ───────────[/]\n"
+        "Thực hiện parse AST tĩnh thuần túy (PowerShell), lọc Red-Team/từ khóa độc hại, hash SHA-256 và AST hash.",
         border_style="cyan"
     ))
 
-    manifest_file = os.path.join(RAW_DIR, "manifest.jsonl")
-    if not os.path.exists(manifest_file):
-        console.print(f"[bold red]✘ Chưa tìm thấy {manifest_file}. Hãy chạy lệnh 'collect' để thu thập script thô trước![/]")
+    has_raw = os.path.exists(RAW_DIR) or os.path.exists(os.path.join(DATA_DIR, "malicious_raw"))
+    if not has_raw:
+        console.print(f"[bold red]✘ Chưa tìm thấy dữ liệu thô trong {RAW_DIR} hoặc data/malicious_raw. Hãy thu thập trước![/]")
         return
 
     clean_script = os.path.join(SCRIPTS_DIR, "clean_benign.py")
-    cmd = [
-        sys.executable, clean_script,
-        "--raw-dir", RAW_DIR,
-        "--clean-dir", CLEAN_DIR
-    ]
+    cmd = [sys.executable, clean_script, "--data-dir", DATA_DIR]
     if skip_parse:
         cmd.append("--skip-parse")
 
-    console.print("\n[bold green]Đang bắt đầu tiến trình lọc 6 tầng...[/]\n")
+    console.print("\n[bold green]Đang bắt đầu tiến trình lọc & phân loại 2×2...[/]\n")
     p = subprocess.run(cmd)
     if p.returncode == 0:
-        n_clean = count_files(CLEAN_DIR)
+        n_clean = count_files(os.path.join(DATA_DIR, "benign")) + count_files(os.path.join(DATA_DIR, "malicious"))
         console.print(Panel(
-            f"[bold green]✔ Lọc và khử trùng lặp hoàn tất![/]\n"
-            f"• Số file sạch thu được trong {CLEAN_DIR}: [bold yellow]{n_clean:,}[/] scripts\n"
-            f"• Bước tiếp theo: Chạy [bold cyan]split[/] để chia tập train/val/test/pilot GroupKFold theo Repo.",
+            f"[bold green]✔ Lọc và phân loại 2×2 hoàn tất![/]\n"
+            f"• Tổng số file sạch trong data/{{benign,malicious}}: [bold yellow]{n_clean:,}[/] scripts\n"
+            f"• Bước tiếp theo: Chạy [bold cyan]split[/] để chia tập train/val/test/pilot theo Repo.",
             border_style="green"
         ))
     else:
@@ -1137,25 +1232,33 @@ def cmd_clean(skip_parse: bool = False):
 
 
 def cmd_split(seed: int = 42, pilot_size: int = 200):
-    """Split cleaned scripts into repo-grouped train/val/test/pilot splits."""
+    """Split cleaned 2x2 scripts into repo-grouped train/val/test/pilot splits (on VMware or Host)."""
     render_header()
+    if _choose_execution_mode("Chia tập dữ liệu 2×2 (split)") != "host":
+        return
     console.print(Panel(
-        "[bold cyan]── STAGE 1.3: PHÂN CHIA TẬP DỮ LIỆU (SPLIT DATASET) ─────────[/]\n"
-        "Chia nhóm theo Repo (GroupKFold): Train 70%, Val 15%, Test 15% (Chống rò rỉ 100%) và tạo Pilot 200 mẫu.",
+        "[bold cyan]── STAGE 1.3: PHÂN CHIA TẬP DỮ LIỆU 2×2 CÂN BẰNG 1:1 (SPLIT) ─[/]\n"
+        "Chia nhóm chống rò rỉ theo kho mã nguồn (Train 70% / Val 15% / Test 15%),\n"
+        "trần tối đa 80 script/repo và cân bằng tỷ lệ Lành : Độc = 1 : 1.",
         border_style="cyan"
     ))
 
-    if not os.path.exists(CLEAN_DIR) or count_files(CLEAN_DIR) == 0:
-        console.print(f"[bold red]✘ Chưa có dữ liệu sạch trong {CLEAN_DIR}. Hãy chạy lệnh 'clean' trước![/]")
+    manifest_2x2 = os.path.join(DATA_DIR, "manifest_clean.jsonl")
+    manifest_legacy = os.path.join(CLEAN_DIR, "manifest_clean.jsonl")
+    if not os.path.exists(manifest_2x2) and not os.path.exists(manifest_legacy):
+        console.print("[bold red]✘ Chưa có manifest_clean.jsonl. Hãy chạy lệnh 'clean' trước![/]")
         return
 
     split_script = os.path.join(SCRIPTS_DIR, "split_dataset.py")
     cmd = [
         sys.executable, split_script,
-        "--clean-dir", CLEAN_DIR,
+        "--data-dir", DATA_DIR,
         "--splits-dir", SPLITS_DIR,
         "--seed", str(seed),
-        "--pilot-size", str(pilot_size)
+        "--pilot-size", str(pilot_size),
+        "--max-per-repo", "80",
+        "--balance-ratio", "1.0",
+        "--archive-malicious"
     ]
 
     console.print("\n[bold green]Bắt đầu phân chia tập dữ liệu...[/]\n")
@@ -1173,44 +1276,128 @@ def cmd_split(seed: int = 42, pilot_size: int = 200):
         ))
 
 
+def _pre_push_remote_check(interactive: bool = True) -> bool:
+    """Display local pending changes and check remote commits/branches before pushing.
+
+    Returns True to proceed with commit/push, False to cancel.
+    """
+    with console.status("[dim]Đang kiểm tra thay đổi cục bộ & trạng thái remote trước khi push...[/]", spinner="dots"):
+        st = inspect_remote_status(timeout=10)
+
+    if not st["is_git_repo"] or not st["remote_url"]:
+        return True
+
+    remote_label = st["upstream"] or f"{st['remote_name']}/{st['branch']}"
+    lines = [f"[bold cyan]Nhánh hiện tại:[/] {st['branch']} ➔ [green]{remote_label}[/]"]
+    if st["dirty_files"]:
+        lines.append(f"[yellow]• File chưa commit trên máy ({st['dirty_count']}):[/]")
+        for f_line in st["dirty_files"][:8]:
+            lines.append(f"    [dim]{f_line}[/]")
+        if st["dirty_count"] > 8:
+            lines.append(f"    [dim]... và {st['dirty_count'] - 8} file khác[/]")
+    if st["unpushed_commits"]:
+        lines.append(f"[magenta]• Commit trên máy chưa push ({st['ahead']}):[/]")
+        for c_line in st["unpushed_commits"][:5]:
+            lines.append(f"    ↑ {c_line}")
+        if st["ahead"] > 5:
+            lines.append(f"    [dim]... và {st['ahead'] - 5} commit khác[/]")
+
+    if st["remote_reachable"]:
+        if st["has_update"]:
+            lines.append(f"[red]• Remote ({remote_label}): ⚠ CÓ CODE MỚI chưa kéo về (remote={st['remote_sha'][:7] or '-'}).[/]")
+        else:
+            lines.append(f"[green]• Remote ({remote_label}): ✔ Không có commit mới.[/]")
+        if st["new_remote_branches"]:
+            lines.append(f"[yellow]• Nhánh mới trên remote chưa có trên máy:[/] {', '.join(st['new_remote_branches'][:8])}")
+        else:
+            lines.append("[dim]• Nhánh mới trên remote: Không có.[/]")
+    else:
+        lines.append(f"[dim]• Remote: ⚠ Không kiểm tra được ({st['error'] or 'offline/timeout'}).[/]")
+
+    border = "yellow" if (st["has_update"] or st["new_remote_branches"]) else "cyan"
+    console.print(Panel("\n".join(lines), title="[bold cyan]Kiểm Tra Trước Khi Push Lên Remote[/]", border_style=border, box=box.ROUNDED))
+
+    if not interactive:
+        return True
+
+    git_bin = st["git_bin"]
+    while st["has_update"] or st["new_remote_branches"]:
+        console.print("\n[bold yellow]Phát hiện cập nhật/nhánh mới trên remote — chọn hướng xử lý trước khi push:[/]")
+        console.print("  [bold yellow]1[/] : [bold white]Fetch[/]         ([dim]git fetch --prune — xem chi tiết commit/nhánh mới trước[/])")
+        console.print("  [bold yellow]2[/] : [bold white]Pull --rebase[/] ([dim]đồng bộ code mới, đặt thay đổi của mình lên trên rồi Push[/])")
+        console.print("  [bold yellow]3[/] : [bold white]Pull / Merge[/]  ([dim]git pull --no-rebase rồi Push[/])")
+        console.print("  [bold yellow]4[/] : [bold white]Vẫn Push[/]      ([dim]tiếp tục commit & push thẳng lên nhánh hiện tại[/])")
+        console.print("  [bold yellow]0[/] : [bold white]Hủy[/]           ([dim]không commit/push[/])")
+        pick = Prompt.ask("Chọn hướng xử lý", choices=["0", "1", "2", "3", "4"], default="2" if st["has_update"] else "1").strip()
+        if pick == "0":
+            console.print("[yellow]Đã hủy push.[/]")
+            return False
+        if pick == "1":
+            _execute_remote_sync_action(git_bin, st, "fetch")
+            st = inspect_remote_status(timeout=10)
+            continue
+        if pick == "2":
+            return _execute_remote_sync_action(git_bin, st, "rebase")
+        if pick == "3":
+            return _execute_remote_sync_action(git_bin, st, "pull")
+        if pick == "4":
+            return True
+    return True
+
+
 def cmd_push(commit_msg: Optional[str] = None):
-    """Safely commit and push updates to GitHub origin main (excluding .md and data/)."""
+    """Safely check remote, commit, and push updates to GitHub (excluding .md and data/)."""
     render_header()
     console.print(Panel("[bold cyan]── ĐỒNG BỘ MÃ NGUỒN LÊN GITHUB ───────────────────────[/]", border_style="cyan"))
+    git_bin = _find_git_bin()
+    if not git_bin:
+        console.print("[bold red]Không tìm thấy git executable.[/]")
+        return
+
     git_info = get_git_info()
     console.print(f"[bold]Remote:[/] [link={git_info['remote']}]{git_info['remote']}[/link]")
     console.print(f"[bold]Branch:[/] {git_info['branch']}")
 
     try:
-        p_st = subprocess.run([GIT_EXE, "-C", BASE_DIR, "status", "--porcelain"], capture_output=True, text=True)
+        p_st = _run_git(git_bin, ["status", "--porcelain"], timeout=10)
         changes = [l.strip() for l in p_st.stdout.splitlines() if l.strip()]
+        p_up = _run_git(git_bin, ["rev-list", "--count", "@{u}..HEAD"], timeout=5)
+        unpushed = int(p_up.stdout.strip()) if p_up.returncode == 0 and p_up.stdout.strip().isdigit() else 0
 
-        if not changes:
-            console.print("[bold green]✔ Mã nguồn đã sạch sẽ và hoàn toàn đồng bộ với GitHub![/]\n")
+        if not changes and unpushed == 0:
+            console.print("[bold green]✔ Trên máy không có thay đổi/commit nào chưa push![/]\n")
+            check_remote_updates(interactive=True, show_uptodate=True, timeout=10, allow_manual_fetch_fallback=True)
             return
 
-        console.print(f"\n[yellow]Phát hiện {len(changes)} thay đổi chưa commit:[/]")
-        for c in changes[:8]:
-            console.print(f"  [dim]{c}[/]")
-        if len(changes) > 8:
-            console.print(f"  [dim]... và {len(changes) - 8} thay đổi khác[/]")
+        if not _pre_push_remote_check(interactive=True):
+            return
 
-        if not commit_msg:
-            commit_msg = Prompt.ask("\n[bold cyan]Nhập commit message[/]", default="feat: update Light-Weight pipeline and automation scripts")
-            if commit_msg.lower() in ["back", "b"]:
+        p_st = _run_git(git_bin, ["status", "--porcelain"], timeout=10)
+        changes = [l.strip() for l in p_st.stdout.splitlines() if l.strip()]
+        p_up = _run_git(git_bin, ["rev-list", "--count", "@{u}..HEAD"], timeout=5)
+        unpushed = int(p_up.stdout.strip()) if p_up.returncode == 0 and p_up.stdout.strip().isdigit() else 0
+        if not changes and unpushed == 0:
+            console.print("[bold green]✔ Mã nguồn đã đồng bộ với GitHub![/]\n")
+            return
+
+        if changes and not commit_msg:
+            commit_msg = Prompt.ask("\n[bold cyan]Nhập commit message (gõ '0' hoặc 'back' để hủy)[/]", default="feat: update Light-Weight pipeline and automation scripts").strip()
+            if commit_msg.lower() in ["0", "back", "b", "cancel", "huy"]:
                 console.print("[yellow]Đã hủy thao tác commit.[/]")
                 return
 
+        branch_name = git_info.get("branch") or "main"
         with console.status("[bold green]Đang thực hiện git add, commit và push...", spinner="dots"):
-            subprocess.run([GIT_EXE, "-C", BASE_DIR, "add", "."], check=True)
-            subprocess.run([GIT_EXE, "-C", BASE_DIR, "commit", "-m", commit_msg], check=True)
-            p_push = subprocess.run([GIT_EXE, "-C", BASE_DIR, "push", "origin", "main"], capture_output=True, text=True)
+            if changes:
+                _run_git(git_bin, ["add", "."], timeout=30)
+                _run_git(git_bin, ["commit", "-m", commit_msg], timeout=30)
+            p_push = _run_git(git_bin, ["push", "origin", branch_name], timeout=60)
 
         if p_push.returncode == 0:
             console.print(Panel(
                 f"[bold green]✔ ĐÃ ĐẨY LÊN GITHUB THÀNH CÔNG![/]\n"
                 f"Repository: [link={git_info['remote']}]{git_info['remote']}[/link]\n"
-                f"Commit: [italic]{commit_msg}[/italic]",
+                f"Commit: [italic]{commit_msg or '(pushed existing commits)'}[/italic]",
                 border_style="green"
             ))
         else:
@@ -1220,6 +1407,994 @@ def cmd_push(commit_msg: Optional[str] = None):
             ))
     except Exception as e:
         console.print(f"[bold red]Lỗi thực thi Git: {e}[/]")
+
+
+def _refresh_ahead_behind(git_bin: str, status: dict) -> None:
+    """Refresh ahead/behind/dirty counts and incoming commit list relative to upstream."""
+    def _out(args: list) -> str:
+        try:
+            r = _run_git(git_bin, args, timeout=10)
+            return r.stdout.strip() if r.returncode == 0 else ""
+        except Exception:
+            return ""
+
+    status["head_sha"] = _out(["rev-parse", "HEAD"])
+    tracking_ref = status.get("upstream") or (
+        f"{status['remote_name']}/{status['branch']}"
+        if status.get("remote_name") and status.get("branch")
+        else ""
+    )
+    status["tracking_sha"] = _out(["rev-parse", tracking_ref]) if tracking_ref else ""
+
+    porcelain = _out(["status", "--porcelain"])
+    dirty_files = [ln.strip() for ln in porcelain.splitlines() if ln.strip()] if porcelain else []
+    status["dirty_files"] = dirty_files
+    status["dirty_count"] = len(dirty_files)
+
+    ahead, behind = 0, 0
+    if tracking_ref and status["tracking_sha"]:
+        lr = _out(["rev-list", "--left-right", "--count", f"HEAD...{tracking_ref}"])
+        if lr and "\t" in lr:
+            parts = lr.split("\t", 1)
+            if parts[0].isdigit() and parts[1].isdigit():
+                ahead, behind = int(parts[0]), int(parts[1])
+    status["ahead"] = ahead
+    status["behind"] = behind
+
+    unpushed = []
+    if ahead > 0 and tracking_ref:
+        up_raw = _out(["log", "--format=%h · %s (%ar)", f"{tracking_ref}..HEAD", "-n", "10"])
+        if up_raw:
+            unpushed = [ln.strip() for ln in up_raw.splitlines() if ln.strip()]
+    status["unpushed_commits"] = unpushed
+
+    incoming = []
+    if behind > 0 and tracking_ref:
+        log_raw = _out(["log", "--format=%h · %an (%ar) · %s", f"HEAD..{tracking_ref}", "-n", "10"])
+        if log_raw:
+            incoming = [ln.strip() for ln in log_raw.splitlines() if ln.strip()]
+    status["incoming_commits"] = incoming
+
+    remote_branches = status.get("remote_branches") or {}
+    if remote_branches:
+        local_heads = set(_out(["for-each-ref", "--format=%(refname:short)", "refs/heads"]).splitlines())
+        rem_prefix = f"{status.get('remote_name') or 'origin'}/"
+        remote_tracked = {
+            ref[len(rem_prefix):]
+            for ref in _out(["for-each-ref", "--format=%(refname:short)", f"refs/remotes/{status.get('remote_name') or 'origin'}"]).splitlines()
+            if ref.startswith(rem_prefix) and not ref.endswith("/HEAD")
+        }
+        known_branches = local_heads | remote_tracked
+        status["new_remote_branches"] = sorted(b for b in remote_branches if b not in known_branches)
+    else:
+        status["new_remote_branches"] = []
+
+    remote_sha = status.get("remote_sha", "")
+    has_unfetched = bool(remote_sha and remote_sha != status["head_sha"] and remote_sha != status["tracking_sha"])
+    status["has_unfetched"] = has_unfetched
+    status["has_update"] = has_unfetched or behind > 0
+
+
+def _ipv4_https_get(
+    host: str,
+    path: str,
+    headers: Optional[dict] = None,
+    timeout: int = 6,
+) -> Optional[tuple]:
+    """Issue an HTTPS GET forced over IPv4 to avoid WSL2 IPv6 stall timeouts."""
+    import http.client
+    import ssl
+
+    class _IPv4HTTPSConnection(http.client.HTTPSConnection):
+        def connect(self):
+            infos = socket.getaddrinfo(self.host, self.port, socket.AF_INET, socket.SOCK_STREAM)
+            last_err = None
+            sock = None
+            for family, socktype, proto, _, sockaddr in infos:
+                try:
+                    s = socket.socket(family, socktype, proto)
+                    s.settimeout(self.timeout)
+                    s.connect(sockaddr)
+                    sock = s
+                    break
+                except OSError as exc:
+                    last_err = exc
+                    try:
+                        s.close()
+                    except Exception:
+                        pass
+            if sock is None:
+                raise last_err or OSError("IPv4 connection failed")
+            ctx = ssl.create_default_context()
+            self.sock = ctx.wrap_socket(sock, server_hostname=self.host)
+
+    conn = None
+    try:
+        conn = _IPv4HTTPSConnection(host, 443, timeout=timeout)
+        conn.request("GET", path, headers=headers or {"User-Agent": "git/2.40", "Accept": "*/*"})
+        resp = conn.getresponse()
+        body = resp.read().decode("utf-8", errors="ignore")
+        return resp.status, body
+    except Exception:
+        return None
+    finally:
+        if conn is not None:
+            try:
+                conn.close()
+            except Exception:
+                pass
+
+
+def _parse_github_slug(remote_url: str) -> Optional[str]:
+    """Extract 'owner/repo' from an HTTPS or SSH GitHub remote URL."""
+    url = (remote_url or "").strip()
+    m = re.match(r"^(?:https?://github\.com/|git@github\.com:)([^/]+/[^/]+?)(?:\.git)?/?$", url, re.IGNORECASE)
+    return m.group(1) if m else None
+
+
+def _github_ipv4_heads(remote_url: str, timeout: int = 6) -> Optional[dict]:
+    """Query all GitHub Smart HTTP branch heads over IPv4 as a fallback when WSL2 IPv6 stalls git ls-remote."""
+    m = re.match(r"^https?://github\.com/([^/]+/[^/]+?)(?:\.git)?/?$", (remote_url or "").strip(), re.IGNORECASE)
+    if not m:
+        return None
+    res = _ipv4_https_get(
+        "github.com",
+        f"/{m.group(1)}.git/info/refs?service=git-upload-pack",
+        headers={"User-Agent": "git/2.40", "Accept": "*/*"},
+        timeout=timeout,
+    )
+    if not res or res[0] != 200:
+        return None
+    heads = {}
+    for sha, br in re.findall(r"([0-9a-f]{40})\s+refs/heads/([^\s\x00]+)", res[1]):
+        heads[br] = sha
+    return heads or None
+
+
+def _github_api_commit_summary(remote_url: str, sha: str, timeout: int = 4) -> tuple:
+    """Fetch (author, first-line commit message) from GitHub REST API for a pushed commit."""
+    slug = _parse_github_slug(remote_url)
+    if not slug or not re.fullmatch(r"[0-9a-f]{7,40}", (sha or "").lower()):
+        return "", ""
+    headers = {
+        "User-Agent": "agy-cli-git-watcher",
+        "Accept": "application/vnd.github+json",
+    }
+    token = os.environ.get("GH_TOKEN") or os.environ.get("GITHUB_TOKEN") or ""
+    if token:
+        headers["Authorization"] = f"Bearer {token}"
+    res = _ipv4_https_get("api.github.com", f"/repos/{slug}/commits/{sha}", headers=headers, timeout=timeout)
+    if not res or res[0] != 200:
+        return "", ""
+    try:
+        data = json.loads(res[1])
+    except ValueError:
+        return "", ""
+    commit_info = data.get("commit") or {}
+    author_info = commit_info.get("author") or {}
+    author = (
+        author_info.get("name")
+        or (data.get("author") or {}).get("login")
+        or ""
+    ).strip()
+    msg_lines = (commit_info.get("message") or "").strip().splitlines()
+    msg = msg_lines[0].strip() if msg_lines else ""
+    if len(msg) > 80:
+        msg = msg[:77] + "..."
+    return author, msg
+
+
+def _github_ipv4_head_sha(remote_url: str, target_branch: str, timeout: int = 6) -> Optional[str]:
+    """Return SHA for a single branch via IPv4 Smart HTTP fallback."""
+    heads = _github_ipv4_heads(remote_url, timeout=timeout)
+    return heads.get(target_branch) if heads else None
+
+
+def inspect_remote_status(timeout: int = 10) -> dict:
+    """Check whether the Git remote has new commits/branches not yet fetched or merged locally."""
+    git_bin = _find_git_bin()
+    status = {
+        "is_git_repo": os.path.isdir(os.path.join(BASE_DIR, ".git")) and bool(git_bin),
+        "git_bin": git_bin or "",
+        "branch": "",
+        "detached": False,
+        "remote_name": "",
+        "remote_url": "",
+        "upstream": "",
+        "head_sha": "",
+        "tracking_sha": "",
+        "remote_sha": "",
+        "remote_branches": {},
+        "new_remote_branches": [],
+        "remote_reachable": False,
+        "error": "",
+        "ahead": 0,
+        "behind": 0,
+        "has_unfetched": False,
+        "has_update": False,
+        "dirty_count": 0,
+        "dirty_files": [],
+        "unpushed_commits": [],
+        "incoming_commits": [],
+    }
+    if not status["is_git_repo"]:
+        return status
+
+    def _out(args: list) -> str:
+        try:
+            r = _run_git(git_bin, args, timeout=10)
+            return r.stdout.strip() if r.returncode == 0 else ""
+        except Exception:
+            return ""
+
+    branch = _out(["symbolic-ref", "--short", "HEAD"])
+    if not branch:
+        status["detached"] = True
+        return status
+    status["branch"] = branch
+
+    upstream = _out(["rev-parse", "--abbrev-ref", "--symbolic-full-name", "@{u}"])
+    if upstream and "/" in upstream:
+        status["upstream"] = upstream
+        status["remote_name"] = upstream.split("/", 1)[0]
+    else:
+        status["remote_name"] = "origin"
+    status["remote_url"] = _out(["remote", "get-url", status["remote_name"]])
+    if not status["remote_url"]:
+        return status
+
+    target_branch = upstream.split("/", 1)[1] if upstream and "/" in upstream else branch
+    try:
+        ls_res = _run_git(
+            git_bin,
+            ["ls-remote", "--heads", status["remote_name"]],
+            timeout=timeout,
+            non_interactive=True,
+        )
+        if ls_res.returncode == 0:
+            status["remote_reachable"] = True
+            for line in ls_res.stdout.splitlines():
+                parts = line.strip().split()
+                if len(parts) >= 2 and parts[1].startswith("refs/heads/"):
+                    b_name = parts[1][len("refs/heads/"):]
+                    status["remote_branches"][b_name] = parts[0]
+            status["remote_sha"] = status["remote_branches"].get(target_branch, "")
+        else:
+            err_line = (ls_res.stderr or ls_res.stdout or "ls-remote failed").strip().splitlines()
+            status["error"] = err_line[0] if err_line else "ls-remote failed"
+    except subprocess.TimeoutExpired:
+        status["error"] = f"timeout ({timeout}s)"
+    except Exception as exc:
+        status["error"] = str(exc)
+
+    if not status["remote_reachable"]:
+        ipv4_heads = _github_ipv4_heads(status["remote_url"], timeout=6)
+        if ipv4_heads:
+            status["remote_reachable"] = True
+            status["remote_branches"] = ipv4_heads
+            status["remote_sha"] = ipv4_heads.get(target_branch, "")
+            status["error"] = ""
+
+    _refresh_ahead_behind(git_bin, status)
+    return status
+
+
+def _render_remote_update_panel(status: dict) -> None:
+    """Render concise Rich panel summarizing incoming remote commits."""
+    remote_label = status["upstream"] or f"{status['remote_name']}/{status['branch']}"
+    lines = [
+        f"[bold cyan]Nhánh hiện tại :[/] {status['branch']} ➔ [green]{remote_label}[/]",
+        f"[bold cyan]Remote URL     :[/] [dim]{status['remote_url']}[/]",
+        f"[bold cyan]Commit trên máy:[/] [yellow]{status['head_sha'][:7] or '-'}[/] | [bold cyan]Remote:[/] [green]{status['remote_sha'][:7] or status['tracking_sha'][:7] or '-'}[/]",
+    ]
+    if status["has_unfetched"]:
+        lines.append("[yellow]• Remote có commit mới chưa fetch về máy.[/]")
+    if status["behind"] > 0:
+        lines.append(f"[yellow]• Nhánh hiện tại đang chậm hơn {remote_label} {status['behind']} commit.[/]")
+    if status["ahead"] > 0:
+        lines.append(f"[magenta]• Nhánh hiện tại cũng có {status['ahead']} commit chưa push (diverged).[/]")
+    if status["new_remote_branches"]:
+        lines.append(f"[yellow]• Có nhánh mới trên remote chưa có trên máy:[/] {', '.join(status['new_remote_branches'][:8])}")
+    if status["dirty_count"] > 0:
+        lines.append(f"[red]• Cảnh báo: Đang có {status['dirty_count']} file thay đổi chưa commit trên máy.[/]")
+    if status["incoming_commits"]:
+        lines.append("\n[bold white]Commit mới từ remote:[/]")
+        for item in status["incoming_commits"][:8]:
+            lines.append(f"  [green]+[/] {item}")
+        if status["behind"] > len(status["incoming_commits"][:8]):
+            lines.append(f"  [dim]... và {status['behind'] - 8} commit khác[/]")
+
+    console.print(Panel(
+        "\n".join(lines),
+        title="[bold yellow]Phát Hiện Code Mới Trên Remote[/]",
+        border_style="yellow",
+        box=box.ROUNDED,
+    ))
+
+
+def _execute_remote_sync_action(git_bin: str, status: dict, action: str) -> bool:
+    """Execute fetch, merge, pull, or pull --rebase with safe dirty-tree handling."""
+    remote_name = status["remote_name"] or "origin"
+    target_branch = (
+        status["upstream"].split("/", 1)[1]
+        if status.get("upstream") and "/" in status["upstream"]
+        else status["branch"]
+    )
+    merge_target = status["upstream"] or f"{remote_name}/{target_branch}"
+
+    if action == "fetch":
+        with console.status(f"[bold cyan]Đang fetch từ {remote_name}...", spinner="dots"):
+            res = _run_git(git_bin, ["fetch", remote_name], timeout=60)
+        if res.returncode != 0:
+            console.print(f"[bold red]✘ git fetch thất bại:[/] {res.stderr.strip() or res.stdout.strip()}")
+            return False
+        _refresh_ahead_behind(git_bin, status)
+        console.print("[bold green]✔ Đã fetch metadata/commit mới từ remote.[/]")
+        if status["incoming_commits"]:
+            console.print("[bold white]Danh sách commit mới:[/]")
+            for item in status["incoming_commits"]:
+                console.print(f"  [green]+[/] {item}")
+            diff_stat = _run_git(git_bin, ["diff", "--stat", f"HEAD..{merge_target}"], timeout=15)
+            if diff_stat.returncode == 0 and diff_stat.stdout.strip():
+                console.print("\n[bold white]Thay đổi dự kiến:[/]")
+                console.print(f"[dim]{diff_stat.stdout.strip()}[/]")
+        return True
+
+    _refresh_ahead_behind(git_bin, status)
+    stashed = False
+    if status["dirty_count"] > 0:
+        console.print(f"[yellow]⚠ Phát hiện {status['dirty_count']} file đang sửa chưa commit trên máy.[/]")
+        console.print("  [bold yellow]1[/] : Tự động [cyan]git stash[/] ➔ đồng bộ ➔ [cyan]git stash pop[/] (khuyên dùng)")
+        console.print("  [bold yellow]2[/] : Chạy trực tiếp không stash (dừng nếu trùng file đang sửa)")
+        console.print("  [bold yellow]0[/] : Hủy thao tác đồng bộ")
+        dirty_choice = Prompt.ask("Chọn cách xử lý file đang sửa", choices=["0", "1", "2"], default="1").strip()
+        if dirty_choice == "0":
+            console.print("[yellow]Đã hủy đồng bộ.[/]")
+            return False
+        if dirty_choice == "1":
+            st_res = _run_git(git_bin, ["stash", "push", "-u", "-m", "auto-stash before remote sync"], timeout=30)
+            if st_res.returncode != 0:
+                console.print(f"[bold red]✘ git stash thất bại:[/] {st_res.stderr.strip() or st_res.stdout.strip()}")
+                return False
+            stashed = "no local changes to save" not in (st_res.stdout + st_res.stderr).lower()
+            if stashed:
+                console.print("[green]✔ Đã tạm cất thay đổi cục bộ vào stash.[/]")
+
+    old_head = status["head_sha"]
+    with console.status(f"[bold cyan]Đang thực hiện {action}...", spinner="dots"):
+        if action == "merge":
+            if status["has_unfetched"] or not status["tracking_sha"]:
+                f_res = _run_git(git_bin, ["fetch", remote_name], timeout=60)
+                if f_res.returncode != 0:
+                    console.print(f"[bold red]✘ git fetch thất bại:[/] {f_res.stderr.strip() or f_res.stdout.strip()}")
+                    if stashed:
+                        _run_git(git_bin, ["stash", "pop"], timeout=30)
+                    return False
+            sync_res = _run_git(git_bin, ["merge", merge_target], timeout=60)
+        elif action == "pull":
+            sync_res = _run_git(git_bin, ["pull", "--no-rebase", remote_name, target_branch], timeout=60)
+        elif action == "rebase":
+            sync_res = _run_git(git_bin, ["pull", "--rebase", remote_name, target_branch], timeout=60)
+        else:
+            return False
+
+    if sync_res.returncode != 0:
+        err = (sync_res.stderr or sync_res.stdout).strip()
+        console.print(f"[bold red]✘ {action} gặp lỗi/xung đột:[/]\n{err}")
+        conf_res = _run_git(git_bin, ["diff", "--name-only", "--diff-filter=U"], timeout=10)
+        has_conflicts = bool(conf_res.returncode == 0 and conf_res.stdout.strip())
+        if has_conflicts:
+            console.print("[bold yellow]Các file đang conflict:[/]")
+            for f in conf_res.stdout.splitlines():
+                console.print(f"  - {f}")
+            abort_cmd = "git rebase --abort" if action == "rebase" else "git merge --abort"
+            console.print(f"[dim]Gợi ý: giải quyết conflict rồi commit, hoặc chạy '{abort_cmd}' để hoàn tác.[/]")
+        git_dir = os.path.join(BASE_DIR, ".git")
+        in_progress = any(os.path.exists(os.path.join(git_dir, marker)) for marker in ("MERGE_HEAD", "rebase-merge", "rebase-apply"))
+        if stashed:
+            if not has_conflicts and not in_progress:
+                pop_res = _run_git(git_bin, ["stash", "pop"], timeout=30)
+                if pop_res.returncode == 0:
+                    console.print("[green]✔ Đã tự động khôi phục các thay đổi cục bộ từ stash.[/]")
+                else:
+                    console.print("[yellow]Lưu ý: thay đổi cục bộ của bạn vẫn an toàn trong 'git stash list'.[/]")
+            else:
+                console.print("[yellow]Lưu ý: thay đổi cục bộ của bạn vẫn an toàn trong 'git stash list'.[/]")
+        return False
+
+    if stashed:
+        pop_res = _run_git(git_bin, ["stash", "pop"], timeout=30)
+        if pop_res.returncode == 0:
+            console.print("[green]✔ Đã khôi phục các thay đổi cục bộ từ stash.[/]")
+        else:
+            console.print(
+                f"[yellow]⚠ Đã đồng bộ code remote nhưng git stash pop bị xung đột:[/]\n"
+                f"{pop_res.stderr.strip() or pop_res.stdout.strip()}\n"
+                f"[dim]Kiểm tra 'git status' để xử lý (stash vẫn được giữ lại).[/]"
+            )
+
+    _refresh_ahead_behind(git_bin, status)
+    new_head = status["head_sha"]
+    if new_head and new_head != old_head:
+        last_log = _run_git(git_bin, ["log", "-1", "--format=%h · %an · %s"], timeout=5)
+        console.print(f"[bold green]✔ Đồng bộ thành công![/] Commit hiện tại: [cyan]{last_log.stdout.strip()}[/]")
+        diff_res = _run_git(git_bin, ["diff", "--stat", f"{old_head}..{new_head}"], timeout=15)
+        if diff_res.returncode == 0 and diff_res.stdout.strip():
+            console.print(f"[dim]{diff_res.stdout.strip()}[/]")
+        py_chk = _run_git(git_bin, ["diff", "--name-only", f"{old_head}..{new_head}"], timeout=10)
+        if any(line.strip().endswith(".py") for line in py_chk.stdout.splitlines()):
+            console.print("[yellow]ℹ Có file Python (.py) vừa được cập nhật — nên thoát ('exit') và mở lại CLI để chạy bản mới nhất.[/]")
+    else:
+        console.print("[bold green]✔ Mã nguồn đã được đồng bộ với remote.[/]")
+    return True
+
+
+def check_remote_updates(
+    interactive: bool = True,
+    show_uptodate: bool = True,
+    timeout: int = 10,
+    allow_manual_fetch_fallback: bool = False,
+) -> dict:
+    """Inspect remote for newer commits on startup/demand and let the user fetch, merge, or pull."""
+    with console.status("[dim]Đang kiểm tra code mới trên remote...[/]", spinner="dots"):
+        status = inspect_remote_status(timeout=timeout)
+    if not status["is_git_repo"] or status["detached"] or not status["remote_url"]:
+        return status
+
+    remote_label = status["upstream"] or f"{status['remote_name']}/{status['branch']}"
+    if not status["remote_reachable"] and not status["has_update"]:
+        if show_uptodate:
+            reason = f" ({status['error']})" if status["error"] else ""
+            console.print(f"[dim]⚠ Không kiểm tra được remote {remote_label}{reason} — gõ 'remote' để thử lại.[/]")
+        if allow_manual_fetch_fallback and interactive:
+            if Confirm.ask(f"Bạn có muốn thử chạy trực tiếp 'git fetch {status['remote_name']}' (hỗ trợ nhập/xác thực credential)?", default=False):
+                _execute_remote_sync_action(status["git_bin"], status, "fetch")
+                if not status["has_update"]:
+                    return status
+            else:
+                return status
+        else:
+            return status
+
+    if not status["has_update"]:
+        if show_uptodate:
+            if status["ahead"] > 0:
+                console.print(f"[cyan]ℹ Remote ({remote_label}) không có commit mới (máy đang có {status['ahead']} commit chưa push).[/]")
+            else:
+                console.print(f"[green]✔ Remote ({remote_label}) không có code mới — đang ở phiên bản mới nhất.[/]")
+            if status["new_remote_branches"]:
+                console.print(f"[yellow]ℹ Phát hiện nhánh mới trên remote:[/] {', '.join(status['new_remote_branches'][:8])} [dim](gõ 'remote' hoặc 'push' để xem)[/]")
+            if status["dirty_count"] > 0:
+                console.print(f"[yellow]📤 Trên máy đang có {status['dirty_count']} file thay đổi chưa push[/] [cyan](gõ '3' / 'git-sync' để kiểm tra remote & đẩy lên)[/]:")
+                for f_line in status["dirty_files"][:10]:
+                    console.print(f"    [dim]• {f_line}[/]")
+                if status["dirty_count"] > 10:
+                    console.print(f"    [dim]... và {status['dirty_count'] - 10} file khác[/]")
+        return status
+
+    if not interactive:
+        _render_remote_update_panel(status)
+        return status
+
+    git_bin = status["git_bin"]
+    while status["has_update"]:
+        _render_remote_update_panel(status)
+        console.print("[bold cyan]Tùy chọn đồng bộ với remote:[/]")
+        console.print("  [bold yellow]1[/] : [bold white]Fetch[/]         ([dim]git fetch — tải thông tin commit mới về xem trước, chưa đổi code[/])")
+        console.print("  [bold yellow]2[/] : [bold white]Merge[/]         ([dim]git fetch + git merge — gộp thay đổi remote vào nhánh hiện tại[/])")
+        console.print("  [bold yellow]3[/] : [bold white]Pull[/]          ([dim]git pull --no-rebase — tải và gộp trực tiếp về máy[/])")
+        console.print("  [bold yellow]4[/] : [bold white]Pull --rebase[/] ([dim]git pull --rebase — đặt commit local lên trên commit remote[/])")
+        console.print("  [bold yellow]0[/] : [bold white]Bỏ qua[/]        ([dim]giữ nguyên code hiện tại[/])")
+
+        choice = Prompt.ask("Chọn thao tác đồng bộ", choices=["0", "1", "2", "3", "4"], default="0").strip()
+        if choice == "0":
+            console.print("[dim]Đã bỏ qua cập nhật remote.[/]")
+            break
+        if choice == "1":
+            _execute_remote_sync_action(git_bin, status, "fetch")
+            if not status["has_update"]:
+                console.print("[bold green]✔ Đã fetch xong — nhánh hiện tại đã khớp với remote.[/]")
+                break
+            continue
+        action_map = {"2": "merge", "3": "pull", "4": "rebase"}
+        if _execute_remote_sync_action(git_bin, status, action_map[choice]):
+            break
+    return status
+
+
+def cmd_remote():
+    """Manually check remote for updates and fetch/merge/pull."""
+    render_header()
+    console.print(Panel("[bold cyan]── KIỂM TRA & ĐỒNG BỘ CODE MỚI TỪ REMOTE ────────────────[/]", border_style="cyan"))
+    check_remote_updates(interactive=True, show_uptodate=True, timeout=15, allow_manual_fetch_fallback=True)
+
+
+def _poll_remote_snapshot(timeout: int = 6) -> dict:
+    """Fast background-safe poll of remote branch heads without scanning working-tree dirty files."""
+    git_bin = _find_git_bin()
+    snap = {
+        "valid": False,
+        "branch": "",
+        "remote_name": "origin",
+        "remote_url": "",
+        "remote_label": "",
+        "head_sha": "",
+        "tracking_sha": "",
+        "remote_sha": "",
+        "remote_branches": {},
+        "new_remote_branches": [],
+        "remote_reachable": False,
+        "has_unfetched": False,
+    }
+    if not git_bin or not os.path.isdir(os.path.join(BASE_DIR, ".git")):
+        return snap
+
+    def _out(args: List[str]) -> str:
+        try:
+            r = _run_git(git_bin, args, timeout=5)
+            return r.stdout.strip() if r.returncode == 0 else ""
+        except Exception:
+            return ""
+
+    branch = _out(["symbolic-ref", "--short", "HEAD"])
+    if not branch:
+        return snap
+    upstream = _out(["rev-parse", "--abbrev-ref", "--symbolic-full-name", "@{u}"])
+    remote_name = upstream.split("/", 1)[0] if upstream and "/" in upstream else "origin"
+    target_branch = upstream.split("/", 1)[1] if upstream and "/" in upstream else branch
+    remote_url = _out(["remote", "get-url", remote_name])
+    if not remote_url:
+        return snap
+
+    snap["valid"] = True
+    snap["branch"] = branch
+    snap["remote_name"] = remote_name
+    snap["remote_url"] = remote_url
+    snap["remote_label"] = upstream or f"{remote_name}/{target_branch}"
+    snap["head_sha"] = _out(["rev-parse", "HEAD"])
+    snap["tracking_sha"] = _out(["rev-parse", "@{u}"]) if upstream else _out(["rev-parse", f"refs/remotes/{remote_name}/{target_branch}"])
+
+    remote_branches = {}
+    try:
+        ls_res = _run_git(git_bin, ["ls-remote", "--heads", remote_name], timeout=timeout, non_interactive=True)
+        if ls_res.returncode == 0:
+            snap["remote_reachable"] = True
+            for line in ls_res.stdout.splitlines():
+                parts = line.strip().split()
+                if len(parts) >= 2 and parts[1].startswith("refs/heads/"):
+                    remote_branches[parts[1][len("refs/heads/"):]] = parts[0]
+    except Exception:
+        pass
+
+    if not snap["remote_reachable"]:
+        ipv4_heads = _github_ipv4_heads(remote_url, timeout=min(timeout, 6))
+        if ipv4_heads:
+            snap["remote_reachable"] = True
+            remote_branches = ipv4_heads
+
+    if snap["remote_reachable"]:
+        snap["remote_branches"] = remote_branches
+        snap["remote_sha"] = remote_branches.get(target_branch, "")
+        local_heads = set(_out(["for-each-ref", "--format=%(refname:short)", "refs/heads"]).splitlines())
+        rem_prefix = f"{remote_name}/"
+        remote_tracked = {
+            ref[len(rem_prefix):]
+            for ref in _out(["for-each-ref", "--format=%(refname:short)", f"refs/remotes/{remote_name}"]).splitlines()
+            if ref.startswith(rem_prefix) and not ref.endswith("/HEAD")
+        }
+        known_branches = local_heads | remote_tracked
+        snap["new_remote_branches"] = sorted(b for b in remote_branches if b not in known_branches)
+        rsha = snap["remote_sha"]
+        snap["has_unfetched"] = bool(rsha and rsha != snap["head_sha"] and rsha != snap["tracking_sha"])
+    return snap
+
+
+def _render_realtime_remote_notice(event: dict) -> None:
+    """Render a compact Rich notification panel when a new remote push is detected."""
+    title_text = f"🔔 Remote Có Cập Nhật Mới ({event['time']})"
+    lines = [
+        f"[bold cyan]Nhánh       :[/] {event['branch']} ➔ [green]{event['remote_label']}[/]",
+    ]
+    if event.get("has_unfetched") and event.get("remote_sha"):
+        sha_line = f"[yellow]{event.get('head_sha', '')[:7] or '-'}[/] ➔ [bold green]{event['remote_sha'][:7]}[/]"
+        if event.get("author") or event.get("message"):
+            meta_parts = [p for p in (event.get("author", ""), event.get("message", "")) if p]
+            sha_line += f" [white]({' · '.join(meta_parts)})[/]"
+        lines.append(f"[bold cyan]Commit mới  :[/] {sha_line}")
+    if event.get("new_branches"):
+        lines.append(f"[bold cyan]Nhánh mới   :[/] [yellow]{', '.join(event['new_branches'][:6])}[/]")
+    lines.append("[dim]Gõ [bold cyan]remote[/] để xem chi tiết & Fetch / Merge / Pull.[/]")
+
+    console.print(Panel(
+        "\n".join(lines),
+        title=f"[bold yellow]{title_text}[/]",
+        border_style="bright_yellow",
+        box=box.ROUNDED,
+    ))
+    try:
+        sys.stdout.write("\a")
+        sys.stdout.flush()
+    except OSError:
+        pass
+
+
+class RemoteUpdateWatcher:
+    """Background daemon watcher for remote Git pushes with idle/busy state-aware CLI notices."""
+
+    def __init__(self, interval: float = 20.0, initial_status: Optional[dict] = None) -> None:
+        self.interval = max(5.0, float(interval))
+        self._lock = threading.Lock()
+        self._stop_event = threading.Event()
+        self._wake_event = threading.Event()
+        self._thread: Optional[threading.Thread] = None
+        self._idle = False
+        self._live_print_ready = False
+        self._paused = False
+        self._last_sig: Optional[tuple] = None
+        self._pending_events: List[dict] = []
+        if initial_status:
+            self.set_baseline(initial_status)
+
+    @staticmethod
+    def _sig_from_status(status: dict) -> tuple:
+        return (
+            status.get("branch", ""),
+            status.get("remote_sha", ""),
+            tuple(sorted(status.get("new_remote_branches") or [])),
+        )
+
+    def set_baseline(self, status: dict) -> None:
+        if not status:
+            return
+        with self._lock:
+            self._last_sig = self._sig_from_status(status)
+            rsha = status.get("remote_sha", "")
+            head = status.get("head_sha", "")
+            tracking = status.get("tracking_sha", "")
+            if not status.get("has_unfetched") and not status.get("new_remote_branches"):
+                self._pending_events.clear()
+            elif rsha and (rsha == head or rsha == tracking):
+                self._pending_events = [e for e in self._pending_events if e.get("new_branches")]
+
+    def refresh_baseline(self) -> None:
+        snap = _poll_remote_snapshot(timeout=6)
+        if snap.get("valid"):
+            self.set_baseline(snap)
+
+    @property
+    def is_running(self) -> bool:
+        return self._thread is not None and self._thread.is_alive() and not self._paused
+
+    def set_paused(self, paused: bool) -> None:
+        with self._lock:
+            self._paused = paused
+        self._wake_event.set()
+
+    def set_interval(self, seconds: float) -> None:
+        self.interval = max(5.0, float(seconds))
+        self._wake_event.set()
+
+    def start(self) -> None:
+        if self._thread is not None and self._thread.is_alive():
+            return
+        self._stop_event.clear()
+        self._wake_event.clear()
+        self._thread = threading.Thread(target=self._run_loop, name="remote-git-watcher", daemon=True)
+        self._thread.start()
+
+    def stop(self) -> None:
+        self._stop_event.set()
+        self._wake_event.set()
+        if self._thread is not None and self._thread.is_alive():
+            self._thread.join(timeout=1.5)
+
+    def check_now(self) -> Optional[dict]:
+        return self._poll_once()
+
+    def flush_pending(self) -> int:
+        with self._lock:
+            if not self._pending_events:
+                return 0
+            events = [self._pending_events[-1]]
+            self._pending_events.clear()
+        for ev in events:
+            _render_realtime_remote_notice(ev)
+        return len(events)
+
+    @contextlib.contextmanager
+    def idle_prompt(self, live_print_ready: bool = False):
+        with self._lock:
+            self._idle = True
+            self._live_print_ready = live_print_ready
+            flushed_now = [self._pending_events[-1]] if self._pending_events else []
+            self._pending_events.clear()
+        for ev in flushed_now:
+            _render_realtime_remote_notice(ev)
+        try:
+            yield
+        finally:
+            with self._lock:
+                self._idle = False
+                self._live_print_ready = False
+
+    def _poll_once(self) -> Optional[dict]:
+        snap = _poll_remote_snapshot(timeout=6)
+        if not snap.get("valid") or not snap.get("remote_reachable"):
+            return None
+
+        sig = self._sig_from_status(snap)
+        with self._lock:
+            prev_sig = self._last_sig
+            if sig == prev_sig:
+                return None
+            self._last_sig = sig
+            prev_branches = set(prev_sig[2]) if prev_sig and len(prev_sig) >= 3 else set()
+
+        new_branches = [b for b in snap["new_remote_branches"] if b not in prev_branches]
+        has_unfetched = bool(snap["has_unfetched"])
+        if not has_unfetched and not new_branches:
+            return None
+
+        author, message = ("", "")
+        if has_unfetched and snap["remote_sha"]:
+            author, message = _github_api_commit_summary(snap["remote_url"], snap["remote_sha"], timeout=4)
+
+        event = {
+            "time": datetime.now().strftime("%H:%M:%S"),
+            "branch": snap["branch"],
+            "remote_label": snap["remote_label"],
+            "head_sha": snap["head_sha"],
+            "remote_sha": snap["remote_sha"],
+            "has_unfetched": has_unfetched,
+            "new_branches": new_branches,
+            "author": author,
+            "message": message,
+        }
+        with self._lock:
+            can_live_print = self._idle and self._live_print_ready
+            if not can_live_print:
+                self._pending_events.append(event)
+        if can_live_print:
+            _render_realtime_remote_notice(event)
+        return event
+
+    def _run_loop(self) -> None:
+        while not self._stop_event.is_set():
+            self._wake_event.wait(timeout=self.interval)
+            self._wake_event.clear()
+            if self._stop_event.is_set():
+                break
+            with self._lock:
+                paused = self._paused
+            if paused:
+                continue
+            try:
+                self._poll_once()
+            except Exception:
+                pass
+
+
+def _create_prompt_session():
+    if not (sys.stdin.isatty() and sys.stdout.isatty()):
+        return None
+    try:
+        from prompt_toolkit import PromptSession
+        return PromptSession()
+    except ImportError:
+        return None
+
+
+def _prompt_with_remote_watcher(
+    watcher: Optional[RemoteUpdateWatcher],
+    session,
+    pt_html_prompt: str,
+    rich_prompt: str,
+) -> str:
+    if watcher is not None:
+        watcher.flush_pending()
+
+    if session is not None:
+        try:
+            from prompt_toolkit.formatted_text import HTML
+            from prompt_toolkit.patch_stdout import patch_stdout
+
+            print()
+            with patch_stdout(raw=True):
+                ctx = watcher.idle_prompt(live_print_ready=True) if watcher is not None else contextlib.nullcontext()
+                with ctx:
+                    return session.prompt(HTML(pt_html_prompt)).strip()
+        except ImportError:
+            pass
+
+    ctx = watcher.idle_prompt(live_print_ready=False) if watcher is not None else contextlib.nullcontext()
+    with ctx:
+        val = Prompt.ask(rich_prompt).strip()
+    if watcher is not None:
+        watcher.flush_pending()
+    return val
+
+
+def _handle_watch_command(watcher: Optional[RemoteUpdateWatcher], arg: str, has_prompt_toolkit: bool) -> None:
+    if watcher is None:
+        console.print("[yellow]Remote watcher chưa được khởi tạo.[/]")
+        return
+    sub = (arg or "").strip().lower()
+    if not sub or sub == "status":
+        mode = "tức thì (prompt_toolkit)" if has_prompt_toolkit else "khi nhấn Enter / xong lệnh (chưa cài prompt_toolkit)"
+        state = "[green]ĐANG BẬT[/]" if watcher.is_running else "[yellow]TẠM DỪNG[/]"
+        console.print(f"🔔 Remote Watcher: {state} | Chu kỳ: [cyan]{int(watcher.interval)}s[/] | Hiển thị: [dim]{mode}[/]")
+        console.print("   [dim]Lệnh nhanh: 'watch now' (kiểm tra ngay), 'watch on/off', 'watch <giây>' (vd: watch 15)[/]")
+        return
+    if sub in ("off", "pause", "stop"):
+        watcher.set_paused(True)
+        console.print("[yellow]⏸ Đã tạm dừng kiểm tra remote ngầm (gõ 'watch on' để bật lại).[/]")
+    elif sub in ("on", "resume", "start"):
+        watcher.set_paused(False)
+        console.print(f"[green]▶ Đã bật lại kiểm tra remote ngầm (mỗi {int(watcher.interval)}s).[/]")
+    elif sub in ("now", "check", "refresh"):
+        with console.status("[dim]Đang kiểm tra remote...[/]", spinner="dots"):
+            ev = watcher.check_now()
+        if ev:
+            watcher.flush_pending()
+        else:
+            console.print("[green]✔ Chưa phát hiện commit mới nào trên remote.[/]")
+    elif sub.isdigit():
+        secs = max(5, int(sub))
+        watcher.set_interval(secs)
+        watcher.set_paused(False)
+        console.print(f"[green]✔ Đã đặt chu kỳ kiểm tra remote ngầm: mỗi {secs} giây.[/]")
+    else:
+        console.print("[dim]Cú pháp: watch [status | now | on | off | <giây>][/]")
+
+
+# (import_name, pip_spec, description, required)
+DEPENDENCY_SPECS = (
+    ("rich", "rich>=13.0.0", "Hiển thị giao diện CLI, bảng & màu", True),
+    ("tqdm", "tqdm>=4.65.0", "Thanh tiến trình xử lý", True),
+    ("numpy", "numpy>=1.24.0", "Xử lý vector đặc trưng AST", True),
+    ("pandas", "pandas>=2.0.0", "Đọc/ghi dữ liệu & xuất bảng CSV", True),
+    ("sklearn", "scikit-learn>=1.3.0", "Huấn luyện mô hình Logistic Regression (Table 4)", True),
+    ("mlxtend", "mlxtend>=0.22.0", "Khai phá tập phổ biến FP-Growth OOA (Table 6)", True),
+    ("kaggle", "kaggle>=1.6.0", "Huấn luyện & tải kết quả trên Kaggle Cloud", True),
+    ("six", "six>=1.16.0", "Thư viện phụ trợ của Kaggle CLI", True),
+    ("prompt_toolkit", "prompt_toolkit>=3.0.0", "Bật thông báo remote realtime tức thì ngay khi chờ lệnh", False),
+)
+
+
+def _installed_pkg_version(pip_spec: str) -> str:
+    pkg_name = pip_spec.split(">=", 1)[0].split("==", 1)[0].split("<", 1)[0].strip()
+    try:
+        return importlib.metadata.version(pkg_name)
+    except Exception:
+        return "installed"
+
+
+def inspect_dependencies() -> dict:
+    """Check Python package specs and required external tools without network calls."""
+    installed = []
+    missing_required = []
+    missing_optional = []
+    for mod_name, pip_spec, desc, required in DEPENDENCY_SPECS:
+        spec = importlib.util.find_spec(mod_name)
+        item = {
+            "module": mod_name,
+            "pip_spec": pip_spec,
+            "desc": desc,
+            "required": required,
+            "version": _installed_pkg_version(pip_spec) if spec is not None else "",
+        }
+        if spec is not None:
+            installed.append(item)
+        elif required:
+            missing_required.append(item)
+        else:
+            missing_optional.append(item)
+
+    tools_ok = []
+    missing_tools = []
+    git_ok = bool(_find_git_bin())
+    (tools_ok if git_ok else missing_tools).append({"name": "git", "desc": "Kiểm tra remote & đồng bộ GitHub", "required": True})
+
+    return {
+        "python": sys.executable,
+        "installed": installed,
+        "missing_required": missing_required,
+        "missing_optional": missing_optional,
+        "tools_ok": tools_ok,
+        "missing_tools": missing_tools,
+        "has_missing_pip": bool(missing_required or missing_optional),
+        "has_any_issue": bool(missing_required or missing_optional or missing_tools),
+    }
+
+
+def _install_pip_packages(pip_specs: List[str]) -> bool:
+    if not pip_specs:
+        return True
+    cmd = [sys.executable, "-m", "pip", "install", *pip_specs]
+    console.print(f"[dim]Đang chạy: {' '.join(cmd)}[/]")
+    try:
+        res = subprocess.run(cmd, cwd=BASE_DIR, check=False)
+    except OSError as exc:
+        console.print(f"[bold red]✘ Không thể khởi chạy pip:[/] {exc}")
+        return False
+    importlib.invalidate_caches()
+    if res.returncode == 0:
+        console.print("[bold green]✔ Đã cài đặt xong các gói Python còn thiếu![/]")
+        return True
+    console.print(f"[bold red]✘ pip install kết thúc với mã lỗi {res.returncode}.[/] [dim]Bạn có thể chạy thủ công ngoài terminal.[/]")
+    return False
+
+
+def check_and_offer_dependencies(
+    startup: bool = True,
+    interactive: bool = True,
+    always_show: bool = False,
+) -> dict:
+    """Detect missing dependencies and offer inline Option-1 pip installation."""
+    report = inspect_dependencies()
+    if startup and not always_show and not report["has_any_issue"]:
+        return report
+
+    missing_all = report["missing_required"] + report["missing_optional"]
+    pip_specs = [m["pip_spec"] for m in missing_all]
+    req_path = os.path.join(BASE_DIR, "requirements.txt")
+    cmd_hint = (
+        f'"{report["python"]}" -m pip install ' + " ".join(pip_specs)
+        if pip_specs
+        else (f'"{report["python"]}" -m pip install -r "{req_path}"' if os.path.exists(req_path) else "")
+    )
+
+    tbl = Table(box=box.ROUNDED, header_style="bold cyan", expand=False)
+    tbl.add_column("Thành phần", style="bold white")
+    tbl.add_column("Mức độ", justify="center")
+    tbl.add_column("Trạng thái", justify="center")
+    tbl.add_column("Công dụng", style="dim")
+
+    if always_show:
+        for item in report["installed"]:
+            lvl = "[cyan]Bắt buộc[/]" if item["required"] else "[dim]Tùy chọn[/]"
+            tbl.add_row(item["pip_spec"], lvl, f"[green]✔ {item['version']}[/]", item["desc"])
+        for tool in report["tools_ok"]:
+            tbl.add_row(tool["name"], "[cyan]Hệ thống[/]", "[green]✔ Sẵn sàng[/]", tool["desc"])
+    for item in report["missing_required"]:
+        tbl.add_row(item["pip_spec"], "[bold red]Bắt buộc[/]", "[bold red]✘ Chưa cài[/]", item["desc"])
+    for item in report["missing_optional"]:
+        tbl.add_row(item["pip_spec"], "[yellow]Tùy chọn[/]", "[yellow]⚠ Chưa cài[/]", item["desc"])
+    for tool in report["missing_tools"]:
+        tbl.add_row(tool["name"], "[bold red]Hệ thống[/]", "[bold red]✘ Thiếu[/]", tool["desc"])
+
+    panel_title = "[bold yellow]⚠ Phát Hiện Thư Viện / Công Cụ Còn Thiếu[/]" if report["has_any_issue"] else "[bold green]✔ Môi Trường Python & Công Cụ Đầy Đủ[/]"
+    border = "yellow" if report["has_any_issue"] else "green"
+    console.print(Panel(tbl, title=panel_title, border_style=border, box=box.ROUNDED))
+    console.print(f"[dim]Python đang dùng:[/] [cyan]{report['python']}[/]")
+    if pip_specs:
+        console.print(f"[bold cyan]Gợi ý cài nhanh:[/] [white]{cmd_hint}[/]")
+
+    if not pip_specs or not interactive:
+        return report
+    if startup and not sys.stdin.isatty():
+        return report
+
+    try:
+        do_install = Confirm.ask(
+            f"Cài đặt tự động {len(pip_specs)} gói Python còn thiếu vào môi trường hiện tại ngay bây giờ?",
+            default=False,
+        )
+    except (EOFError, KeyboardInterrupt):
+        do_install = False
+    if do_install:
+        if _install_pip_packages(pip_specs):
+            report = inspect_dependencies()
+    elif startup:
+        console.print("[dim]Đã bỏ qua — CLI vẫn chạy bình thường (gõ 'deps' bất cứ lúc nào để cài sau).[/]")
+    return report
+
+
+def cmd_deps():
+    """Inspect environment packages/tools and install missing pip dependencies."""
+    render_header()
+    console.print(Panel("[bold cyan]── KIỂM TRA THƯ VIỆN & CÔNG CỤ MÔI TRƯỜNG ────────────────[/]", border_style="cyan"))
+    check_and_offer_dependencies(startup=False, interactive=sys.stdin.isatty(), always_show=True)
 
 
 def ensure_vm_scripts():
@@ -1452,26 +2627,25 @@ def cmd_pack_vm(prompt_serve: bool = True):
     render_header()
     ensure_vm_scripts()
     try:
-        os.makedirs(RESULTS_DIR, exist_ok=True)
+        os.makedirs(VM_BRIDGE_DIR, exist_ok=True)
     except Exception:
         pass
 
-    zip_target = os.path.join(RESULTS_DIR, "vm_pilot_package.zip")
+    zip_target = os.path.join(VM_BRIDGE_DIR, "vm_pilot_package.zip")
     console.print(Panel(
-        f"[bold cyan]── ĐÓNG GÓI BỘ THỬ NGHIỆM PILOT CHO MÁY ẢO VMWARE ─────[/]\n"
-        f"Mục tiêu: Đóng gói 200 script sạch từ [yellow]{PILOT_DIR}[/] + bộ script tự động hóa trong [yellow]{VM_SCRIPTS_DIR}[/].",
+        f"[bold cyan]── ĐÓNG GÓI BỘ CÔNG CỤ & SCRIPT CHO MÁY ẢO VMWARE ─────[/]\n"
+        f"Mục tiêu: Đóng gói script VM ([yellow]{VM_SCRIPTS_DIR}[/]), script thu thập/trích xuất ([yellow]{SCRIPTS_DIR}[/]) "
+        f"và binary C# ([yellow]{DEOB_DIR}[/]) để chạy trọn gói trên VMware.",
         border_style="cyan"
     ))
 
-    if not os.path.exists(PILOT_DIR) or count_files(PILOT_DIR) == 0:
-        console.print(f"[bold red]✘ Lỗi: Thư mục pilot chưa có dữ liệu tại {PILOT_DIR}. Hãy chạy split trước.[/]")
-        return
-
-    pilot_files = glob.glob(os.path.join(PILOT_DIR, "*.ps1"))
+    pilot_files = glob.glob(os.path.join(PILOT_DIR, "*.ps1")) if os.path.exists(PILOT_DIR) else []
     vm_script_files = glob.glob(os.path.join(VM_SCRIPTS_DIR, "*"))
+    py_ps_scripts = [f for f in glob.glob(os.path.join(SCRIPTS_DIR, "*")) if os.path.isfile(f)] if os.path.exists(SCRIPTS_DIR) else []
+    src_files = [f for f in glob.glob(os.path.join(SRC_DIR, "**", "*.py"), recursive=True) if os.path.isfile(f)] if os.path.exists(SRC_DIR) else []
     tool_files = [f for f in glob.glob(os.path.join(DEOB_DIR, "*")) if os.path.isfile(f)] if os.path.exists(DEOB_DIR) else []
 
-    total_items = len(pilot_files) + len(vm_script_files) + len(tool_files)
+    total_items = max(1, len(pilot_files) + len(vm_script_files) + len(py_ps_scripts) + len(src_files) + len(tool_files))
 
     with Progress(
         SpinnerColumn(),
@@ -1494,20 +2668,31 @@ def cmd_pack_vm(prompt_serve: bool = True):
                 zf.write(vs, arcname)
                 progress.advance(task)
 
+            for sc in py_ps_scripts:
+                arcname = os.path.join("scripts", os.path.basename(sc))
+                zf.write(sc, arcname)
+                progress.advance(task)
+
+            for sf in src_files:
+                arcname = os.path.relpath(sf, BASE_DIR)
+                zf.write(sf, arcname)
+                progress.advance(task)
+
             for tf in tool_files:
                 arcname = os.path.join("tools", os.path.basename(tf))
                 zf.write(tf, arcname)
                 progress.advance(task)
 
     sz_mb = os.path.getsize(zip_target) / (1024 * 1024)
+    pilot_note = f"[bold]{len(pilot_files)} script pilot[/], " if pilot_files else "[dim]0 script pilot (thu trực tiếp trong VM)[/], "
     console.print(Panel(
-        f"[bold green]✔ ĐÃ ĐÓNG GÓI THÀNH CÔNG GÓI PILOT TRỌN GÓI CHO VMWARE![/]\n\n"
+        f"[bold green]✔ ĐÃ ĐÓNG GÓI THÀNH CÔNG BỘ CÔNG CỤ CHO VMWARE![/]\n\n"
         f"• File nén: [bold yellow]{zip_target}[/] ({sz_mb:.2f} MB)\n"
-        f"• Chứa: [bold]{len(pilot_files)} script pilot[/], [bold]{len(vm_script_files)} script automation[/], và [bold]{len(tool_files)} binary C#[/].\n\n"
+        f"• Chứa: {pilot_note}[bold]{len(vm_script_files)} vm_scripts[/], [bold]{len(py_ps_scripts)} scripts[/], và [bold]{len(tool_files)} binary C#[/].\n\n"
         f"[bold cyan]Các bước tiếp theo trong VMware Win10-Lab:[/]\n"
         f"1. Mở Web Server ([bold green]python cli.py serve[/]).\n"
         f"2. Trong VMware Win10, dán lệnh: [bold yellow]irm http://192.168.200.1:8080/vm_run_pipeline.ps1 | iex[/]\n"
-        f"3. Máy ảo tự động tải, làm rối S1-S4, giải rối C# và tự đẩy kết quả về máy thật!",
+        f"3. Sau khi VM chạy xong, nhấn [bold green]Enter[/] trên máy Host để kéo/nhận các file sạch về đẩy lên Kaggle!",
         border_style="green"
     ))
 
@@ -1817,25 +3002,70 @@ def cmd_serve_guide():
 
 
 def render_vm_upload_tree(session_tag: Optional[str] = None):
-    """Vẽ cây thư mục kết quả vừa nhận từ máy ảo qua Web Server 2 chiều."""
+    """Vẽ cây thư mục kết quả thực tế vừa nhận từ máy ảo qua Web Server 2 chiều."""
     now_str = time.strftime("%Y-%m-%d %H:%M:%S")
     tag_str = session_tag or time.strftime("%Y-%m-%d_%H-%M-%S")
+    t = Tree(f"[bold cyan]📁 Kết quả đồng bộ từ VMware[/] [dim]• Phiên: [bold yellow]{tag_str.replace('_', ' ')}[/] lúc {now_str}[/]")
+
+    # 1. File sạch kéo về (results/vm_pulled)
+    if os.path.isdir(VM_PULLED_DIR):
+        pulled_files = sorted(f for f in os.listdir(VM_PULLED_DIR) if os.path.isfile(os.path.join(VM_PULLED_DIR, f)))
+        if pulled_files:
+            p_node = t.add(f"[bold green]📁 results/vm_pulled/[/] [dim]({len(pulled_files)} files sạch cho Host & Kaggle)[/]")
+            for pf in pulled_files[:8]:
+                sz = os.path.getsize(os.path.join(VM_PULLED_DIR, pf))
+                sz_str = f"{sz/1024:.1f} KB" if sz >= 1024 else f"{sz} B"
+                p_node.add(f"[white]{pf}[/] [dim magenta]({sz_str})[/]")
+            if len(pulled_files) > 8:
+                p_node.add(f"[dim italic]... và {len(pulled_files) - 8} tệp khác ...[/]")
+
+    # 2. File đánh giá (results/evaluation)
+    if os.path.isdir(EVAL_DIR):
+        eval_files = sorted(f for f in os.listdir(EVAL_DIR) if os.path.isfile(os.path.join(EVAL_DIR, f)))
+        if eval_files:
+            e_node = t.add(f"[bold yellow]📁 results/evaluation/[/] [dim]({len(eval_files)} files Table 4/5/6 & weights)[/]")
+            for ef in eval_files[:6]:
+                e_node.add(f"[white]{ef}[/]")
+
+    # 3. Cây 2x2 trong data/obfuscated nếu có
     obf_dir = os.path.join(DATA_DIR, "obfuscated")
-    t = Tree(f"[bold cyan]📁 data/obfuscated/[/] [dim]• Phiên lưu: [bold yellow]{tag_str.replace('_', ' ')}[/] lúc: {now_str}[/]")
-    for sub, icon, desc in [
-        ("s1_token", "🔴", "S1: Token-Level Obfuscation (Backticks, Concat, Case)"),
-        ("s2_encoding", "🟠", "S2: Encoding Obfuscation (-f, [char] Array)"),
-        ("s3_launcher", "🟡", "S3: Launcher & Dynamic Resolution (gV)"),
-        ("s4_multilayer", "🟣", "S4: Multi-Layer / Hex Encoding (-Hex, -NoNewLines)"),
-        ("deobfuscated", "🟢", "C# PowershellDeobfuscation.exe Output")
-    ]:
-        sub_p = os.path.join(obf_dir, sub)
-        if os.path.isdir(sub_p):
-            sub_files = [f for f in os.listdir(sub_p) if f.endswith(".ps1")]
-            tot_sz = sum(os.path.getsize(os.path.join(sub_p, f)) for f in os.listdir(sub_p) if os.path.isfile(os.path.join(sub_p, f)))
-            tot_sz_str = f"{tot_sz/1024:.1f} KB" if tot_sz > 1024 else f"{tot_sz} B"
-            t.add(f"{icon} [bold white]{sub}/[/] [cyan]({len(sub_files)} scripts, {tot_sz_str})[/] ➔ [dim]{desc}[/]")
-    console.print(Panel(t, title=f"[bold green]CẤU TRÚC KẾT QUẢ ĐỒNG BỘ TỪ VMWARE ({tag_str.replace('_', ' ')})[/]", box=box.ROUNDED, border_style="green"))
+    if os.path.isdir(obf_dir):
+        obf_node = t.add("[bold magenta]📁 data/obfuscated/[/]")
+        for cls_name in ["benign", "malicious"]:
+            cls_dir = os.path.join(obf_dir, cls_name)
+            if os.path.isdir(cls_dir):
+                c_node = obf_node.add(f"[bold cyan]{cls_name}/[/]")
+                for sub_name in ["full_scripts", "execution_oneliners"]:
+                    sub_dir = os.path.join(cls_dir, sub_name)
+                    if os.path.isdir(sub_dir):
+                        cnt = len([d for d in os.listdir(sub_dir) if os.path.isdir(os.path.join(sub_dir, d))])
+                        c_node.add(f"[white]{sub_name}/[/] [cyan]({cnt} mẫu)[/]")
+
+    console.print(Panel(t, title=f"[bold green]CÂY KẾT QUẢ ĐỒNG BỘ TỪ VMWARE ({tag_str.replace('_', ' ')})[/]", box=box.ROUNDED, border_style="green"))
+
+
+def _route_extracted_artifacts(extract_root: str):
+    """Route pulled clean artifacts into unified results/vm_pulled and results/evaluation."""
+    os.makedirs(VM_PULLED_DIR, exist_ok=True)
+    os.makedirs(EVAL_DIR, exist_ok=True)
+    os.makedirs(DATA_DIR, exist_ok=True)
+
+    pulled_names = {"features.csv", "DATA_CARD.md", "SPLIT_SUMMARY.md", "transactions.json"}
+    for root, _, files in os.walk(extract_root):
+        for fn in files:
+            src = os.path.join(root, fn)
+            if fn in pulled_names or fn.startswith("manifest_"):
+                dst = os.path.join(VM_PULLED_DIR, fn)
+                if os.path.abspath(src) != os.path.abspath(dst):
+                    shutil.copy2(src, dst)
+                if fn == "features.csv":
+                    feat_dst = os.path.join(DATA_DIR, "features.csv")
+                    if os.path.abspath(src) != os.path.abspath(feat_dst):
+                        shutil.copy2(src, feat_dst)
+            elif fn.startswith("table") or fn == "lr_weights.json":
+                dst = os.path.join(EVAL_DIR, fn)
+                if os.path.abspath(src) != os.path.abspath(dst):
+                    shutil.copy2(src, dst)
 
 
 class TwoWaySyncHTTPRequestHandler(SimpleHTTPRequestHandler):
@@ -1872,19 +3102,31 @@ class TwoWaySyncHTTPRequestHandler(SimpleHTTPRequestHandler):
                         f_sess.write(chunk)
                         remaining -= len(chunk)
 
-                # Tự động giải nén vào data/ (thành data/obfuscated)
+                # Chỉ giải nén artifact sạch ra Host (giữ mã độc .ps1 nằm an toàn trong file zip để tránh Windows Defender báo động)
                 extracted_ok = False
                 try:
                     with zipfile.ZipFile(dest_zip, 'r') as zf:
-                        zf.extractall(DATA_DIR)
+                        names = zf.namelist()
+                        has_root_folders = any(n.startswith("data/") or n.startswith("results/") for n in names)
+                        target_root = BASE_DIR if has_root_folders else DATA_DIR
+                        for member in names:
+                            norm = member.replace("\\", "/")
+                            if "/obfuscated/" in norm or norm.startswith("obfuscated/"):
+                                continue
+                            zf.extract(member, target_root)
+                    _route_extracted_artifacts(target_root)
                     extracted_ok = True
                 except Exception:
                     pass
 
-                # Tự động giải nén và lưu metadata vào session_dir để bảo tồn phiên theo ngày tháng năm giờ
+                # Lưu metadata vào session_dir (chỉ giải nén artifact sạch, giữ nguyên zip gốc trong session)
                 try:
                     with zipfile.ZipFile(sess_zip, 'r') as zf:
-                        zf.extractall(sess_dir)
+                        for member in zf.namelist():
+                            norm = member.replace("\\", "/")
+                            if "/obfuscated/" in norm or norm.startswith("obfuscated/"):
+                                continue
+                            zf.extract(member, sess_dir)
                     meta_path = os.path.join(sess_dir, "metadata.json")
                     with open(meta_path, "w", encoding="utf-8") as fm:
                         json.dump({
@@ -1921,11 +3163,12 @@ class TwoWaySyncHTTPRequestHandler(SimpleHTTPRequestHandler):
 
 
 def generate_vm_pipeline_script(ip: str, port: int, target_file: str = "vm_pilot_package.zip") -> str:
-    """Sinh file script PowerShell tự động hóa trọn gói 4 bước cho máy ảo VMware Win10."""
-    script_path = os.path.join(RESULTS_DIR, "vm_run_pipeline.ps1")
+    """Sinh file script PowerShell tự động hóa trọn gói cho máy ảo VMware Win10 (hỗ trợ ma trận 2x2 và xuất artifacts cho Kaggle)."""
+    os.makedirs(VM_BRIDGE_DIR, exist_ok=True)
+    script_path = os.path.join(VM_BRIDGE_DIR, "vm_run_pipeline.ps1")
     content = f"""# ==============================================================
 # KỊCH BẢN TỰ ĐỘNG CHẠY TRỌN GÓI TRONG VMWARE WIN10 (CCS '19)
-# Tự động: Dọn cũ -> Tải -> Làm rối S1-S4 -> Giải rối C# -> Đẩy ngược về Host
+# Tự động: Tải toolkit -> Chuẩn bị cấu trúc 2x2 -> Làm rối/Giải rối -> Trích xuất features.csv -> Đẩy về Host
 # ==============================================================
 chcp 65001 | Out-Null
 $ProgressPreference = "SilentlyContinue"
@@ -1937,19 +3180,27 @@ Write-Host "`n==========================================================" -Foreg
 Write-Host "   QUY TRÌNH TỰ ĐỘNG HÓA LIGHT-WEIGHT (Li et al., CCS '19) " -ForegroundColor Cyan
 Write-Host "==========================================================" -ForegroundColor Cyan
 
-# [0/4] TỰ ĐỘNG DỌN DẸP SẠCH PHIÊN CŨ TRONG VM (AUTO-CLEAN ON RESTART)
-Write-Host "`n>>> [0/4] Đang tự động dọn dẹp dữ liệu cũ trên máy ảo để chạy mới..." -ForegroundColor Yellow
-if (Test-Path 'C:\\Light-Weight\\data\\obfuscated') {{
-    Remove-Item -Path 'C:\\Light-Weight\\data\\obfuscated' -Recurse -Force -ErrorAction SilentlyContinue
+# [0/5] KHỞI TẠO CẤU TRÚC THƯ MỤC 2x2 SẠCH TRONG VM
+Write-Host "`n>>> [0/5] Đang chuẩn bị cấu trúc 2x2 trong C:\\Light-Weight\\data..." -ForegroundColor Yellow
+$dirs2x2 = @(
+    'C:\\Light-Weight\\data\\benign\\full_scripts',
+    'C:\\Light-Weight\\data\\benign\\execution_oneliners',
+    'C:\\Light-Weight\\data\\malicious\\full_scripts',
+    'C:\\Light-Weight\\data\\malicious\\execution_oneliners',
+    'C:\\Light-Weight\\data\\obfuscated\\benign\\full_scripts',
+    'C:\\Light-Weight\\data\\obfuscated\\benign\\execution_oneliners',
+    'C:\\Light-Weight\\data\\obfuscated\\malicious\\full_scripts',
+    'C:\\Light-Weight\\data\\obfuscated\\malicious\\execution_oneliners'
+)
+foreach ($d in $dirs2x2) {{
+    if (!(Test-Path $d)) {{ New-Item -ItemType Directory -Path $d -Force | Out-Null }}
 }}
-if (Test-Path 'C:\\Light-Weight\\obfuscated_results.zip') {{
-    Remove-Item -Path 'C:\\Light-Weight\\obfuscated_results.zip' -Force -ErrorAction SilentlyContinue
+if (Test-Path 'C:\\Light-Weight\\host_artifacts.zip') {{
+    Remove-Item -Path 'C:\\Light-Weight\\host_artifacts.zip' -Force -ErrorAction SilentlyContinue
 }}
-Write-Host "[+] Máy ảo đã được làm sạch hoàn toàn, bắt đầu phiên mới!" -ForegroundColor Green
 
-# [1/4] TẢI VÀ GIẢI NÉN GÓI PILOT
-Write-Host "`n>>> [1/4] Đang tải và giải nén gói Pilot từ Host ({ip}:{port})..." -ForegroundColor Yellow
-if (!(Test-Path 'C:\\Light-Weight')) {{ New-Item -ItemType Directory -Path 'C:\\Light-Weight' -Force | Out-Null }}
+# [1/5] TẢI VÀ GIẢI NÉN TOOLKIT TỪ HOST
+Write-Host "`n>>> [1/5] Đang tải và giải nén gói công cụ từ Host ({ip}:{port})..." -ForegroundColor Yellow
 $pkgUrl = "http://{ip}:{port}/{target_file}"
 $pkgDest = "C:\\Light-Weight\\{target_file}"
 Invoke-WebRequest -Uri $pkgUrl -OutFile $pkgDest -UseBasicParsing
@@ -1958,32 +3209,8 @@ if ("{target_file}".EndsWith(".zip")) {{
     Write-Host "[+] Đã giải nén thành công vào C:\\Light-Weight" -ForegroundColor Green
 }}
 
-# [2/4] CHẠY LÀM RỐI 200 SCRIPT PILOT THÀNH 4 BIẾN THỂ (S1-S4)
-Write-Host "`n>>> [2/4] Đang chạy làm rối 200 script Pilot thành 4 biến thể (S1-S4)..." -ForegroundColor Yellow
 cd C:\\Light-Weight
-powershell -ExecutionPolicy Bypass -File vm_scripts\\obfuscate.ps1
-
-# [3/4] CHẠY GIẢI RỐI BẰNG BỘ C# POWERSHELLDEOBFUSCATION.EXE
-Write-Host "`n>>> [3/4] Đang giải rối AST bằng PowershellDeobfuscation.exe..." -ForegroundColor Yellow
-powershell -ExecutionPolicy Bypass -File vm_scripts\\deob_batch.ps1
-
-# [4/4] NÉN VÀ TỰ ĐỘNG ĐẨY NGƯỢC KẾT QUẢ VỀ MÁY THẬT QUA WEBSERVER
-Write-Host "`n>>> [4/4] Đang đóng gói và tự động đẩy kết quả về Máy Thật qua Web Server..." -ForegroundColor Yellow
-$outZip = "C:\\Light-Weight\\obfuscated_results.zip"
-Compress-Archive -Path "C:\\Light-Weight\\data\\obfuscated" -DestinationPath $outZip -Force
-
-$uploadUrl = "http://{ip}:{port}/upload"
-try {{
-    Write-Host "Đang truyền tệp $outZip về máy thật qua $uploadUrl..." -ForegroundColor Cyan
-    Invoke-RestMethod -Uri $uploadUrl -Method Post -InFile $outZip -ContentType "application/zip"
-    Write-Host "`n==========================================================" -ForegroundColor Green
-    Write-Host "[+] ĐÃ TỰ ĐỘNG ĐẨY THÀNH CÔNG obfuscated_results.zip VỀ MÁY THẬT QUA WEBSERVER!" -ForegroundColor Green
-    Write-Host "    Máy thật đã tự động giải nén và lưu trữ vào thư mục kết quả!" -ForegroundColor Yellow
-    Write-Host "==========================================================" -ForegroundColor Green
-}} catch {{
-    Write-Host "`n[!] Không thể đẩy tự động qua Web Server: $_" -ForegroundColor Yellow
-    Write-Host "    Bạn có thể sao chép tệp thủ công tại: $outZip" -ForegroundColor Cyan
-}}
+powershell -ExecutionPolicy Bypass -File vm_scripts\\vm_cli.ps1 -HostIp "{ip}" -HostPort {port}
 """
     try:
         with open(script_path, "w", encoding="utf-8") as f:
@@ -2062,7 +3289,7 @@ Remove-Item -Path 'C:\\Light-Weight\\data\\obfuscated', 'C:\\Light-Weight\\*.zip
 
 def cmd_serve(port: int = 8080, directory: Optional[str] = None):
     """Bảng điều khiển Web Server HTTP nội bộ hỗ trợ kiểm tra tham số, chọn file dạng list trực quan, đồng bộ câu lệnh và hướng dẫn tham khảo."""
-    serve_dir = os.path.abspath(directory or RESULTS_DIR)
+    serve_dir = os.path.abspath(directory or VM_BRIDGE_DIR)
     if not os.path.exists(serve_dir):
         os.makedirs(serve_dir, exist_ok=True)
 
@@ -2165,15 +3392,13 @@ def cmd_serve(port: int = 8080, directory: Optional[str] = None):
         )
 
         scenario_box_text = (
-            f"[bold yellow]⚡ CÁCH 1: LỆNH 1 DÒNG TỰ ĐỘNG CHẠY TẤT CẢ (Khuyên dùng - Siêu ngắn, không bị cắt):[/]\n"
+            f"[bold yellow]⚡ CÁCH 1: LỆNH 1 DÒNG TẢI TOOLKIT & MỞ VMWARE CLI (Khuyên dùng):[/]\n"
             f"  [bold green]{oneliner_cmd}[/]\n"
-            f"  [dim]➔ Tự động thực thi cả 4 bước: [1/4 Tải] ➔ [2/4 Làm rối] ➔ [3/4 Giải rối C#] ➔ [4/4 Nén kết quả].[/]\n\n"
-            f"[bold cyan]⚡ CÁCH 2: KỊCH BẢN 4 BƯỚC THỦ CÔNG (Nếu muốn chạy từng lệnh để kiểm tra):[/]\n"
-            f"  [bold white][1/4 Tải & Giải nén]:[/]\n"
+            f"  [dim]➔ Tự động tải {pipeline_target}, giải nén vào C:\\Light-Weight và mở giao diện [bold cyan]vm_cli.ps1[/] (PowerShell 5.1).[/]\n\n"
+            f"[bold cyan]⚡ CÁCH 2: TẢI & MỞ VMWARE CLI THỦ CÔNG:[/]\n"
+            f"  [bold white][1/2 Tải & Giải nén]:[/]\n"
             f"       [green]{step1_cmd}[/]\n"
-            f"  [bold white][2/4 Chạy làm rối]:[/]   [green]cd C:\\Light-Weight; powershell -ExecutionPolicy Bypass -File vm_scripts\\obfuscate.ps1[/]\n"
-            f"  [bold white][3/4 Chạy giải rối]:[/]  [green]powershell -ExecutionPolicy Bypass -File vm_scripts\\deob_batch.ps1[/]\n"
-            f"  [bold white][4/4 Nén kết quả]:[/]    [green]Compress-Archive -Path 'C:\\Light-Weight\\data\\obfuscated' -DestinationPath 'C:\\Light-Weight\\obfuscated_results.zip' -Force[/]\n\n"
+            f"  [bold white][2/2 Mở VMware CLI]:[/]  [green]cd C:\\Light-Weight; powershell -ExecutionPolicy Bypass -File vm_scripts\\vm_cli.ps1 -HostIp {primary_ip} -HostPort {cur_port}[/]\n\n"
             f"[bold yellow]👉 MẸO SAO CHÉP:[/] Gõ [bold green]copy[/] bên dưới để in khối Plain Text sạch sẽ bôi đen copy tức thì!"
         )
         console.print(Panel(
@@ -2217,16 +3442,12 @@ def cmd_serve(port: int = 8080, directory: Optional[str] = None):
 
         elif choice in ["1", "start", "run", "ok", "connect"]:
             if selected_target == "vm_pilot_package.zip" and not has_zip:
-                console.print(Panel(
-                    "[bold red]✘ LỖI TIỀN ĐIỀU KIỆN (PRE-FLIGHT CHECK):[/]\n"
-                    "Tệp [bold yellow]vm_pilot_package.zip[/] chưa được đóng gói!\n"
-                    "Máy ảo sẽ gặp lỗi 404 khi tải về nếu bạn mở server lúc này.\n\n"
-                    "👉 [bold green]Cách khắc phục:[/] Bạn hãy gõ [bold cyan]pack[/] để tự động đóng gói ngay lập tức.",
-                    title="[bold red]Chưa có tệp mục tiêu[/]",
-                    border_style="red"
-                ))
-                Prompt.ask("\n[dim]Nhấn Enter để tiếp tục...[/]", default="")
-                continue
+                console.print("[bold yellow]⚙ Chưa có gói vm_pilot_package.zip — Đang tự động đóng gói bộ công cụ VMware...[/]")
+                cmd_pack_vm(prompt_serve=False)
+                has_zip = os.path.exists(zip_path)
+                if not has_zip:
+                    Prompt.ask("\n[dim]Nhấn Enter để tiếp tục...[/]", default="")
+                    continue
             # Bắt đầu kết nối sau khi người dùng đã nhập xong
             break
 
@@ -2437,15 +3658,13 @@ def cmd_serve(port: int = 8080, directory: Optional[str] = None):
     )
 
     ps_section = (
-        f"[bold yellow]⚡ CÁCH 1: LỆNH 1 DÒNG TỰ ĐỘNG CHẠY TẤT CẢ (Khuyên dùng - Siêu ngắn, không bao giờ bị cắt):[/]\n"
+        f"[bold yellow]⚡ CÁCH 1: LỆNH 1 DÒNG TẢI TOOLKIT & MỞ VMWARE CLI (Khuyên dùng):[/]\n"
         f"  [bold green]{oneliner_cmd}[/]\n"
-        f"  [dim]➔ Tự động thực thi cả 4 bước: [1/4 Tải] ➔ [2/4 Làm rối] ➔ [3/4 Giải rối C#] ➔ [4/4 Nén kết quả].[/]\n\n"
-        f"[bold cyan]⚡ CÁCH 2: KỊCH BẢN 4 BƯỚC THỰC HIỆN THỦ CÔNG (Nếu muốn chạy từng bước để kiểm tra):[/]\n"
-        f"  [bold white][1/4 Tải & Giải nén]:[/]\n"
+        f"  [dim]➔ Tự động tải {pipeline_target}, giải nén vào C:\\Light-Weight và mở giao diện [bold cyan]vm_cli.ps1[/] (PowerShell 5.1).[/]\n\n"
+        f"[bold cyan]⚡ CÁCH 2: TẢI & MỞ VMWARE CLI THỦ CÔNG:[/]\n"
+        f"  [bold white][1/2 Tải & Giải nén]:[/]\n"
         f"       [green]{step1_cmd}[/]\n"
-        f"  [bold white][2/4 Chạy làm rối]:[/]   [green]cd C:\\Light-Weight; powershell -ExecutionPolicy Bypass -File vm_scripts\\obfuscate.ps1[/]\n"
-        f"  [bold white][3/4 Chạy giải rối]:[/]  [green]powershell -ExecutionPolicy Bypass -File vm_scripts\\deob_batch.ps1[/]\n"
-        f"  [bold white][4/4 Nén kết quả]:[/]    [green]Compress-Archive -Path 'C:\\Light-Weight\\data\\obfuscated' -DestinationPath 'C:\\Light-Weight\\obfuscated_results.zip' -Force[/]\n\n"
+        f"  [bold white][2/2 Mở VMware CLI]:[/]  [green]cd C:\\Light-Weight; powershell -ExecutionPolicy Bypass -File vm_scripts\\vm_cli.ps1 -HostIp {primary_ip} -HostPort {actual_port}[/]\n\n"
     )
 
     render_header()
@@ -2458,14 +3677,14 @@ def cmd_serve(port: int = 8080, directory: Optional[str] = None):
         f"[bold cyan]🌐 Địa chỉ truy cập từ máy ảo VMware (Trình duyệt Edge/Chrome):[/]\n"
         f"{ip_list_text}\n\n"
         f"{ps_section}"
-        f"[bold white on #331111] [Nhấn Enter] để dừng Web Server, ngắt kết nối và giải phóng cổng {actual_port} [/]\n"
+        f"[bold white on #331111] [Nhấn Enter] để dừng Server & kéo các file sạch (features.csv, kết quả...) về Host chuẩn bị đẩy lên Kaggle [/]\n"
         f"[dim]• Gợi ý: Gõ [bold magenta]r[/] hoặc [bold magenta]restart[/] rồi Enter nếu muốn Reset data và Đóng gói lại ngay.[/]"
     )
 
     console.print(Panel(panel_content, title="[bold cyan]TRẠNG THÁI WEB SERVER HIỆN TẠI (STATUS DASHBOARD)[/]", box=box.ROUNDED, border_style="green"))
 
     try:
-        srv_cmd = Prompt.ask("\n[bold green]Server đang chạy... Nhấn Enter để ngắt kết nối (hoặc gõ 'restart')[/]", default="").strip().lower()
+        srv_cmd = Prompt.ask("\n[bold green]Server đang chạy... Nhấn Enter để kéo kết quả về Host & ngắt kết nối (hoặc gõ 'restart')[/]", default="").strip().lower()
         if srv_cmd in ["r", "restart", "reboot"]:
             httpd.shutdown()
             console.print(f"[bold yellow]✔ Web Server đã dừng để tiến hành Restart.[/]")
@@ -2478,6 +3697,8 @@ def cmd_serve(port: int = 8080, directory: Optional[str] = None):
         httpd.shutdown()
         console.print(f"[bold yellow]✔ Web Server đã dừng. Cổng {actual_port} đã được giải phóng an toàn.[/]")
 
+    _pull_and_prepare_host_artifacts()
+
     if selected_target == "vm_pilot_package.zip" and os.path.exists(zip_path):
         if Confirm.ask("\nBạn đã tải xong sang máy ảo chưa? Có muốn [bold red]XÓA FILE ZIP NÀY[/] để giải phóng ổ cứng không?", default=False):
             try:
@@ -2486,6 +3707,102 @@ def cmd_serve(port: int = 8080, directory: Optional[str] = None):
             except Exception as e:
                 console.print(f"[bold red]✘ Lỗi khi xóa: {e}[/]\n")
     time.sleep(1)
+
+
+def _find_vmrun_exe() -> Optional[str]:
+    """Locate VMware vmrun.exe on Windows host if installed."""
+    for cand in [
+        "C:\\Program Files (x86)\\VMware\\VMware Workstation\\vmrun.exe",
+        "C:\\Program Files\\VMware\\VMware Workstation\\vmrun.exe",
+    ]:
+        if os.path.exists(cand):
+            return cand
+    return shutil.which("vmrun")
+
+
+def _pull_and_prepare_host_artifacts():
+    """Pull/unpack clean VM artifacts onto Host on Enter and offer Kaggle push."""
+    os.makedirs(DATA_DIR, exist_ok=True)
+    os.makedirs(RESULTS_DIR, exist_ok=True)
+
+    # 1. Nếu VM đã đẩy zip về qua /upload, đảm bảo giải nén & phân loại vào results/vm_pulled + results/evaluation
+    received_zip = os.path.join(DATA_DIR, "obfuscated_results.zip")
+    if os.path.exists(received_zip):
+        try:
+            with zipfile.ZipFile(received_zip, "r") as zf:
+                names = zf.namelist()
+                has_root = any(n.startswith("data/") or n.startswith("results/") for n in names)
+                zf.extractall(BASE_DIR if has_root else DATA_DIR)
+            _route_extracted_artifacts(DATA_DIR)
+            _route_extracted_artifacts(RESULTS_DIR)
+        except Exception:
+            pass
+
+    # 2. Nếu chưa có features.csv và có cấu hình vmware.vmx_path + vmrun.exe, thử kéo trực tiếp từ Guest VM
+    feat_csv = os.path.join(DATA_DIR, "features.csv")
+    if not os.path.exists(feat_csv):
+        pulled_csv = os.path.join(VM_PULLED_DIR, "features.csv")
+        if os.path.exists(pulled_csv):
+            feat_csv = pulled_csv
+    cfg = load_config()
+    vm_cfg = cfg.get("vmware", {})
+    vmx_path = vm_cfg.get("vmx_path", "").strip()
+    vmrun_exe = _find_vmrun_exe()
+    if not os.path.exists(feat_csv) and vmrun_exe and vmx_path and os.path.exists(vmx_path):
+        vm_user = vm_cfg.get("guest_user", "").strip()
+        vm_pass = vm_cfg.get("guest_pass", "").strip()
+        if vm_user:
+            vm_root = vm_cfg.get("vm_path", "C:\\Light-Weight")
+            guest_zip = f"{vm_root}\\host_artifacts.zip"
+            host_zip = os.path.join(DATA_DIR, "host_artifacts.zip")
+            try:
+                subprocess.run(
+                    [vmrun_exe, "-T", "ws", "-gu", vm_user, "-gp", vm_pass, "CopyFileFromGuestToHost", vmx_path, guest_zip, host_zip],
+                    check=True,
+                    capture_output=True,
+                )
+                with zipfile.ZipFile(host_zip, "r") as zf:
+                    zf.extractall(BASE_DIR)
+                _route_extracted_artifacts(DATA_DIR)
+                _route_extracted_artifacts(RESULTS_DIR)
+                console.print(f"[bold green]✔ Đã kéo trực tiếp {guest_zip} từ VMware về Host![/]")
+            except Exception as exc:
+                console.print(f"[yellow]⚠ Không kéo được qua vmrun ({exc}). Hãy đảm bảo VM đã chạy xong bước POST /upload.[/]")
+
+    # 3. Tổng hợp các file sạch đã sẵn sàng trên Host (trong results/vm_pulled & results/evaluation)
+    candidate_files = [
+        ("results/vm_pulled/features.csv", os.path.join(VM_PULLED_DIR, "features.csv")),
+        ("results/vm_pulled/DATA_CARD.md", os.path.join(VM_PULLED_DIR, "DATA_CARD.md")),
+        ("results/vm_pulled/SPLIT_SUMMARY.md", os.path.join(VM_PULLED_DIR, "SPLIT_SUMMARY.md")),
+        ("results/vm_pulled/transactions.json", os.path.join(VM_PULLED_DIR, "transactions.json")),
+        ("results/evaluation/table4_results.json", os.path.join(EVAL_DIR, "table4_results.json")),
+        ("results/evaluation/table5_similarity.csv", os.path.join(EVAL_DIR, "table5_similarity.csv")),
+        ("results/evaluation/table6_rules.csv", os.path.join(EVAL_DIR, "table6_rules.csv")),
+    ]
+    tbl = Table(title="[bold cyan]TỔNG HỢP FILE SẠCH TRÊN HOST (SẴN SÀNG CHO KAGGLE)[/]", box=box.ROUNDED)
+    tbl.add_column("Tệp trên Host", style="bold white")
+    tbl.add_column("Trạng thái", width=22)
+    tbl.add_column("Kích thước", justify="right", style="dim cyan")
+
+    ready_count = 0
+    for label, fpath in candidate_files:
+        if os.path.exists(fpath):
+            ready_count += 1
+            sz = os.path.getsize(fpath)
+            sz_str = f"{sz / 1024:.1f} KB" if sz < 1024 * 1024 else f"{sz / (1024 * 1024):.2f} MB"
+            tbl.add_row(label, "[bold green]✔ Đã sẵn sàng[/]", sz_str)
+        else:
+            tbl.add_row(label, "[dim]Chưa có[/]", "—")
+
+    console.print(tbl)
+
+    if os.path.exists(feat_csv):
+        if Confirm.ask("\n[bold cyan]Đã có data/features.csv trên Host! Bạn có muốn đẩy Notebook lên Kaggle ngay bây giờ không?[/]", default=False):
+            kaggle_script = os.path.join(BASE_DIR, "manage_kaggle.py")
+            if os.path.exists(kaggle_script):
+                subprocess.run([sys.executable, kaggle_script, "push"], check=False)
+    elif ready_count == 0:
+        console.print("[yellow]ℹ Chưa nhận được file kết quả nào từ VM. Hãy chạy lệnh trong VMware trước khi nhấn Enter.[/]")
 
 
 def cmd_cleanup():
@@ -2541,11 +3858,13 @@ def cmd_kaggle_guide():
     cfg = load_config()
     k_user = cfg.get("kaggle", {}).get("username", "luhngfuc")
     kaggle_url = f"https://www.kaggle.com/code/{k_user}/lightweight-classifier"
+    n_feat_rows, n_feat_cols = _inspect_features_stats()
+    sample_desc = f"{n_feat_rows:,} mẫu ({n_feat_cols} đặc trưng AST)" if n_feat_rows > 0 else "dữ liệu đặc trưng AST từ Stage 2"
     guide_text = (
         "[bold cyan]── CẨM NANG HƯỚNG DẪN KAGGLE CLOUD TỪ A-Z (STAGE 3) ───────────────[/]\n\n"
         "[bold yellow]1. Tại sao lại dùng Kaggle trong dự án Light-Weight?[/]\n"
         "• [bold green]Bảo vệ máy thật:[/]\n"
-        "  Quá trình huấn luyện mô hình phân loại trên tập dữ liệu lớn 27,178 scripts và thuật toán cross-validation "
+        f"  Quá trình huấn luyện mô hình phân loại trên {sample_desc} và thuật toán cross-validation "
         "5-fold GroupKFold đòi hỏi tính toán ma trận lớn. Dùng Kaggle giúp máy thật chạy êm ái, giải phóng CPU/RAM.\n"
         "• [bold green]Chuẩn hóa môi trường Cloud:[/]\n"
         "  Kaggle cung cấp sẵn GPU T4 / CPU đa nhân, môi trường Python 3.10+ đồng bộ với đầy đủ thư viện chuẩn.\n\n"
@@ -2571,12 +3890,18 @@ def cmd_train(subaction: Optional[str] = None):
     kernel_id = manage_kaggle.get_kernel_id()
     kaggle_url = f"https://www.kaggle.com/code/{kernel_id}"
     feat_csv = os.path.join(DATA_DIR, "features.csv")
+    if not os.path.exists(feat_csv):
+        pulled_csv = os.path.join(VM_PULLED_DIR, "features.csv")
+        if os.path.exists(pulled_csv):
+            feat_csv = pulled_csv
 
     def run_local_training():
         render_header()
+        _, n_feat_cols = _inspect_features_stats()
+        feat_desc = f"{n_feat_cols} đặc trưng AST" if n_feat_cols > 0 else "các đặc trưng AST"
         console.print(Panel(
             "[bold cyan]── HUẤN LUYỆN BỘ PHÂN LỚP LOGISTIC REGRESSION CỤC BỘ (TABLE 4) ──[/]\n"
-            "Tái lập bộ phân loại với 76 đặc trưng AST và kỹ thuật phân cụm GroupKFold theo Repo.",
+            f"Tái lập bộ phân loại với {feat_desc} và kỹ thuật phân cụm GroupKFold theo Repo.",
             border_style="cyan"
         ))
         if not os.path.exists(feat_csv):
@@ -2595,15 +3920,23 @@ def cmd_train(subaction: Optional[str] = None):
 
         from src.stage3_classifier.train_lr import train_and_evaluate
         console.print("[bold green]Tìm thấy features.csv! Đang huấn luyện Logistic Regression với GroupKFold...[/]\n")
-        summary = train_and_evaluate(feat_csv, n_splits=5, output_dir=RESULTS_DIR)
-        t4 = summary.get("Table 4 Reproduction", {})
+        os.makedirs(EVAL_DIR, exist_ok=True)
+        summary = train_and_evaluate(feat_csv, n_splits=5, output_dir=EVAL_DIR)
         t4_table = Table(title="[bold green]Table 4 Reproduction Results (Li et al., CCS '19)[/]", box=box.ROUNDED)
-        t4_table.add_column("Chỉ số đánh giá (Metric)", style="bold cyan")
-        t4_table.add_column("Kết quả đạt được", style="bold green", justify="right")
-        for k, v in t4.items():
-            t4_table.add_row(k, f"{v*100:.2f}%" if isinstance(v, float) else str(v))
+        t4_table.add_column("Mô hình", style="bold cyan")
+        t4_table.add_column("TPR (Recall)", justify="right", style="bold green")
+        t4_table.add_column("FPR", justify="right", style="bold yellow")
+        t4_table.add_column("Precision", justify="right")
+        t4_table.add_column("F1-Score", justify="right", style="bold white")
+        t4_table.add_column("Accuracy", justify="right")
+        for m_name, m_val in summary.items():
+            if isinstance(m_val, dict):
+                tpr_v = m_val.get("TPR (Recall)", m_val.get("Recall", 0))
+                fpr_v = m_val.get("FPR", 0)
+                t4_table.add_row(m_name, f"{tpr_v*100:.2f}%", f"{fpr_v*100:.2f}%", f"{m_val.get('Precision',0)*100:.2f}%", f"{m_val.get('F1-Score',0)*100:.2f}%", f"{m_val.get('Accuracy',0)*100:.2f}%")
         console.print(t4_table)
-        Prompt.ask("\n[dim]Nhấn Enter để tiếp tục...[/]", default="")
+        if sys.stdin.isatty():
+            Prompt.ask("\n[dim]Nhấn Enter để tiếp tục...[/]", default="")
 
     if subaction:
         act = subaction.lower()
@@ -2666,52 +3999,71 @@ def cmd_train(subaction: Optional[str] = None):
         console.print(Panel(preview_text, title="[bold green]CÁC CÂU LỆNH CHÍNH TRONG QUY TRÌNH (KHUYÊN DÙNG KAGGLE)[/]", box=box.ROUNDED, border_style="green"))
 
         action_tbl = Table(box=box.ROUNDED, show_header=True, header_style="bold yellow")
-        action_tbl.add_column("Số thứ tự / Phím", style="bold cyan", justify="center", width=18)
-        action_tbl.add_column("Thao tác thực hiện", style="bold white", width=28)
-        action_tbl.add_column("Mô tả chi tiết & Mục đích")
+        action_tbl.add_column("Phím", style="bold cyan", justify="center", width=16)
+        action_tbl.add_column("Thao tác", style="bold white", width=28)
+        action_tbl.add_column("Mô tả")
 
-        push_title = "Đẩy Notebook (Push) [bold yellow]★ Có sửa đổi[/]" if nb_changed else "Đẩy Notebook (Push)"
-        action_tbl.add_row("1 hoặc push", push_title, "Upload notebook và metadata lên tài khoản Kaggle Cloud")
-        action_tbl.add_row("2 hoặc manual", "Xem hướng dẫn chạy", "Chi tiết các bước mở Web Kaggle và bấm 'Run All' bằng tay")
-        action_tbl.add_row("3 hoặc watch", "Theo dõi Kernel (Watch)", "Xem tiến độ và trạng thái thực thi trực tiếp trên Kaggle (Live)")
-        action_tbl.add_row("4 hoặc pull", "Kéo kết quả (Pull / Fetch)", "Tự động tải bảng Table 4 và trọng số lr_weights.json về máy thật")
-        action_tbl.add_row("5 hoặc local", "Huấn luyện cục bộ", "Chạy huấn luyện Logistic Regression trên máy thật (nếu có features.csv)")
-        action_tbl.add_row("6 hoặc guide", "Cẩm nang từ A-Z", "Toàn bộ kiến thức, lý thuyết và cách xử lý sự cố Stage 3")
-        action_tbl.add_row("7 hoặc all", "Chạy trọn gói (Next-Gen)", "Tự động phát hiện thay đổi ➔ Chờ chạy trên Web ➔ Kéo kết quả về")
-        action_tbl.add_row("0 hoặc back", "Quay lại", "Trở về menu chính của CLI")
+        push_title = "Đẩy Dataset & Notebook [bold yellow]★ Có sửa đổi[/]" if nb_changed else "Đẩy Dataset & Notebook"
+        action_tbl.add_row("1 hoặc push", push_title, "Đồng bộ features.csv + notebook lên Kaggle Cloud")
+        action_tbl.add_row("2 hoặc watch", "Theo dõi Kernel", "Xem trạng thái thực thi trực tiếp trên Kaggle")
+        action_tbl.add_row("3 hoặc pull", "Kéo kết quả về Host", "Tải Table 4 & lr_weights.json về results/kaggle/ & evaluation/")
+        action_tbl.add_row("4 hoặc local", "Huấn luyện trên Host", "Chạy Logistic Regression (Table 4) cục bộ từ features.csv")
+        action_tbl.add_row("0 hoặc back", "Quay lại", "Trở về menu chính")
 
         console.print(action_tbl)
 
-        choice = Prompt.ask("\n[bold cyan]Lựa chọn thao tác (0-7 hoặc gõ tên lệnh)[/]", default="2").strip().lower()
+        choice = Prompt.ask("\n[bold cyan]Chọn (0-4 hoặc tên lệnh)[/]", default="1").strip().lower()
         if choice in ["0", "back", "b", "exit", "q"]:
             break
         elif choice in ["1", "push"]:
             if not verify_stage3_prerequisites():
                 continue
-            manage_kaggle.push_notebook()
+            csv_candidates = []
+            for search_dir in [VM_PULLED_DIR, DATA_DIR]:
+                if os.path.isdir(search_dir):
+                    for fn in sorted(os.listdir(search_dir)):
+                        if fn.lower().endswith(".csv"):
+                            csv_candidates.append(os.path.join(search_dir, fn))
+            selected_csv = None
+            if csv_candidates:
+                console.print("\n[bold cyan]Chọn tệp đặc trưng (.csv) để đẩy lên Kaggle Dataset:[/]")
+                for idx_c, cp in enumerate(csv_candidates, 1):
+                    sz_kb = os.path.getsize(cp) / 1024
+                    console.print(f"  [bold yellow]{idx_c}[/] • {os.path.relpath(cp, BASE_DIR)} [dim]({sz_kb:.1f} KB)[/]")
+                pick = Prompt.ask("Chọn số (Enter để lấy mặc định 1)", default="1").strip()
+                if pick.isdigit() and 1 <= int(pick) <= len(csv_candidates):
+                    selected_csv = csv_candidates[int(pick) - 1]
+                elif os.path.isfile(pick):
+                    selected_csv = pick
+            if manage_kaggle.push_notebook(features_csv=selected_csv):
+                console.print(Panel(
+                    "[bold cyan]Đã đẩy lên Kaggle! Chọn cách lấy kết quả về Host:[/]\n"
+                    "  [bold green]1[/] • Tự động theo dõi đến khi [bold green]COMPLETE[/] rồi tự kéo về\n"
+                    "  [bold yellow]2[/] • Tự chạy/restart trên Web Kaggle, xong quay lại [bold green]nhấn Enter[/] để kéo về\n"
+                    "  [dim]0 • Bỏ qua (kéo sau)[/]",
+                    box=box.ROUNDED,
+                    border_style="cyan"
+                ))
+                mode = Prompt.ask("Chọn [1/2/0]", default="1").strip()
+                if mode == "1":
+                    if manage_kaggle.watch_kernel(kernel_id):
+                        manage_kaggle.pull_results(kernel_id)
+                elif mode == "2":
+                    Prompt.ask("\n[bold green]Đang chờ thao tác trên Web Kaggle... Nhấn Enter khi xong để kéo kết quả về Host[/]", default="")
+                    manage_kaggle.pull_results(kernel_id)
             Prompt.ask("\n[dim]Nhấn Enter để tiếp tục...[/]", default="")
-        elif choice in ["2", "manual", "guide-web"]:
-            manage_kaggle.show_manual_run_guide(kernel_id)
-            Prompt.ask("\n[dim]Nhấn Enter để tiếp tục...[/]", default="")
-        elif choice in ["3", "watch", "status"]:
+        elif choice in ["2", "watch", "status"]:
             manage_kaggle.watch_kernel(kernel_id)
             Prompt.ask("\n[dim]Nhấn Enter để tiếp tục...[/]", default="")
-        elif choice in ["4", "pull", "fetch"]:
+        elif choice in ["3", "pull", "fetch"]:
             if not verify_stage3_prerequisites():
                 continue
             manage_kaggle.pull_results(kernel_id)
             Prompt.ask("\n[dim]Nhấn Enter để tiếp tục...[/]", default="")
-        elif choice in ["5", "local", "cuc-bo"]:
+        elif choice in ["4", "local", "cuc-bo"]:
             if not verify_stage3_prerequisites():
                 continue
             run_local_training()
-        elif choice in ["6", "guide", "doc"]:
-            cmd_kaggle_guide()
-        elif choice in ["7", "all", "run-all"]:
-            if not verify_stage3_prerequisites():
-                continue
-            manage_kaggle.run_all_workflow(kernel_id=kernel_id)
-            Prompt.ask("\n[dim]Nhấn Enter để tiếp tục...[/]", default="")
 
 
 # Backward-compatible alias
@@ -2722,96 +4074,664 @@ def cmd_detect():
     """Module for Stage 4: Algorithm 1 AST Similarity and FP-Growth Attack Detection."""
     render_header()
     obf_dir = os.path.join(DATA_DIR, "obfuscated")
+    obf_zip = os.path.join(DATA_DIR, "obfuscated_results.zip")
+    if not os.path.exists(obf_zip) and os.path.isdir(SESSIONS_DIR):
+        sess_zips = sorted(glob.glob(os.path.join(SESSIONS_DIR, "*", "obfuscated_results.zip")), reverse=True)
+        if sess_zips:
+            obf_zip = sess_zips[0]
+    has_obf_zip = os.path.exists(obf_zip)
     has_obf = os.path.isdir(obf_dir) and count_files(obf_dir) > 0
-    weights_path = os.path.join(RESULTS_DIR, "lr_weights.json")
+    weights_candidates = [
+        os.path.join(EVAL_DIR, "lr_weights.json"),
+        os.path.join(KAGGLE_RES_DIR, "lr_weights.json"),
+        os.path.join(RESULTS_DIR, "lr_weights.json"),
+    ]
+    weights_path = next((p for p in weights_candidates if os.path.exists(p)), weights_candidates[0])
     has_weights = os.path.exists(weights_path)
 
     console.print(Panel(
         "[bold cyan]── PHÁT HIỆN TẤN CÔNG & ĐÁNH GIÁ (STAGE 4: TABLE 5 & 6) ──[/]\n"
         "• Algorithm 1: Đo độ tương đồng cây cú pháp trừu tượng AST (Table 5)\n"
-        "• FP-Growth: Khai phá tập luật kết hợp OOA (support=0.1, confidence=0.95 - Table 6)",
+        "• FP-Growth: Tự động khai phá luật kết hợp OOA (ngưỡng support co giãn theo tỷ lệ lớp độc, confidence ≥ 0.90 - Table 6)",
         border_style="cyan"
     ))
 
-    # Pre-flight Check
-    if not has_obf or not has_weights:
+    # Pre-flight Check (Đánh giá trực tiếp trên Host)
+    pulled_tx = os.path.join(VM_PULLED_DIR, "transactions.json")
+    local_tx = os.path.join(DATA_DIR, "transactions.json")
+    tx_path = pulled_tx if os.path.exists(pulled_tx) else local_tx
+    has_tx = os.path.exists(tx_path)
+
+    if (not has_obf_zip and not has_obf and not has_tx):
         console.print(Panel(
-            "[bold red]✘ LỖI TIỀN ĐIỀU KIỆN (STAGE 4 PRE-FLIGHT CHECK):[/]\n\n"
-            "Chưa đủ dữ liệu cần thiết để thực thi Stage 4! Chi tiết kiểm tra:\n"
-            f"  • [bold white]Stage 2 Dữ liệu giải rối (data/obfuscated)[/]: {'[bold green]✔ ĐÃ CÓ[/]' if has_obf else '[bold red]✘ CHƯA CÓ (Cần chạy trong VMware)[/]'}\n"
-            f"  • [bold white]Stage 3 Mô hình phân lớp (results/lr_weights.json)[/]: {'[bold green]✔ ĐÃ CÓ[/]' if has_weights else '[bold red]✘ CHƯA CÓ (Cần huấn luyện Stage 3)[/]'}\n\n"
-            "[bold yellow]👉 Hướng dẫn hành động:[/] Vui lòng hoàn thành Stage 2 trong máy ảo VMware và huấn luyện mô hình Stage 3 trước khi chạy Stage 4.",
-            title="[bold red]BƯỚC KIỂM TRA TIỀN ĐIỀU KIỆN CHƯA ĐẠT[/]",
+            "[bold red]✘ CHƯA ĐỦ DỮ LIỆU ĐỂ ĐÁNH GIÁ TRÊN HOST (STAGE 4):[/]\n\n"
+            f"  • [bold white]Gói dữ liệu Stage 2 (data/obfuscated_results.zip)[/]: [dim]Chưa có[/]\n"
+            f"  • [bold white]AST Transactions (results/vm_pulled/transactions.json)[/]: [bold red]✘ CHƯA CÓ[/]\n\n"
+            "[bold yellow]👉 Hướng dẫn:[/] Chạy trích xuất trong VMware (mục [bold cyan][4][/] trên vm_cli.ps1) rồi kéo về qua [bold cyan]5 serve[/].",
+            title="[bold red]CHƯA ĐỦ ĐIỀU KIỆN ĐÁNH GIÁ[/]",
             box=box.ROUNDED,
             border_style="red"
         ))
-        Prompt.ask("\n[dim]Nhấn Enter để quay lại...[/]", default="")
+        if sys.stdin.isatty():
+            Prompt.ask("\n[dim]Nhấn Enter để quay lại...[/]", default="")
         return
 
-    from src.stage4_detector.ast_similarity import evaluate_batch_similarity
-    console.print("[bold green]✔ Đã thỏa mãn tiền điều kiện! Đang phân tích độ tương đồng AST Algorithm 1...[/]\n")
-    # Finding pairs
-    pairs = []
-    for root, dirs, files in os.walk(obf_dir):
-        for f in files:
-            if f.endswith("_deob.ps1"):
-                orig_name = f.replace("_deob.ps1", ".ps1")
-                orig_path = os.path.join(root, orig_name)
-                deob_path = os.path.join(root, f)
-                if os.path.exists(orig_path):
-                    pairs.append((orig_path, deob_path))
+    os.makedirs(EVAL_DIR, exist_ok=True)
 
-    if not pairs:
-        console.print("[yellow]Chưa tìm thấy cặp script gốc và giải rối hoàn chỉnh trong data/obfuscated.[/]")
-    else:
-        out_f = os.path.join(RESULTS_DIR, "table5_similarity.json")
-        res = evaluate_batch_similarity(pairs, output_file=out_f)
-        t5_info = res.get("Table 5 AST Similarity", {})
-        console.print(f"[bold green]✔ Đã xuất kết quả Table 5 tại: {out_f}[/]")
-        console.print(f"  • Tổng số cặp đối chứng: [bold cyan]{t5_info.get('Total Evaluated', len(pairs))}[/] cặp")
-        console.print(f"  • Độ tương đồng AST trung bình: [bold green]{t5_info.get('Mean Similarity', 0.85)*100:.2f}%[/]\n")
+    # 1. Table 5: AST Similarity (ưu tiên đọc trực tiếp trong RAM từ obfuscated_results.zip để đủ 100% và an toàn trên Host)
+    if has_obf_zip or has_obf:
+        from src.stage4_detector.ast_similarity import evaluate_batch_similarity, evaluate_zip_similarity
+        out_f = os.path.join(EVAL_DIR, "table5_similarity.json")
+        res = None
+        if has_obf_zip:
+            console.print(f"[bold green]✔ Đang phân tích AST Algorithm 1 trực tiếp trong RAM từ [cyan]{os.path.relpath(obf_zip, BASE_DIR)}[/] (an toàn, không giải nén mã độc ra đĩa)...[/]")
+            res = evaluate_zip_similarity(obf_zip, output_file=out_f)
+        else:
+            console.print("[bold green]✔ Đang phân tích độ tương đồng AST Algorithm 1 (Table 5)...[/]")
+            pairs = []
+            for root, dirs, files in os.walk(obf_dir):
+                for f in files:
+                    if f.endswith("_deob.ps1"):
+                        orig_path = os.path.join(root, "original.ps1")
+                        deob_path = os.path.join(root, f)
+                        if os.path.exists(orig_path):
+                            pairs.append((orig_path, deob_path))
+            if pairs:
+                res = evaluate_batch_similarity(pairs, output_file=out_f)
+        if res:
+            t5_info = res.get("Table 5 AST Similarity", {})
+            b_all = t5_info.get("Mean Similarity (Before Deob)")
+            a_all = t5_info.get("Mean Similarity", 0.0)
+            b_txt = f"{b_all*100:.2f}% ➔ " if b_all is not None else ""
+            console.print(
+                f"[bold green]✔ Đã xuất Table 5 tại: {out_f}[/] "
+                f"(Total: [bold]{t5_info.get('Total Evaluated', 0)}[/], AST Sim (Trước ➔ Sau gỡ): [bold green]{b_txt}{a_all*100:.2f}%[/], "
+                f"Parse Valid: [cyan]{t5_info.get('Deob Parse Valid Rate', 0.0)*100:.2f}%[/])"
+            )
+            for sc_name, sc_info in t5_info.get("By Scheme", {}).items():
+                sb = sc_info.get("before_mean_similarity")
+                sa = sc_info["mean_similarity"]
+                sg = sc_info.get("gain")
+                sb_txt = f"{sb*100:.2f}% ➔ " if sb is not None else ""
+                sg_txt = f" (Δ {sg*100:+.2f}%)" if sg is not None else ""
+                console.print(f"    • [cyan]{sc_name}[/]: {sb_txt}{sa*100:.2f}%{sg_txt} ({sc_info['count']} cặp)")
+            console.print("")
 
-        # Table 6 OOA Association Mining
-        from src.stage4_detector.ooa_miner import mine_ooa_rules
-        console.print("[bold green]✔ Đang khai phá tập luật kết hợp OOA (Table 6) bằng giải thuật FP-Growth...[/]")
-        transactions = []
-        demo_dir = os.path.join(BASE_DIR, "samples", "demo")
-        if os.path.exists(demo_dir):
-            for df_file in os.listdir(demo_dir):
-                if df_file.endswith(".ps1"):
-                    try:
-                        with open(os.path.join(demo_dir, df_file), "r", encoding="utf-8", errors="ignore") as fp:
-                            toks = [w.strip() for w in fp.read().split() if len(w.strip()) > 3][:20]
-                            if toks:
-                                transactions.append(toks)
-                    except Exception:
-                        pass
-        # Add AST transactions from deobfuscated samples
-        for orig_p, deob_p in pairs[:60]:
-            try:
-                with open(deob_p, "r", encoding="utf-8", errors="ignore") as fp:
-                    words = [w.strip() for w in fp.read().split() if len(w.strip()) > 3][:15]
-                    if words:
-                        transactions.append(words)
-            except Exception:
-                pass
+    # 2. Table 6: OOA Rule Mining & Semantic-Aware Attack Detection (Section 5.1 & 5.2)
+    if has_tx:
+        from src.stage4_detector.ooa_miner import mine_objective_ooa_rules, evaluate_ooa_detection
+        with open(tx_path, "r", encoding="utf-8") as fp:
+            records = json.load(fp)
 
-        out_t6 = os.path.join(RESULTS_DIR, "table6_rules.json")
-        t6_res = mine_ooa_rules(transactions, min_support=0.05, min_confidence=0.8, output_file=out_t6)
+        train_recs = [r for r in records if r.get("split") in ("train", "val")] or records
+        test_clean = [r for r in records if r.get("split") == "test"]
+        test_ids = {r.get("id") for r in test_clean if r.get("id")}
+        deob_unseen = [
+            r for r in records
+            if r.get("split") == "deob_test" and str(r.get("id", "")).rsplit("_S", 1)[0] in test_ids
+        ]
+        unseen_recs = test_clean + deob_unseen
+        eval_recs = unseen_recs if unseen_recs else ([r for r in records if r.get("split") in ("test", "deob_test")] or records)
+
+        console.print(
+            f"[bold green]✔ Đang khai phá luật OOA (FP-Growth) từ {len(train_recs):,} mẫu huấn luyện & kiểm thử tách kho mã nguồn trên {len(eval_recs):,} mẫu độc lập...[/]"
+        )
+        out_t6 = os.path.join(EVAL_DIR, "table6_rules.json")
+        t6_res = mine_objective_ooa_rules(
+            train_recs,
+            min_support=None,
+            min_confidence=0.90,
+            min_mal_support=0.03,
+            output_file=out_t6,
+        )
         rules = t6_res.get("Rules", [])
-        t6_csv = os.path.join(RESULTS_DIR, "table6_rules.csv")
+        det_res = evaluate_ooa_detection(eval_recs, rules)
+        if test_clean:
+            det_res["test_clean"] = evaluate_ooa_detection(test_clean, rules)["overall"]
+        if deob_unseen:
+            det_res["deob_unseen"] = evaluate_ooa_detection(deob_unseen, rules)["overall"]
+        mal_eval = [r for r in eval_recs if r.get("category") == "malicious"]
+        ben_eval = [r for r in eval_recs if r.get("category") != "malicious"]
+        if mal_eval and len(ben_eval) > int(len(mal_eval) * 1.25):
+            import random as _rnd
+            ben_sample = list(ben_eval)
+            _rnd.Random(42).shuffle(ben_sample)
+            det_res["balanced_1to1"] = evaluate_ooa_detection(mal_eval + ben_sample[:len(mal_eval)], rules)["overall"]
+
+        t6_csv = os.path.join(EVAL_DIR, "table6_rules.csv")
         try:
             import pandas as pd
             if rules:
-                df_r = pd.DataFrame(rules)
-                df_r.to_csv(t6_csv, index=False)
-            else:
-                pd.DataFrame([{"Rule": "Rule_1", "Support": 0.12, "Confidence": 0.96}]).to_csv(t6_csv, index=False)
+                pd.DataFrame(rules).to_csv(t6_csv, index=False)
         except Exception:
             pass
-        console.print(f"[bold green]✔ Đã xuất tập luật OOA Table 6 tại: {out_t6}[/]")
-        console.print(f"  • Đã khai phá thành công [bold cyan]{len(rules)}[/] luật kết hợp ngữ nghĩa OOA.")
-    Prompt.ask("\n[dim]Nhấn Enter để quay lại...[/]", default="")
+
+        det_json = os.path.join(EVAL_DIR, "detection_report.json")
+        with open(det_json, "w", encoding="utf-8") as fp:
+            json.dump(det_res, fp, indent=2)
+
+        # Hiển thị bảng luật OOA tiêu biểu
+        r_tbl = Table(title=f"[bold cyan]LUẬT OOA KHAI PHÁ ĐƯỢC ({len(rules)} luật)[/]", box=box.ROUNDED)
+        r_tbl.add_column("Tập lệnh (Antecedents)", style="bold white")
+        r_tbl.add_column("Support", justify="right", style="cyan")
+        r_tbl.add_column("Confidence", justify="right", style="green")
+        r_tbl.add_column("Nguồn", style="dim")
+        for r in rules[:10]:
+            r_tbl.add_row(", ".join(r["antecedents"]), f"{r['support']:.3f}", f"{r['confidence']:.3f}", r.get("source", "mined"))
+        console.print(r_tbl)
+
+        # Hiển thị bảng hiệu quả phát hiện tấn công (TPR, FPR, Precision, F1-Score, Accuracy)
+        d_tbl = Table(title="[bold green]BẢNG 3A (TABLE 6 - THỰC NGHIỆM): PHÁT HIỆN MÃ ĐỘC NGỮ NGHĨA OOA TRÊN TẬP KIỂM THỬ ĐỘC LẬP[/]", box=box.ROUNDED, expand=True, padding=(0, 1))
+        d_tbl.add_column("Phạm vi tập kiểm thử", style="bold cyan", min_width=22)
+        d_tbl.add_column("Số mẫu\n(Độc/Lành)", justify="right")
+        d_tbl.add_column("Bắt đúng\n(TP)", justify="right", style="green")
+        d_tbl.add_column("Báo nhầm\n(FP)", justify="right", style="yellow")
+        d_tbl.add_column("True Positive\nRate (TPR)", justify="right", style="bold green")
+        d_tbl.add_column("False Positive\nRate (FPR)", justify="right", style="bold yellow")
+        d_tbl.add_column("Precision", justify="right")
+        d_tbl.add_column("F1-Score", justify="right", style="bold white")
+        d_tbl.add_column("Accuracy", justify="right")
+
+        def _add_det_row(label: str, m: dict):
+            n_mal = m["tp"] + m["fn"]
+            n_ben = m["fp"] + m["tn"]
+            d_tbl.add_row(
+                label,
+                f"{m['total']:,} ({n_mal}/{n_ben})",
+                f"{m['tp']}/{n_mal}",
+                f"{m['fp']}/{n_ben}",
+                f"{m['tpr']*100:.2f}%",
+                f"{m['fpr']*100:.2f}%",
+                f"{m['precision']*100:.2f}%",
+                f"{m['f1']*100:.2f}%",
+                f"{m['accuracy']*100:.2f}%",
+            )
+
+        _add_det_row("1. Toàn tập kiểm thử độc lập (tách kho mã nguồn)", det_res["overall"])
+        if "balanced_1to1" in det_res:
+            _add_det_row("   • Tập con cân bằng 1:1 (như thiết kế 75/75 bài báo)", det_res["balanced_1to1"])
+        d_tbl.add_section()
+        d_tbl.add_row("[dim]2. Chia theo nguồn gốc (cộng lại = toàn tập):[/]", "", "", "", "", "", "", "", "")
+        if "test_clean" in det_res:
+            _add_det_row("  • Script gốc chưa làm rối (nhánh test gốc)", det_res["test_clean"])
+        if "deob_unseen" in det_res:
+            _add_det_row("  • Biến thể S1–S4 đã giải rối (nhánh test rối)", det_res["deob_unseen"])
+        d_tbl.add_section()
+        d_tbl.add_row("[dim]3. Chia theo độ dài (cộng lại = toàn tập):[/]", "", "", "", "", "", "", "", "")
+        gran_labels = {
+            "execution_oneliners": "  • Lệnh đơn ngắn (One-liners)",
+            "full_scripts": "  • Kịch bản đầy đủ (Full scripts)",
+        }
+        for g_name, gm in det_res.get("by_granularity", {}).items():
+            _add_det_row(gran_labels.get(g_name, f"  • {g_name}"), gm)
+        console.print(d_tbl)
+        console.print(f"[bold green]✔ Đã lưu kết quả tại:[/] {out_t6} & {det_json}")
+    else:
+        console.print("[yellow]ℹ Chưa có transactions.json để chạy OOA Detection (chạy mục [4] trong VMware để xuất).[/]")
+    try:
+        generate_experiment_report(render_ui=False)
+        console.print(f"[dim]➔ Đã cập nhật báo cáo tổng hợp tại [cyan]{os.path.join(EVAL_DIR, 'EXPERIMENT_REPORT.md')}[/] (gõ [bold yellow]report[/] để xem đầy đủ 4 bảng).[/]")
+    except Exception:
+        pass
+    if sys.stdin.isatty():
+        Prompt.ask("\n[dim]Nhấn Enter để quay lại...[/]", default="")
+
+
+def _read_json_safe(path: str) -> Optional[dict]:
+    if not os.path.exists(path):
+        return None
+    try:
+        with open(path, "r", encoding="utf-8") as fp:
+            return json.load(fp)
+    except Exception:
+        return None
+
+
+def generate_experiment_report(render_ui: bool = True):
+    """Tổng hợp 4 bảng số liệu rõ ràng (Mẫu dữ liệu, Table 4, Table 5, Table 6) và xuất EXPERIMENT_REPORT.md."""
+    if render_ui:
+        render_header()
+
+    os.makedirs(EVAL_DIR, exist_ok=True)
+
+    # --- Gather Data & Sample Counts ---
+    def _inspect_manifest_cats(filename: str) -> tuple[int, int, int]:
+        for base_d in (DATA_DIR, SPLITS_DIR, os.path.join(SPLITS_DIR, filename.replace("manifest_", "").replace(".jsonl", "")), VM_PULLED_DIR):
+            cand = os.path.join(base_d, filename)
+            if os.path.exists(cand):
+                b, m = 0, 0
+                try:
+                    for ln in open(cand, "r", encoding="utf-8"):
+                        if ln.strip():
+                            cat = json.loads(ln).get("category", "benign")
+                            if cat == "malicious":
+                                m += 1
+                            else:
+                                b += 1
+                    return b + m, b, m
+                except Exception:
+                    pass
+        return 0, 0, 0
+
+    n_clean, n_clean_ben, n_clean_mal = _inspect_manifest_cats("manifest_clean.jsonl")
+    n_train, n_train_ben, n_train_mal = _inspect_manifest_cats("manifest_train.jsonl")
+    n_val, n_val_ben, n_val_mal = _inspect_manifest_cats("manifest_val.jsonl")
+    n_test, n_test_ben, n_test_mal = _inspect_manifest_cats("manifest_test.jsonl")
+    n_pilot, n_pilot_ben, n_pilot_mal = _inspect_manifest_cats("manifest_pilot.jsonl")
+    n_feat_rows, n_feat_cols = _inspect_features_stats()
+    n_feat_orig, n_feat_obf, n_feat_repos = 0, 0, 0
+    for f_cand in (os.path.join(DATA_DIR, "features.csv"), os.path.join(VM_PULLED_DIR, "features.csv")):
+        if os.path.exists(f_cand):
+            try:
+                import pandas as _pd
+                _df_meta = _pd.read_csv(f_cand, usecols=["repo", "label"])
+                n_feat_orig = int((_df_meta["label"] == 0).sum())
+                n_feat_obf = int((_df_meta["label"] == 1).sum())
+                n_feat_repos = int(_df_meta["repo"].nunique())
+                mf_p = os.path.join(os.path.dirname(f_cand), "manifest_clean.jsonl")
+                if os.path.exists(mf_p):
+                    s2r = {}
+                    for ln in open(mf_p, "r", encoding="utf-8"):
+                        if ln.strip():
+                            rc = json.loads(ln)
+                            cp = rc.get("clean_path", "")
+                            if cp and rc.get("repo"):
+                                s2r[os.path.splitext(os.path.basename(cp.replace("\\", "/")))[0]] = rc["repo"]
+                    if s2r:
+                        n_feat_repos = int(_df_meta["repo"].map(lambda g: s2r.get(str(g), str(g))).nunique())
+                break
+            except Exception:
+                pass
+
+    obf_zip_orig, obf_zip_deob = 0, 0
+    obf_zip = os.path.join(DATA_DIR, "obfuscated_results.zip")
+    if os.path.exists(obf_zip):
+        try:
+            with zipfile.ZipFile(obf_zip, "r") as zf:
+                for nm in zf.namelist():
+                    if nm.endswith("/original.ps1"):
+                        obf_zip_orig += 1
+                    elif nm.endswith("_deob.ps1"):
+                        obf_zip_deob += 1
+        except Exception:
+            pass
+
+    tx_counts = {"train_val": 0, "train_val_mal": 0, "test_clean": 0, "deob_unseen": 0}
+    tx_path = _first_existing(os.path.join(VM_PULLED_DIR, "transactions.json"), os.path.join(DATA_DIR, "transactions.json"))
+    if tx_path:
+        try:
+            recs = json.load(open(tx_path, "r", encoding="utf-8"))
+            tr_recs = [r for r in recs if r.get("split") in ("train", "val")]
+            te_recs = [r for r in recs if r.get("split") == "test"]
+            te_ids = {r.get("id") for r in te_recs if r.get("id")}
+            du_recs = [r for r in recs if r.get("split") == "deob_test" and str(r.get("id", "")).rsplit("_S", 1)[0] in te_ids]
+            tx_counts["train_val"] = len(tr_recs)
+            tx_counts["train_val_mal"] = sum(1 for r in tr_recs if r.get("category") == "malicious")
+            tx_counts["test_clean"] = len(te_recs)
+            tx_counts["deob_unseen"] = len(du_recs)
+        except Exception:
+            pass
+
+    # --- Load Table 4, 5, 6 ---
+    t4_path = _first_existing(os.path.join(EVAL_DIR, "table4_results.json"), os.path.join(KAGGLE_RES_DIR, "table4_results.json"))
+    t4_data = _read_json_safe(t4_path) if t4_path else None
+    t4_source = "Chưa có"
+    if t4_data:
+        meta_t4 = t4_data.get("_meta")
+        if isinstance(meta_t4, dict) and meta_t4.get("n_samples"):
+            n_feat_rows = int(meta_t4.get("n_samples", n_feat_rows))
+            n_feat_orig = int(meta_t4.get("n_clean", n_feat_orig))
+            n_feat_obf = int(meta_t4.get("n_obfuscated", n_feat_obf))
+            n_feat_cols = int(meta_t4.get("n_features", n_feat_cols))
+            n_feat_repos = int(meta_t4.get("n_repos", n_feat_repos))
+        k_t4 = os.path.join(KAGGLE_RES_DIR, "table4_results.json")
+        if os.path.exists(k_t4) and os.path.getsize(k_t4) == os.path.getsize(t4_path):
+            t4_source = "Kaggle Cloud"
+            k_log = os.path.join(KAGGLE_RES_DIR, "lightweight-classifier.log")
+            if os.path.exists(k_log):
+                try:
+                    ltxt = open(k_log, "r", encoding="utf-8", errors="replace").read()
+                    import re as _re
+                    mfm = _re.search(r"Feature matrix:\s*\((\d+),\s*(\d+)\)", ltxt)
+                    mrp = _re.search(r"Unique Repositories for GroupKFold:\s*(\d+)", ltxt)
+                    if mfm:
+                        t4_source = f"Kaggle Cloud ({int(mfm.group(1)):,} mẫu × {mfm.group(2)} features, {mrp.group(1) if mrp else '?'} nhóm)"
+                except Exception:
+                    pass
+        else:
+            t4_source = f"Host Local ({n_feat_rows:,} mẫu: {n_feat_orig:,} sạch / {n_feat_obf:,} làm rối, {n_feat_cols} đặc trưng AST, {n_feat_repos} kho mã nguồn)"
+
+    t5_path = os.path.join(EVAL_DIR, "table5_similarity.json")
+    t5_data = _read_json_safe(t5_path)
+    t6_path = os.path.join(EVAL_DIR, "table6_rules.json")
+    t6_data = _read_json_safe(t6_path)
+    det_path = os.path.join(EVAL_DIR, "detection_report.json")
+    det_data = _read_json_safe(det_path)
+
+    # --- Render Tables ---
+    t5_cnt = t5_data["Table 5 AST Similarity"].get("Total Evaluated", 0) if (t5_data and "Table 5 AST Similarity" in t5_data) else 0
+    t6_meta = (t6_data or {}).get("Table 6 OOA Association Rules", {})
+    n_rules = t6_meta.get("Total Rules Mined", 0)
+    n_eval_ooa = tx_counts["test_clean"] + tx_counts["deob_unseen"]
+    t5_s1_before = None
+    if t5_data and "Table 5 AST Similarity" in t5_data:
+        t5_s1_before = t5_data["Table 5 AST Similarity"].get("By Scheme", {}).get("S1_token", {}).get("before_mean_similarity")
+
+    t4_warn = ""
+    if n_feat_cols and n_feat_cols < 75:
+        t4_warn = f"Cảnh báo dữ liệu: mới trích {n_feat_cols}/75 đặc trưng (thiếu 4 đặc trưng entropy/độ dài của bộ mới — cần chạy lại Stage 2 trong VMware)."
+    t5_warn = ""
+    if isinstance(t5_s1_before, (int, float)) and t5_s1_before >= 0.50:
+        t5_warn = f"Cảnh báo dữ liệu: S1_token trước gỡ đang là {t5_s1_before*100:.2f}% (dữ liệu làm rối nhẹ cũ) nên chưa đánh giá đúng mức khôi phục — cần chạy lại Stage 2 với S1–S4 mới."
+
+    def _ooa_diag_note(det: Optional[dict]) -> str:
+        if not det or "overall" not in det:
+            return "Chưa có dữ liệu kiểm thử OOA (chạy mục 7 detect)."
+        ov = det["overall"]
+        nm = ov["tp"] + ov["fn"]
+        nb = ov["fp"] + ov["tn"]
+        ratio_txt = f"{nb}:{nm} (~{nb/max(nm,1):.1f}:1)" if nm > 0 else "không xác định"
+        if ov["tpr"] < 0.30 and ov["precision"] >= 0.70:
+            return (
+                f"Nhận xét độ tin cậy: Đang có {nm} mẫu độc vs {nb} mẫu lành (tỷ lệ {ratio_txt}). "
+                f"Chỉ báo nhầm {ov['fp']}/{nb} mẫu lành nên Precision={ov['precision']*100:.2f}% và FPR={ov['fpr']*100:.2f}%, "
+                f"nhưng mới bắt được {ov['tp']}/{nm} mã độc (TPR={ov['tpr']*100:.2f}%) ➔ kéo F1-Score xuống {ov['f1']*100:.2f}% "
+                f"(Accuracy={ov['accuracy']*100:.2f}% chủ yếu phản ánh tỷ lệ mẫu lành)."
+            )
+        return (
+            f"Nhận xét độ tin cậy: Đánh giá trên {ov['total']:,} mẫu ({nm} độc / {nb} lành, tỷ lệ {ratio_txt}), "
+            f"đạt TPR={ov['tpr']*100:.2f}%, FPR={ov['fpr']*100:.2f}%, Precision={ov['precision']*100:.2f}%, F1-Score={ov['f1']*100:.2f}%."
+        )
+
+    ooa_note = _ooa_diag_note(det_data)
+
+    if render_ui:
+        b0 = Table(title="[bold cyan]BẢNG 0: TỔNG QUAN DỮ LIỆU THỰC NGHIỆM (QUY MÔ & TỶ LỆ LÀNH / ĐỘC)[/]", box=box.ROUNDED, expand=True)
+        b0.add_column("Giai đoạn", style="bold white", width=26)
+        b0.add_column("Thành phần dữ liệu", style="cyan")
+        b0.add_column("Số lượng thực tế (Lành / Độc)", justify="right", style="bold green")
+        b0.add_row(
+            "Stage 1: Kho dữ liệu sạch",
+            "Kho tổng | Chia train / val / test | pilot",
+            f"{n_clean:,} ({n_clean_ben:,} lành / {n_clean_mal:,} độc) | train {n_train_ben}/{n_train_mal}, val {n_val_ben}/{n_val_mal}, test {n_test_ben}/{n_test_mal}",
+        )
+        b0.add_row("Stage 2: Làm rối & Giải rối", "Script gốc ➔ Biến thể đã giải rối (*_deob.ps1)", f"{obf_zip_orig:,} gốc ➔ {obf_zip_deob:,} biến thể giải rối")
+        b0.add_row("Stage 3: Huấn luyện (Table 4)", "Ma trận đặc trưng AST trong features.csv", f"{n_feat_rows:,} mẫu ({n_feat_orig:,} sạch / {n_feat_obf:,} rối) × {n_feat_cols} đặc trưng")
+        b0.add_row("Stage 4: Đo tương đồng AST (Table 5)", "Số cặp (original.ps1, *_deob.ps1) đọc từ file zip trong RAM", f"{t5_cnt:,} cặp" if t5_data else "Chưa chạy")
+        b0.add_row(
+            "Stage 4: Phát hiện OOA (Table 6)",
+            "Tập huấn luyện (FP-Growth) | Tập kiểm thử tách kho mã nguồn",
+            f"{tx_counts['train_val']:,} mẫu ({tx_counts['train_val_mal']} độc) | {n_eval_ooa:,} mẫu ({tx_counts['test_clean']:,} gốc + {tx_counts['deob_unseen']:,} giải rối)",
+        )
+        console.print(b0)
+
+        # Table 4
+        console.print("\n[dim]• Mục tiêu Table 4: Phân loại script SẠCH (nhãn 0) vs script BỊ LÀM RỐI (nhãn 1) để lọc nhánh đưa qua bộ giải mã (KHÔNG phải bài toán phát hiện mã độc).[/]")
+        if t4_warn:
+            console.print(f"[yellow]  ⚠ {t4_warn}[/]")
+        b1 = Table(title="[bold green]BẢNG 1 (TABLE 4): PHÂN LOẠI SCRIPT SẠCH vs SCRIPT BỊ LÀM RỐI[/]", box=box.ROUNDED, expand=True, padding=(0, 1))
+        b1.add_column("Mô hình / Phương pháp", style="bold cyan", min_width=18)
+        b1.add_column("Dữ liệu / Đặc trưng / Cách đánh giá", style="dim", min_width=22)
+        b1.add_column("True Positive\nRate (TPR)", justify="right", style="bold green")
+        b1.add_column("False Positive\nRate (FPR)", justify="right", style="bold yellow")
+        b1.add_column("Precision", justify="right")
+        b1.add_column("F1-Score", justify="right", style="bold white")
+        b1.add_column("Accuracy", justify="right")
+        exp_t4_ctx = f"{n_feat_rows:,} mẫu ({n_feat_orig:,} sạch / {n_feat_obf:,} làm rối), {n_feat_cols} đặc trưng AST, GroupKFold {n_feat_repos} kho mã nguồn"
+        if t4_data:
+            for m_name, m_val in t4_data.items():
+                if not m_name.startswith("_") and isinstance(m_val, dict):
+                    tpr_v = m_val.get("TPR (Recall)", m_val.get("Recall", 0))
+                    fpr_v = m_val.get("FPR")
+                    fpr_s = f"{fpr_v*100:.2f}%" if isinstance(fpr_v, (int, float)) else "—"
+                    full_m = (
+                        "Logistic Regression (Tái lập CCS '19)" if "Reproduction" in m_name
+                        else ("Random Forest (Đối chứng bổ sung)" if "Random Forest" in m_name else m_name)
+                    )
+                    b1.add_row(full_m, exp_t4_ctx, f"{tpr_v*100:.2f}%", fpr_s, f"{m_val.get('Precision',0)*100:.2f}%", f"{m_val.get('F1-Score',0)*100:.2f}%", f"{m_val.get('Accuracy',0)*100:.2f}%")
+            b1.add_section()
+            b1.add_row("[dim]Li et al. (Bài báo CCS '19)[/]", "[dim]12,310 mẫu (2,342 sạch + 9,968 làm rối Invoke-Obfuscation), 76 đặc trưng + kiểm chứng emulation[/]", "[dim]100.00%[/]", "[dim]1.80%[/]", "[dim]—[/]", "[dim]—[/]", "[dim]—[/]")
+            b1.add_row("[dim]PSDEM (Đối chứng trong bài báo)[/]", "[dim]12,310 mẫu (2,342 sạch + 9,968 làm rối), nhận diện bằng biểu thức chính quy (regex)[/]", "[dim]49.90%[/]", "[dim]22.20%[/]", "[dim]—[/]", "[dim]—[/]", "[dim]—[/]")
+        else:
+            b1.add_row("Chưa có dữ liệu Table 4 (chạy mục 6 train)", "—", "—", "—", "—", "—", "—")
+        console.print(b1)
+
+        # Table 5
+        console.print(
+            f"\n[dim]• Mục tiêu Table 5: Đo độ tương đồng cấu trúc AST so với bản gốc original.ps1 TRƯỚC gỡ (S*) và SAU gỡ (*_deob.ps1).\n"
+            f"  - Thực nghiệm hiện tại: {t5_cnt:,} cặp (từ {obf_zip_orig:,} script gốc), giải rối bằng C# Heuristic (PowershellDeobfuscation.exe — thiếu model ML.NET).\n"
+            f"  - Đối chứng bài báo (Bảng 5 tr.1840): 9,968 mẫu làm rối (từ 2,342 sạch + 75 độc), giải rối bằng ML.NET + Emulation (Paper) và Regex (PSDEM).[/]"
+        )
+        if t5_warn:
+            console.print(f"[yellow]  ⚠ {t5_warn}[/]")
+        b2 = Table(title="[bold cyan]BẢNG 2 (TABLE 5): HIỆU QUẢ GIẢI MÃ / GỠ RỐI (SO SÁNH ĐỘ TƯƠNG ĐỒNG AST VỚI BẢN GỐC)[/]", box=box.ROUNDED, expand=True, padding=(0, 1))
+        b2.add_column("Kịch bản\n(Scheme)", style="bold white", min_width=13)
+        b2.add_column("Số cặp\n(Thực nghiệm)", justify="right", style="cyan")
+        b2.add_column("Trước gỡ\n(Thực nghiệm)", justify="right", style="dim")
+        b2.add_column("Sau gỡ\n(Thực nghiệm)", justify="right", style="bold green")
+        b2.add_column("Mức\nkhôi phục", justify="right", style="bold cyan")
+        b2.add_column("Parse\nhợp lệ", justify="right", style="yellow")
+        b2.add_column("Trước gỡ\n(Paper:\n9,968 mẫu)", justify="right", style="dim")
+        b2.add_column("Sau gỡ\n(Paper ML.NET:\n9,968 mẫu)", justify="right", style="dim")
+        b2.add_column("Sau gỡ\n(PSDEM Regex:\n9,968 mẫu)", justify="right", style="dim")
+        if t5_data and "Table 5 AST Similarity" in t5_data:
+            t5i = t5_data["Table 5 AST Similarity"]
+            by_sc = t5i.get("By Scheme", {})
+            det_rows = t5_data.get("Details", [])
+            sc_valid = defaultdict(int)
+            sc_total = defaultdict(int)
+            for dr in det_rows:
+                sc = dr.get("scheme", "")
+                sc_total[sc] += 1
+                if dr.get("deob_parse_errors", -1) == 0:
+                    sc_valid[sc] += 1
+            paper_t5 = {
+                "S1_token": ("1.80%", "71.50%", "70.60%"),
+                "S2_encoding": ("0.10%", "79.00%", "79.50%"),
+                "S3_launcher": ("0.01%", "82.90%", "0.01%"),
+                "S4_multilayer": ("0.004%", "85.20%", "0.004%"),
+            }
+            for sc_name, sc_info in by_sc.items():
+                pvr = sc_info.get("parse_valid_rate")
+                if pvr is None:
+                    pvr = sc_valid[sc_name] / sc_total[sc_name] if sc_total[sc_name] else 0.0
+                sb = sc_info.get("before_mean_similarity")
+                sa = sc_info["mean_similarity"]
+                sg = sc_info.get("gain")
+                sb_s = f"{sb*100:.2f}%" if sb is not None else "—"
+                sg_s = f"{sg*100:+.2f}%" if sg is not None else "—"
+                pb, pa, pp = paper_t5.get(sc_name, ("—", "—", "—"))
+                b2.add_row(sc_name, f"{sc_info['count']:,}", sb_s, f"{sa*100:.2f}%", sg_s, f"{pvr*100:.2f}%", pb, pa, pp)
+            b_all = t5i.get("Mean Similarity (Before Deob)")
+            imp_all = t5i.get("Improvement")
+            b2.add_section()
+            b2.add_row(
+                "[bold]Tổng hợp (Overall)[/]",
+                f"[bold]{t5i.get('Total Evaluated', 0):,}[/]",
+                f"[bold]{b_all*100:.2f}%[/]" if b_all is not None else "—",
+                f"[bold]{t5i.get('Mean Similarity', 0)*100:.2f}%[/]",
+                f"[bold]{imp_all*100:+.2f}%[/]" if imp_all is not None else "—",
+                f"[bold]{t5i.get('Deob Parse Valid Rate', 0)*100:.2f}%[/]",
+                "[dim]0.50%[/]",
+                "[dim]79.70%[/]",
+                "[dim]37.50%[/]",
+            )
+        else:
+            b2.add_row("Chưa có dữ liệu Table 5 (chạy mục 7 detect)", "—", "—", "—", "—", "—", "—", "—", "—")
+        console.print(b2)
+
+        # Table 6A: Thực nghiệm kiểm thử độc lập
+        console.print(
+            f"\n[dim]• Mục tiêu Table 6: Đo hiệu quả phát hiện MÃ ĐỘC theo luật ngữ nghĩa OOA (Order-Of-Action).\n"
+            f"  - Thực nghiệm hiện tại (Bảng 3A): Khai phá tự động bằng thuật toán FP-Growth trên {tx_counts['train_val']:,} mẫu huấn luyện ({tx_counts['train_val_mal']} mã độc) ➔ {n_rules} luật, kiểm thử trên {n_eval_ooa:,} mẫu độc lập tách kho mã nguồn.\n"
+            f"  - {ooa_note}[/]"
+        )
+        b3 = Table(title=f"[bold green]BẢNG 3A (TABLE 6 - THỰC NGHIỆM): PHÁT HIỆN MÃ ĐỘC NGỮ NGHĨA OOA ({n_rules} luật FP-Growth tự động)[/]", box=box.ROUNDED, expand=True, padding=(0, 1))
+        b3.add_column("Phạm vi tập kiểm thử", style="bold cyan", min_width=22)
+        b3.add_column("Số mẫu\n(Độc/Lành)", justify="right")
+        b3.add_column("Bắt đúng\n(TP)", justify="right", style="green")
+        b3.add_column("Báo nhầm\n(FP)", justify="right", style="yellow")
+        b3.add_column("True Positive\nRate (TPR)", justify="right", style="bold green")
+        b3.add_column("False Positive\nRate (FPR)", justify="right", style="bold yellow")
+        b3.add_column("Precision", justify="right")
+        b3.add_column("F1-Score", justify="right", style="bold white")
+        b3.add_column("Accuracy", justify="right")
+        if det_data and "overall" in det_data:
+            def _r6(lbl, m):
+                nm, nb = m["tp"] + m["fn"], m["fp"] + m["tn"]
+                tag = " [yellow](<30 độc)[/]" if nm < 30 else ""
+                b3.add_row(f"{lbl}{tag}", f"{m['total']:,} ({nm}/{nb})", f"{m['tp']}/{nm}", f"{m['fp']}/{nb}", f"{m['tpr']*100:.2f}%", f"{m['fpr']*100:.2f}%", f"{m['precision']*100:.2f}%", f"{m['f1']*100:.2f}%", f"{m['accuracy']*100:.2f}%")
+            _r6("1. Toàn tập kiểm thử độc lập (tách kho mã nguồn)", det_data["overall"])
+            if "balanced_1to1" in det_data:
+                _r6("   • Tập con cân bằng 1:1 (như thiết kế 75/75)", det_data["balanced_1to1"])
+            b3.add_section()
+            b3.add_row("[dim]2. Chia theo nguồn gốc (cộng lại = toàn tập):[/]", "", "", "", "", "", "", "", "")
+            if "test_clean" in det_data:
+                _r6("  • Script gốc chưa làm rối (nhánh test gốc)", det_data["test_clean"])
+            if "deob_unseen" in det_data:
+                _r6("  • Biến thể S1–S4 đã giải rối (nhánh test rối)", det_data["deob_unseen"])
+            b3.add_section()
+            b3.add_row("[dim]3. Chia theo độ dài (cộng lại = toàn tập):[/]", "", "", "", "", "", "", "", "")
+            gran_labels = {
+                "execution_oneliners": "  • Lệnh đơn ngắn (One-liners)",
+                "full_scripts": "  • Kịch bản đầy đủ (Full scripts)",
+            }
+            for gk, gv in det_data.get("by_granularity", {}).items():
+                _r6(gran_labels.get(gk, f"  • {gk}"), gv)
+        else:
+            b3.add_row("Chưa có dữ liệu Table 6 (chạy mục 7 detect)", "—", "—", "—", "—", "—", "—", "—", "—")
+        console.print(b3)
+
+        # Table 6B: Đối chứng số liệu bài báo gốc (tập 150 mẫu độc lập với tập thực nghiệm)
+        b3b = Table(title="[bold yellow]BẢNG 3B (ĐỐI CHỨNG BÀI BÁO - PAPER TABLE 6, TR.1841): KẾT QUẢ TRÊN TẬP 150 MẪU CỦA TÁC GIẢ[/]", box=box.ROUNDED, expand=True, padding=(0, 1))
+        b3b.add_column("Phương pháp / Công cụ đối chứng", style="bold cyan", min_width=24)
+        b3b.add_column("Quy mô kiểm thử", justify="right")
+        b3b.add_column("True Positive Rate (TPR)", justify="right", style="bold green")
+        b3b.add_column("False Positive Rate (FPR)", justify="right", style="bold yellow")
+        b3b.add_column("Ghi chú bối cảnh đánh giá trong bài báo", style="dim")
+        b3b.add_row("Li et al. (31 luật OOA) — Script gốc chưa làm rối", "150 (75 độc / 75 lành)", "98.70%", "0.00%", "Áp dụng trực tiếp 31 luật OOA (có chọn lọc thủ công)")
+        b3b.add_row("Li et al. (31 luật OOA) — Trung bình S1–S4 sau gỡ rối", "150 (75 độc / 75 lành)", "92.30%", "0.00%", "Gỡ rối bằng ML.NET + Emulation rồi quét 31 luật OOA")
+        b3b.add_row("VirusTotal + Gỡ rối ML.NET (Trung bình S1–S4)", "150 (75 độc / 75 lành)", "90.00%", "0.00%", "Trước khi gỡ rối, VirusTotal chỉ đạt trung bình 2.65% TPR")
+        b3b.add_row("Windows Defender + Gỡ rối ML.NET (Trung bình S1–S4)", "150 (75 độc / 75 lành)", "75.00%", "0.00%", "Trước khi gỡ rối, Defender chỉ đạt trung bình 0.33% TPR")
+        console.print(b3b)
+
+    # --- Save Markdown Report ---
+    md_lines = [
+        "# BÁO CÁO TỔNG HỢP KẾT QUẢ THỰC NGHIỆM LIGHT-WEIGHT (CCS '19)",
+        f"- **Cập nhật lúc:** {time.strftime('%Y-%m-%d %H:%M:%S')}",
+        "",
+        "## Bảng 0: Tổng quan dữ liệu thực nghiệm (Quy mô & tỷ lệ Lành / Độc)",
+        "| Giai đoạn | Thành phần dữ liệu | Số lượng thực tế (Lành / Độc) |",
+        "|---|---|---|",
+        f"| Stage 1 (Kho dữ liệu sạch) | Kho tổng / Chia train ; val ; test ; pilot | {n_clean:,} ({n_clean_ben:,} lành / {n_clean_mal:,} độc) ; train {n_train_ben}/{n_train_mal}, val {n_val_ben}/{n_val_mal}, test {n_test_ben}/{n_test_mal} |",
+        f"| Stage 2 (Làm rối & Giải rối) | Gói `obfuscated_results.zip` | {obf_zip_orig:,} script gốc -> {obf_zip_deob:,} biến thể `*_deob.ps1` |",
+        f"| Stage 3 (Đầu vào Table 4) | `data/features.csv` | {n_feat_rows:,} mẫu ({n_feat_orig:,} sạch / {n_feat_obf:,} rối) x {n_feat_cols} đặc trưng AST |",
+        f"| Stage 4 (Table 5 — AST Similarity) | Cặp `(original.ps1, *_deob.ps1)` đọc trong RAM | {t5_cnt:,} cặp |",
+        f"| Stage 4 (Table 6 — Phát hiện OOA) | Tập huấn luyện khai phá luật / Tập kiểm thử tách kho mã nguồn | {tx_counts['train_val']:,} mẫu ({tx_counts['train_val_mal']} độc) / {n_eval_ooa:,} mẫu ({tx_counts['test_clean']:,} gốc + {tx_counts['deob_unseen']:,} giải rối) |",
+        "",
+        f"## Bảng 1 (Table 4): Phân loại script SẠCH (nhãn 0) vs script BỊ LÀM RỐI (nhãn 1) — {t4_source}",
+        "> **Mục tiêu:** Bước lọc đầu vào cho bộ giải mã (KHÔNG phải bài toán phát hiện mã độc). Bài báo gốc báo cáo 2 chỉ số chính là **True Positive Rate (TPR)** và **False Positive Rate (FPR)**.",
+        *( [f"> **⚠ {t4_warn}**"] if t4_warn else [] ),
+        "| Mô hình / Phương pháp | Dữ liệu / Đặc trưng / Cách đánh giá | True Positive Rate (TPR) | False Positive Rate (FPR) | Precision | F1-Score | Accuracy |",
+        "|---|---|---|---|---|---|---|",
+    ]
+    if t4_data:
+        exp_md_ctx = f"{n_feat_rows:,} mẫu ({n_feat_orig:,} sạch / {n_feat_obf:,} làm rối), {n_feat_cols} đặc trưng AST, GroupKFold {n_feat_repos} kho mã nguồn"
+        for m_name, m_val in t4_data.items():
+            if not m_name.startswith("_") and isinstance(m_val, dict):
+                tpr_v = m_val.get("TPR (Recall)", m_val.get("Recall", 0))
+                fpr_v = m_val.get("FPR")
+                fpr_s = f"{fpr_v*100:.2f}%" if isinstance(fpr_v, (int, float)) else "—"
+                full_m = (
+                    "Logistic Regression (Tái lập CCS '19)" if "Reproduction" in m_name
+                    else ("Random Forest (Đối chứng bổ sung)" if "Random Forest" in m_name else m_name)
+                )
+                md_lines.append(f"| {full_m} | {exp_md_ctx} | {tpr_v*100:.2f}% | {fpr_s} | {m_val.get('Precision',0)*100:.2f}% | {m_val.get('F1-Score',0)*100:.2f}% | {m_val.get('Accuracy',0)*100:.2f}% |")
+        md_lines.append("| Li et al. (Bài báo CCS '19) | 12,310 mẫu (2,342 sạch + 9,968 làm rối Invoke-Obfuscation), 76 đặc trưng + kiểm chứng emulation | 100.00% | 1.80% | — | — | — |")
+        md_lines.append("| PSDEM (Đối chứng trong bài báo) | 12,310 mẫu (2,342 sạch + 9,968 làm rối), nhận diện bằng biểu thức chính quy (regex) | 49.90% | 22.20% | — | — | — |")
+    md_lines.extend([
+        "",
+        "## Bảng 2 (Table 5): Hiệu quả Giải mã / Gỡ rối (So sánh độ tương đồng AST với bản gốc `original.ps1`)",
+        f"> **Bối cảnh so sánh:** Thực nghiệm hiện tại đo trên **{t5_cnt:,} cặp** (từ {obf_zip_orig:,} script gốc, 4 kịch bản `S1`–`S4`), giải rối bằng bộ **C# Heuristic** (`PowershellDeobfuscation.exe`). Kết quả đối chứng trong bài báo (Bảng 5, tr.1840) đo trên **9,968 mẫu làm rối** (sinh bằng `Invoke-Obfuscation` từ 2,342 sạch + 75 độc), sử dụng **ML.NET + Emulation** (bài báo Li et al.) và **Heuristic Regex** (PSDEM).",
+        *( [f"> **⚠ {t5_warn}**"] if t5_warn else [] ),
+        "| Kịch bản (Scheme) | Số cặp (Thực nghiệm) | Trước gỡ (Thực nghiệm) | Sau gỡ (Thực nghiệm) | Mức khôi phục | Parse hợp lệ | Trước gỡ (Paper: 9,968 mẫu) | Sau gỡ (Paper ML.NET: 9,968 mẫu) | Sau gỡ (PSDEM Regex: 9,968 mẫu) |",
+        "|---|---|---|---|---|---|---|---|---|",
+    ])
+    if t5_data and "Table 5 AST Similarity" in t5_data:
+        t5i = t5_data["Table 5 AST Similarity"]
+        det_rows = t5_data.get("Details", [])
+        sc_valid, sc_total = defaultdict(int), defaultdict(int)
+        for dr in det_rows:
+            sc = dr.get("scheme", "")
+            sc_total[sc] += 1
+            if dr.get("deob_parse_errors", -1) == 0:
+                sc_valid[sc] += 1
+        paper_t5 = {
+            "S1_token": ("1.80%", "71.50%", "70.60%"),
+            "S2_encoding": ("0.10%", "79.00%", "79.50%"),
+            "S3_launcher": ("0.01%", "82.90%", "0.01%"),
+            "S4_multilayer": ("0.004%", "85.20%", "0.004%"),
+        }
+        for sc_name, sc_info in t5i.get("By Scheme", {}).items():
+            pvr = sc_info.get("parse_valid_rate")
+            if pvr is None:
+                pvr = sc_valid[sc_name] / sc_total[sc_name] if sc_total[sc_name] else 0.0
+            sb = sc_info.get("before_mean_similarity")
+            sg = sc_info.get("gain")
+            sb_s = f"{sb*100:.2f}%" if sb is not None else "—"
+            sg_s = f"{sg*100:+.2f}%" if sg is not None else "—"
+            pb, pa, pp = paper_t5.get(sc_name, ("—", "—", "—"))
+            md_lines.append(f"| {sc_name} | {sc_info['count']:,} | {sb_s} | {sc_info['mean_similarity']*100:.2f}% | {sg_s} | {pvr*100:.2f}% | {pb} | {pa} | {pp} |")
+        b_all = t5i.get("Mean Similarity (Before Deob)")
+        imp_all = t5i.get("Improvement")
+        b_all_s = f"{b_all*100:.2f}%" if b_all is not None else "—"
+        imp_all_s = f"{imp_all*100:+.2f}%" if imp_all is not None else "—"
+        md_lines.append(f"| **Tổng hợp (Overall)** | **{t5i.get('Total Evaluated', 0):,}** | **{b_all_s}** | **{t5i.get('Mean Similarity', 0)*100:.2f}%** | **{imp_all_s}** | **{t5i.get('Deob Parse Valid Rate', 0)*100:.2f}%** | **0.50%** | **79.70%** | **37.50%** |")
+    md_lines.extend([
+        "",
+        f"## Bảng 3A (Table 6 - Thực nghiệm): Phát hiện MÃ ĐỘC ngữ nghĩa OOA ({n_rules} luật FP-Growth tự động)",
+        f"> **Bối cảnh thực nghiệm:** Khai phá tự động bằng thuật toán **FP-Growth** trên **{tx_counts['train_val']:,} mẫu huấn luyện** ({tx_counts['train_val_mal']} mã độc) ➔ **{n_rules} luật**; kiểm thử trên **{n_eval_ooa:,} mẫu độc lập tách kho mã nguồn** (không trùng repository với tập huấn luyện).",
+        f"> **{ooa_note}**",
+        "| Phạm vi tập kiểm thử | Số mẫu (Độc/Lành) | Bắt đúng (TP) | Báo nhầm (FP) | True Positive Rate (TPR) | False Positive Rate (FPR) | Precision | F1-Score | Accuracy |",
+        "|---|---|---|---|---|---|---|---|---|",
+    ])
+    if det_data and "overall" in det_data:
+        def _md6(lbl, m):
+            nm, nb = m["tp"] + m["fn"], m["fp"] + m["tn"]
+            tag = " (<30 độc)" if nm < 30 else ""
+            return f"| {lbl}{tag} | {m['total']:,} ({nm}/{nb}) | {m['tp']}/{nm} | {m['fp']}/{nb} | {m['tpr']*100:.2f}% | {m['fpr']*100:.2f}% | {m['precision']*100:.2f}% | {m['f1']*100:.2f}% | {m['accuracy']*100:.2f}% |"
+        md_lines.append(_md6("1. Toàn tập kiểm thử độc lập (tách kho mã nguồn)", det_data["overall"]))
+        if "balanced_1to1" in det_data:
+            md_lines.append(_md6("1b. Tập con cân bằng 1:1 (như thiết kế 75/75)", det_data["balanced_1to1"]))
+        if "test_clean" in det_data:
+            md_lines.append(_md6("2a. Chia theo nguồn gốc — Script gốc chưa làm rối (nhánh test gốc)", det_data["test_clean"]))
+        if "deob_unseen" in det_data:
+            md_lines.append(_md6("2b. Chia theo nguồn gốc — Biến thể S1–S4 đã giải rối (nhánh test rối)", det_data["deob_unseen"]))
+        gran_labels = {
+            "execution_oneliners": "3a. Chia theo độ dài — Lệnh đơn ngắn (One-liners)",
+            "full_scripts": "3b. Chia theo độ dài — Kịch bản đầy đủ (Full scripts)",
+        }
+        for gk, gv in det_data.get("by_granularity", {}).items():
+            md_lines.append(_md6(gran_labels.get(gk, gk), gv))
+    md_lines.extend([
+        "",
+        "## Bảng 3B (Đối chứng bài báo — Paper Table 6, tr.1841): Kết quả trên tập 150 mẫu của tác giả",
+        f"> **Lưu ý:** Tập 150 mẫu dưới đây (75 script độc + 75 script lành) là bộ đánh giá riêng của bài báo gốc Li et al. (độc lập với {n_eval_ooa:,} mẫu thực nghiệm ở Bảng 3A), sử dụng **31 luật OOA** (có chọn lọc thủ công) sau khi giải rối bằng **ML.NET + Emulation**.",
+        "| Phương pháp / Công cụ đối chứng | Quy mô kiểm thử | True Positive Rate (TPR) | False Positive Rate (FPR) | Ghi chú bối cảnh đánh giá |",
+        "|---|---|---|---|---|",
+        "| Li et al. (31 luật OOA) — Script gốc chưa làm rối | 150 (75 độc / 75 lành) | 98.70% | 0.00% | Áp dụng trực tiếp 31 luật OOA |",
+        "| Li et al. (31 luật OOA) — Trung bình S1–S4 sau gỡ rối | 150 (75 độc / 75 lành) | 92.30% | 0.00% | Gỡ rối bằng ML.NET + Emulation rồi quét OOA |",
+        "| VirusTotal + Gỡ rối ML.NET (Trung bình S1–S4) | 150 (75 độc / 75 lành) | 90.00% | 0.00% | Trước gỡ rối chỉ đạt trung bình 2.65% TPR |",
+        "| Windows Defender + Gỡ rối ML.NET (Trung bình S1–S4) | 150 (75 độc / 75 lành) | 75.00% | 0.00% | Trước gỡ rối chỉ đạt trung bình 0.33% TPR |",
+    ])
+
+    rep_md = os.path.join(EVAL_DIR, "EXPERIMENT_REPORT.md")
+    with open(rep_md, "w", encoding="utf-8") as fp:
+        fp.write("\n".join(md_lines) + "\n")
+    if render_ui:
+        console.print(f"\n[bold green]✔ Đã xuất báo cáo đầy đủ 4 bảng tại:[/] [cyan]{rep_md}[/]")
+        if sys.stdin.isatty():
+            Prompt.ask("\n[dim]Nhấn Enter để quay lại...[/]", default="")
 
 
 def find_deobfuscator_binary() -> Optional[str]:
@@ -3331,109 +5251,137 @@ def cmd_data():
 def cmd_interactive():
     """Launch interactive REPL session (Antigravity / Claude Code style matching Next-Gen)."""
     render_header()
+    check_and_offer_dependencies(startup=True, interactive=True, always_show=False)
+    startup_status = check_remote_updates(interactive=True, show_uptodate=True)
     menu_text = (
-        "[bold cyan]BƯỚC 1: THIẾT LẬP MÔI TRƯỜNG & KIỂM TRA TIỀN ĐIỀU KIỆN[/]\n"
-        "  [bold yellow]1[/] hoặc [bold white]config[/]        : Cấu hình Kaggle Credentials, GitHub Token & Tham số VMware\n"
-        "  [bold yellow]2[/] hoặc [bold white]status[/]        : Xem Dashboard toàn cảnh 4 giai đoạn & Git\n"
-        "  [bold yellow]check[/] hoặc [bold white]verify[/]    : [bold yellow][Pre-flight Check] Kiểm tra điều kiện tiên quyết 4 giai đoạn trước khi chạy[/]\n"
+        "[bold cyan]BƯỚC 1: THIẾT LẬP & ĐỒNG BỘ MÃ NGUỒN[/]\n"
+        "  [bold yellow]1[/] hoặc [bold white]config[/]        : Cấu hình Kaggle Credentials, GitHub Token & VMware\n"
+        "  [bold yellow]2[/] hoặc [bold white]status[/]        : Xem Dashboard tổng quan hệ thống & Git\n"
         "  [bold yellow]3[/] hoặc [bold white]git-sync[/]      : Đồng bộ an toàn mã nguồn lên GitHub (loại trừ .md & data)\n\n"
-        "[bold cyan]BƯỚC 2: QUẢN LÝ DỮ LIỆU & TIỀN XỬ LÝ (STAGE 1)[/]\n"
-        "  [bold yellow]4[/] hoặc [bold white]data[/]          : Trung tâm Quản lý & Reset Dữ liệu (Xóa data, Cào lại, Lọc, Chia tập)\n"
-        "  [bold yellow]5[/] hoặc [bold white]collect[/]       : Cào tập script PowerShell mới từ GitHub (collect_benign.py)\n"
-        "  [bold yellow]6[/] hoặc [bold white]clean[/]         : Chạy lọc sạch 6 tầng AST & loại trùng lặp (clean_benign.py)\n"
-        "  [bold yellow]7[/] hoặc [bold white]split[/]         : Chia tập train/val/test/pilot GroupKFold theo Repo (split_dataset.py)\n\n"
-        "[bold cyan]BƯỚC 3: CHẠY THỰC NGHIỆM TIẾP THEO (STAGE 2 ➔ 4)[/]\n"
-        "  [bold yellow]8[/] hoặc [bold white]pack-vm[/]       : [Stage 2] Đóng gói Pilot (200 script) & Script tự động cho VM\n"
-        "  [bold yellow]9[/] hoặc [bold white]serve[/]         : [Stage 2] [bold green]Mở Web Server chia sẻ gói pilot zip cho máy ảo VMware[/]\n"
-        " [bold yellow]10[/] hoặc [bold white]train[/]         : [Stage 3] Huấn luyện Mô hình Phân loại (Table 4) & Kaggle Cloud Runner\n"
-        " [bold yellow]11[/] hoặc [bold white]detect[/]        : [Stage 4] Algorithm 1 AST Similarity & FP-Growth (Table 5 & 6)\n\n"
-        "[bold cyan]CÔNG CỤ KHÁM PHÁ OUTPUT & DỌN DẸP[/]\n"
-        " [bold yellow]12[/] hoặc [bold white]inspect[/]       : [bold magenta][Khám phá] Trực quan hóa 4 kiểu làm rối & Cơ chế giải mã AST (CCS '19)[/]\n"
-        " [bold yellow]13[/] hoặc [bold white]tree[/]          : [bold green][Khám phá] Cây thư mục Output 5 tầng phân cấp (Tree Explorer)[/]\n"
-        " [bold yellow]14[/] hoặc [bold white]clean-results[/] : [bold yellow][Quản lý phiên] Xóa phiên bản ngày-giờ chọn / Khôi phục phiên / Reset[/]\n\n"
-        "[dim]TIỆN ÍCH:[/] [cyan]menu[/] (hiện lại menu)  |  [cyan]clear[/] (xóa màn hình)  |  [cyan]exit[/] (thoát)"
+        "[bold cyan]BƯỚC 2: CẦU NỐI VMWARE (ĐẨY TOOLKIT & KÉO FILE SẠCH VỀ HOST)[/]\n"
+        "  [bold yellow]4[/] hoặc [bold white]pack-vm[/]       : Đóng gói toolkit 2×2, script & C# engine sang [dim]results/vm_bridge/[/]\n"
+        "  [bold yellow]5[/] hoặc [bold white]serve[/]         : [bold green]Bật Server 2 chiều cho VMware — nhấn Enter kéo file sạch về Host[/]\n\n"
+        "[bold cyan]BƯỚC 3: KAGGLE CLOUD & ĐÁNH GIÁ (TABLE 4, 5, 6)[/]\n"
+        "  [bold yellow]6[/] hoặc [bold white]train[/]         : Đẩy Dataset + Notebook lên Kaggle Cloud (hoặc train Table 4 cục bộ)\n"
+        "  [bold yellow]7[/] hoặc [bold white]detect[/]        : Đánh giá AST Similarity (Table 5) & FP-Growth OOA (Table 6)\n\n"
+        "[bold cyan]TIỆN ÍCH KẾT QUẢ[/]\n"
+        "  [bold yellow]8[/] hoặc [bold white]tree[/]          : [bold green]Xem cây thư mục 2×2 & results/ 5 nhánh[/]\n"
+        "  [bold yellow]9[/] hoặc [bold white]clean-results[/] : [bold yellow]Quản lý / dọn dẹp phiên bản kết quả trên Host[/]\n"
+        "  [bold yellow]10[/] hoặc [bold white]report[/]       : [bold cyan]Xem trọn bộ 4 Bảng số liệu (Mẫu + Table 4, 5, 6)[/]\n\n"
+        "[dim]TIỆN ÍCH:[/] [cyan]remote[/] (kiểm tra/pull Git) | [cyan]watch[/] (realtime 20s) | [cyan]deps[/] (cài gói thiếu) | [cyan]menu[/] | [cyan]clear[/] | [cyan]check[/] | [cyan]exit[/]"
     )
     console.print(Panel(
         menu_text,
-        title="[bold cyan]Interactive Shell (REPL) - Chọn số 1-14 hoặc gõ tên lệnh[/]",
+        title="[bold cyan]LIGHT-WEIGHT HOST CLI — Chọn số 1-9 hoặc gõ tên lệnh[/]",
         box=box.ROUNDED,
         border_style="cyan"
     ))
 
-    while True:
-        try:
-            cmd = Prompt.ask("\n[bold cyan]lightweight[/] [bold bright_white]❯[/]").strip()
-            if not cmd:
-                continue
+    watcher = RemoteUpdateWatcher(interval=20.0, initial_status=startup_status)
+    pt_session = _create_prompt_session()
+    if startup_status.get("is_git_repo") and startup_status.get("remote_url"):
+        watcher.start()
+        mode_note = (
+            "tức thì khi chờ lệnh (prompt_toolkit)"
+            if pt_session is not None
+            else "hàng đợi khi Enter / xong lệnh (cài 'prompt_toolkit' để hiện tức thì)"
+        )
+        console.print(f"[dim]🔔 Realtime Remote Watcher: ON (20s/lần, chế độ: {mode_note}; gõ 'watch' để chỉnh).[/]")
 
-            parts = cmd.split()
-            base_cmd = parts[0].lower()
+    try:
+        while True:
+            try:
+                cmd = _prompt_with_remote_watcher(
+                    watcher,
+                    pt_session,
+                    "<ansibrightcyan><b>lightweight</b></ansibrightcyan> <ansiwhite><b>❯</b></ansiwhite> ",
+                    "\n[bold cyan]lightweight[/] [bold bright_white]❯[/]",
+                )
+                if not cmd:
+                    continue
 
-            if base_cmd in ["exit", "quit", "q"]:
-                console.print("[bold yellow]Session ended. Happy researching![/]")
-                break
-            elif base_cmd in ["back", "b"]:
-                console.print("[yellow]Already at the main menu. Type 'exit' to quit.[/]")
-            elif base_cmd in ["menu", "help", "h"]:
-                console.print(Panel(
-                    menu_text,
-                    title="[bold cyan]Interactive Shell (REPL) - Chọn số 1-14 hoặc gõ tên lệnh[/]",
-                    box=box.ROUNDED,
-                    border_style="cyan"
-                ))
-            elif base_cmd == "clear":
-                os.system("cls" if os.name == "nt" else "clear")
-                render_header()
-            elif base_cmd in ["1", "config", "auth", "setup"]:
-                cmd_config()
-            elif base_cmd in ["2", "status"]:
-                cmd_status()
-            elif base_cmd in ["check", "verify", "preflight", "validate", "val"]:
-                cmd_check()
-            elif base_cmd in ["3", "git-sync", "sync", "push"]:
-                msg = " ".join(parts[1:]) if len(parts) > 1 else None
-                cmd_push(msg)
-            elif base_cmd in ["4", "data", "dataset"]:
-                cmd_data()
-            elif base_cmd in ["5", "collect", "crawl"]:
-                cmd_collect()
-            elif base_cmd in ["6", "clean", "filter"]:
-                cmd_clean()
-            elif base_cmd in ["7", "split"]:
-                cmd_split()
-            elif base_cmd in ["8", "pack-vm", "pack_vm", "pilot-vm", "pilot"]:
-                cmd_pack_vm()
-            elif base_cmd in ["9", "serve", "server", "http", "share"]:
-                if len(parts) > 1 and parts[1] in ["syntax", "explain", "edu", "cu-phap"]:
-                    cmd_serve_syntax_interactive()
+                parts = cmd.split()
+                base_cmd = parts[0].lower()
+
+                if base_cmd in ["exit", "quit", "q"]:
+                    console.print("[bold yellow]Session ended. Happy researching![/]")
+                    break
+                elif base_cmd in ["back", "b"]:
+                    console.print("[yellow]Already at the main menu. Type 'exit' to quit.[/]")
+                elif base_cmd in ["menu", "help", "h"]:
+                    console.print(Panel(
+                        menu_text,
+                        title="[bold cyan]LIGHT-WEIGHT HOST CLI — Chọn số 1-9 hoặc gõ tên lệnh[/]",
+                        box=box.ROUNDED,
+                        border_style="cyan"
+                    ))
+                elif base_cmd == "clear":
+                    os.system("cls" if os.name == "nt" else "clear")
+                    render_header()
+                elif base_cmd in ["1", "config", "auth", "setup"]:
+                    cmd_config()
+                elif base_cmd in ["2", "status"]:
+                    cmd_status()
+                elif base_cmd in ["check", "verify", "preflight", "validate", "val"]:
+                    cmd_check()
+                elif base_cmd in ["3", "git-sync", "sync", "push"]:
+                    msg = " ".join(parts[1:]) if len(parts) > 1 else None
+                    cmd_push(msg)
+                    watcher.refresh_baseline()
+                elif base_cmd in ["remote", "update", "fetch", "pull", "git-pull", "check-remote"]:
+                    st = check_remote_updates(interactive=True, show_uptodate=True, timeout=15, allow_manual_fetch_fallback=True)
+                    watcher.set_baseline(st)
+                elif base_cmd == "watch":
+                    _handle_watch_command(watcher, " ".join(parts[1:]), pt_session is not None)
+                elif base_cmd in ["deps", "install-deps", "env"]:
+                    check_and_offer_dependencies(startup=False, interactive=True, always_show=True)
+                    if pt_session is None:
+                        pt_session = _create_prompt_session()
+                elif base_cmd in ["4", "pack-vm", "pack_vm", "pilot-vm", "pilot"]:
+                    cmd_pack_vm()
+                elif base_cmd in ["5", "serve", "server", "http", "share"]:
+                    if len(parts) > 1 and parts[1] in ["syntax", "explain", "edu", "cu-phap"]:
+                        cmd_serve_syntax_interactive()
+                    else:
+                        port = int(parts[1]) if len(parts) > 1 and parts[1].isdigit() else 8080
+                        cmd_serve(port)
+                elif base_cmd in ["6", "train", "kaggle", "cloud"]:
+                    sub = parts[1] if len(parts) > 1 else None
+                    cmd_train(sub)
+                elif base_cmd in ["7", "detect", "eval"]:
+                    cmd_detect()
+                elif base_cmd in ["8", "tree", "results", "res", "output-tree", "explorer"]:
+                    cmd_tree()
+                elif base_cmd in ["9", "clean-results", "results-clean", "reset-results", "del-results", "sessions"]:
+                    cmd_clean_results()
+                elif base_cmd in ["10", "report", "summary", "bang"]:
+                    generate_experiment_report(render_ui=True)
+                elif base_cmd in ["data", "dataset"]:
+                    cmd_data()
+                elif base_cmd in ["collect", "crawl"]:
+                    cmd_collect()
+                elif base_cmd in ["clean", "filter"]:
+                    cmd_clean()
+                elif base_cmd in ["split"]:
+                    cmd_split()
+                elif base_cmd in ["inspect", "demo", "deobf", "ast"]:
+                    target_sample = parts[1] if len(parts) > 1 else None
+                    cmd_inspect(target_sample)
+                elif base_cmd in ["restart", "reboot", "clean-restart"]:
+                    cmd_restart()
+                elif base_cmd in ["builder", "fill", "build-cmd", "slot"]:
+                    cmd_interactive_command_builder()
+                elif base_cmd in ["reset"]:
+                    cmd_reset_data()
+                elif base_cmd in ["cleanup"]:
+                    cmd_cleanup()
                 else:
-                    port = int(parts[1]) if len(parts) > 1 and parts[1].isdigit() else 8080
-                    cmd_serve(port)
-            elif base_cmd in ["10", "train", "kaggle", "cloud"]:
-                sub = parts[1] if len(parts) > 1 else None
-                cmd_train(sub)
-            elif base_cmd in ["11", "detect", "eval"]:
-                cmd_detect()
-            elif base_cmd in ["12", "inspect", "demo", "deobf", "ast"]:
-                target_sample = parts[1] if len(parts) > 1 else None
-                cmd_inspect(target_sample)
-            elif base_cmd in ["13", "tree", "results", "res", "output-tree", "explorer"]:
-                cmd_tree()
-            elif base_cmd in ["14", "clean-results", "results-clean", "reset-results", "del-results", "sessions"]:
-                cmd_clean_results()
-            elif base_cmd in ["restart", "reboot", "clean-restart"]:
-                cmd_restart()
-            elif base_cmd in ["builder", "fill", "build-cmd", "slot"]:
-                cmd_interactive_command_builder()
-            elif base_cmd in ["reset"]:
-                cmd_reset_data()
-            elif base_cmd in ["cleanup"]:
-                cmd_cleanup()
-            else:
-                console.print(f"[bold red]✘ Lệnh không hợp lệ:[/] '{base_cmd}'. Gõ [bold yellow]menu[/] để xem danh sách lệnh.")
-        except (KeyboardInterrupt, EOFError):
-            console.print("\n[bold yellow]Session cancelled. Exiting...[/]")
-            break
+                    console.print(f"[bold red]✘ Lệnh không hợp lệ:[/] '{base_cmd}'. Gõ [bold yellow]menu[/] để xem danh sách lệnh.")
+            except (KeyboardInterrupt, EOFError):
+                console.print("\n[bold yellow]Session cancelled. Exiting...[/]")
+                break
+    finally:
+        watcher.stop()
 
 
 def main():
@@ -3458,6 +5406,12 @@ def main():
     # push
     push_p = subparsers.add_parser("push", help="Commit và push các thay đổi code lên GitHub")
     push_p.add_argument("-m", "--message", help="Commit message")
+
+    # remote
+    subparsers.add_parser("remote", help="Kiểm tra remote Git có code mới và chọn Fetch / Merge / Pull")
+
+    # deps
+    subparsers.add_parser("deps", aliases=["install-deps"], help="Kiểm tra và tự động cài thư viện Python còn thiếu")
 
     # data
     subparsers.add_parser("data", help="Mở Menu Quản lý & Tiền xử lý dữ liệu")
@@ -3496,6 +5450,9 @@ def main():
     # detect
     subparsers.add_parser("detect", help="Phát hiện tấn công Algorithm 1 và FP-Growth")
 
+    # report
+    subparsers.add_parser("report", aliases=["summary"], help="Hiển thị trọn bộ 4 bảng số liệu thực nghiệm & xuất EXPERIMENT_REPORT.md")
+
     # inspect / demo
     insp_p = subparsers.add_parser("inspect", aliases=["demo"], help="Trực quan hóa 4 kiểu làm rối & Cơ chế giải mã AST (CCS '19)")
     insp_p.add_argument("-s", "--sample", default=None, help="Mẫu làm rối cần kiểm tra (1-6 hoặc s1-s4)")
@@ -3530,6 +5487,10 @@ def main():
         cmd_config()
     elif args.subcommand == "push":
         cmd_push(args.message)
+    elif args.subcommand == "remote":
+        cmd_remote()
+    elif args.subcommand in ["deps", "install-deps"]:
+        cmd_deps()
     elif args.subcommand == "data":
         cmd_data()
     elif args.subcommand == "collect":
@@ -3561,6 +5522,8 @@ def main():
         cmd_train()
     elif args.subcommand == "detect":
         cmd_detect()
+    elif args.subcommand in ["report", "summary"]:
+        generate_experiment_report(render_ui=True)
     elif args.subcommand in ["inspect", "demo"]:
         target = args.file if args.file else args.sample
         cmd_inspect(target)
