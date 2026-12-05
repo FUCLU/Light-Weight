@@ -1823,7 +1823,7 @@ def _execute_remote_sync_action(git_bin: str, status: dict, action: str) -> bool
             console.print(f"[dim]{diff_res.stdout.strip()}[/]")
         py_chk = _run_git(git_bin, ["diff", "--name-only", f"{old_head}..{new_head}"], timeout=10)
         if any(line.strip().endswith(".py") for line in py_chk.stdout.splitlines()):
-            console.print("[yellow]ℹ Có file Python (.py) vừa được cập nhật — nên thoát ('exit') và mở lại CLI để chạy bản mới nhất.[/]")
+            console.print("[yellow]ℹ Có file Python (.py) vừa được cập nhật — có thể khởi động lại CLI ('reload') để chạy bản mới nhất.[/]")
     else:
         console.print("[bold green]✔ Mã nguồn đã được đồng bộ với remote.[/]")
     return True
@@ -2018,11 +2018,89 @@ def _render_realtime_remote_notice(event: dict) -> None:
         pass
 
 
-class RemoteUpdateWatcher:
-    """Background daemon watcher for remote Git pushes with idle/busy state-aware CLI notices."""
+def snapshot_cli_code_files(base_dir: Optional[str] = None) -> dict:
+    """Capture (mtime_ns, size) of CLI/source Python files to detect on-disk code changes."""
+    root = os.path.abspath(base_dir or BASE_DIR)
+    tracked = []
+    cli_entry = os.path.join(root, "cli.py")
+    if os.path.isfile(cli_entry):
+        tracked.append(cli_entry)
+    src_dir = os.path.join(root, "src")
+    if os.path.isdir(src_dir):
+        for dirpath, dirnames, filenames in os.walk(src_dir):
+            dirnames[:] = sorted(d for d in dirnames if d != "__pycache__")
+            for fname in sorted(filenames):
+                if fname.endswith(".py"):
+                    tracked.append(os.path.join(dirpath, fname))
+    snap = {}
+    for p in tracked:
+        try:
+            st = os.stat(p)
+            rel = os.path.relpath(p, root).replace("\\", "/")
+            snap[rel] = (int(getattr(st, "st_mtime_ns", int(st.st_mtime * 1e9))), int(st.st_size))
+        except OSError:
+            continue
+    return snap
 
-    def __init__(self, interval: float = 20.0, initial_status: Optional[dict] = None) -> None:
+
+def capture_cli_launch_command() -> tuple:
+    """Capture working directory and argv command needed to relaunch this CLI."""
+    cwd = os.getcwd()
+    main_mod = sys.modules.get("__main__")
+    spec = getattr(main_mod, "__spec__", None)
+    if spec is not None and getattr(spec, "name", None):
+        return cwd, ["-m", spec.name, *sys.argv[1:]]
+    entry = sys.argv[0] if sys.argv else os.path.join(BASE_DIR, "cli.py")
+    if entry and not os.path.isabs(entry):
+        entry = os.path.abspath(entry)
+    return cwd, [entry, *sys.argv[1:]]
+
+
+def restart_cli_process(initial_cwd: str, launch_args: List[str]) -> int:
+    """Relaunch the current Python CLI in-place (POSIX execv) or chained (Windows)."""
+    cmd = [sys.executable, *launch_args]
+    sys.stdout.flush()
+    sys.stderr.flush()
+    if os.name != "nt":
+        os.chdir(initial_cwd)
+        os.execv(sys.executable, cmd)
+    res = subprocess.run(cmd, cwd=initial_cwd, check=False)
+    return int(res.returncode)
+
+
+def _render_code_reload_notice(changed_files: List[str], is_live_idle: bool = False) -> None:
+    """Print notice when on-disk Python source files differ from the running CLI process."""
+    lines = [f"[bold cyan]🔄 Phát hiện {len(changed_files)} file Python trên máy vừa thay đổi (CLI đang chạy code cũ):[/]"]
+    for f in changed_files[:8]:
+        lines.append(f"    [white]• {f}[/]")
+    if len(changed_files) > 8:
+        lines.append(f"    [dim]... và {len(changed_files) - 8} file khác[/]")
+    if is_live_idle:
+        lines.append("[dim]Gõ [bold cyan]reload[/] hoặc nhấn [bold white]Enter[/] để chọn thoát & chạy lại python cli.py.[/]")
+    console.print(Panel(
+        "\n".join(lines),
+        title="[bold cyan]Code Python Trên Máy Đã Thay Đổi[/]",
+        border_style="bright_cyan",
+        box=box.ROUNDED,
+    ))
+    try:
+        sys.stdout.write("\a")
+        sys.stdout.flush()
+    except OSError:
+        pass
+
+
+class RemoteUpdateWatcher:
+    """Background daemon watcher for remote Git pushes and local Python code changes."""
+
+    def __init__(
+        self,
+        interval: float = 20.0,
+        code_interval: float = 2.5,
+        initial_status: Optional[dict] = None,
+    ) -> None:
         self.interval = max(5.0, float(interval))
+        self.code_interval = max(1.0, float(code_interval))
         self._lock = threading.Lock()
         self._stop_event = threading.Event()
         self._wake_event = threading.Event()
@@ -2032,6 +2110,10 @@ class RemoteUpdateWatcher:
         self._paused = False
         self._last_sig: Optional[tuple] = None
         self._pending_events: List[dict] = []
+        self._code_baseline = snapshot_cli_code_files(BASE_DIR)
+        self._last_code_sig = dict(self._code_baseline)
+        self._pending_code_files: List[str] = []
+        self._code_reload_prompt_pending = False
         if initial_status:
             self.set_baseline(initial_status)
 
@@ -2089,7 +2171,63 @@ class RemoteUpdateWatcher:
             self._thread.join(timeout=1.5)
 
     def check_now(self) -> Optional[dict]:
+        self.check_code_changes()
         return self._poll_once()
+
+    def check_code_changes(self) -> List[str]:
+        """Detect modified/added/removed local Python files compared to last seen snapshot."""
+        cur = snapshot_cli_code_files(BASE_DIR)
+        with self._lock:
+            prev = self._last_code_sig
+            changed = sorted({k for k in set(cur) | set(prev) if cur.get(k) != prev.get(k)})
+            if not changed:
+                return []
+            self._last_code_sig = cur
+            for f in changed:
+                if f not in self._pending_code_files:
+                    self._pending_code_files.append(f)
+            self._code_reload_prompt_pending = True
+            can_live_print = self._idle and self._live_print_ready
+            snapshot_pending = list(self._pending_code_files)
+        if can_live_print:
+            _render_code_reload_notice(snapshot_pending, is_live_idle=True)
+        return changed
+
+    @property
+    def has_pending_code_reload(self) -> bool:
+        with self._lock:
+            return self._code_reload_prompt_pending and bool(self._pending_code_files)
+
+    def dismiss_code_reload(self) -> None:
+        with self._lock:
+            self._code_reload_prompt_pending = False
+            self._pending_code_files.clear()
+
+    def offer_code_reload(self, default_restart: bool = False, interactive: bool = True) -> bool:
+        """If local .py files changed, show changed files and let user choose 1 (restart) or 0 (keep)."""
+        with self._lock:
+            if not self._code_reload_prompt_pending or not self._pending_code_files:
+                return False
+            changed = list(self._pending_code_files)
+            self._code_reload_prompt_pending = False
+            self._pending_code_files.clear()
+
+        _render_code_reload_notice(changed, is_live_idle=False)
+        if not (interactive and sys.stdin.isatty()):
+            return False
+
+        console.print("  [bold yellow]1[/] : [bold white]Thoát phiên hiện tại & chạy lại CLI bản mới nhất[/]")
+        console.print("  [bold yellow]0[/] : [bold white]Tiếp tục dùng phiên hiện tại[/]")
+        default_key = "1" if default_restart else "0"
+        try:
+            choice = Prompt.ask("Chọn thao tác", choices=["0", "1"], default=default_key).strip()
+        except (EOFError, KeyboardInterrupt):
+            choice = "0"
+        if choice == "1":
+            console.print("[cyan]🔄 Đang thoát phiên cũ và khởi động lại CLI...[/]")
+            return True
+        console.print("[dim]ℹ Đã giữ phiên hiện tại — gõ 'reload' bất cứ lúc nào để khởi động lại sau.[/]")
+        return False
 
     def flush_pending(self) -> int:
         with self._lock:
@@ -2159,8 +2297,10 @@ class RemoteUpdateWatcher:
         return event
 
     def _run_loop(self) -> None:
+        last_remote_poll = time.monotonic()
         while not self._stop_event.is_set():
-            self._wake_event.wait(timeout=self.interval)
+            wait_secs = min(self.code_interval, self.interval)
+            self._wake_event.wait(timeout=wait_secs)
             self._wake_event.clear()
             if self._stop_event.is_set():
                 break
@@ -2169,9 +2309,16 @@ class RemoteUpdateWatcher:
             if paused:
                 continue
             try:
-                self._poll_once()
+                self.check_code_changes()
             except Exception:
                 pass
+            now = time.monotonic()
+            if now - last_remote_poll >= self.interval:
+                last_remote_poll = now
+                try:
+                    self._poll_once()
+                except Exception:
+                    pass
 
 
 def _create_prompt_session():
@@ -5250,6 +5397,7 @@ def cmd_data():
 
 def cmd_interactive():
     """Launch interactive REPL session (Antigravity / Claude Code style matching Next-Gen)."""
+    launch_cwd, launch_args = capture_cli_launch_command()
     render_header()
     check_and_offer_dependencies(startup=True, interactive=True, always_show=False)
     startup_status = check_remote_updates(interactive=True, show_uptodate=True)
@@ -5268,7 +5416,7 @@ def cmd_interactive():
         "  [bold yellow]8[/] hoặc [bold white]tree[/]          : [bold green]Xem cây thư mục 2×2 & results/ 5 nhánh[/]\n"
         "  [bold yellow]9[/] hoặc [bold white]clean-results[/] : [bold yellow]Quản lý / dọn dẹp phiên bản kết quả trên Host[/]\n"
         "  [bold yellow]10[/] hoặc [bold white]report[/]       : [bold cyan]Xem trọn bộ 4 Bảng số liệu (Mẫu + Table 4, 5, 6)[/]\n\n"
-        "[dim]TIỆN ÍCH:[/] [cyan]remote[/] (kiểm tra/pull Git) | [cyan]watch[/] (realtime 20s) | [cyan]deps[/] (cài gói thiếu) | [cyan]menu[/] | [cyan]clear[/] | [cyan]check[/] | [cyan]exit[/]"
+        "[dim]TIỆN ÍCH:[/] [cyan]remote[/] (pull Git) | [cyan]watch[/] (realtime 20s) | [cyan]deps[/] (cài gói) | [cyan]reload[/] (chạy lại CLI) | [cyan]menu[/] | [cyan]clear[/] | [cyan]exit[/]"
     )
     console.print(Panel(
         menu_text,
@@ -5279,17 +5427,22 @@ def cmd_interactive():
 
     watcher = RemoteUpdateWatcher(interval=20.0, initial_status=startup_status)
     pt_session = _create_prompt_session()
+    watcher.start()
     if startup_status.get("is_git_repo") and startup_status.get("remote_url"):
-        watcher.start()
         mode_note = (
             "tức thì khi chờ lệnh (prompt_toolkit)"
             if pt_session is not None
             else "hàng đợi khi Enter / xong lệnh (cài 'prompt_toolkit' để hiện tức thì)"
         )
-        console.print(f"[dim]🔔 Realtime Remote Watcher: ON (20s/lần, chế độ: {mode_note}; gõ 'watch' để chỉnh).[/]")
+        console.print(f"[dim]🔔 Realtime Remote Watcher: ON (20s/lần; theo dõi đổi code .py 2.5s; chế độ: {mode_note}; gõ 'watch').[/]")
 
+    restart_requested = False
     try:
         while True:
+            watcher.check_code_changes()
+            if watcher.offer_code_reload(default_restart=False, interactive=True):
+                restart_requested = True
+                break
             try:
                 cmd = _prompt_with_remote_watcher(
                     watcher,
@@ -5298,6 +5451,9 @@ def cmd_interactive():
                     "\n[bold cyan]lightweight[/] [bold bright_white]❯[/]",
                 )
                 if not cmd:
+                    if watcher.has_pending_code_reload and watcher.offer_code_reload(default_restart=True, interactive=True):
+                        restart_requested = True
+                        break
                     continue
 
                 parts = cmd.split()
@@ -5305,6 +5461,10 @@ def cmd_interactive():
 
                 if base_cmd in ["exit", "quit", "q"]:
                     console.print("[bold yellow]Session ended. Happy researching![/]")
+                    break
+                elif base_cmd in ["reload", "restart-cli", "reexec"]:
+                    console.print("[cyan]🔄 Đang thoát phiên cũ và khởi động lại CLI...[/]")
+                    restart_requested = True
                     break
                 elif base_cmd in ["back", "b"]:
                     console.print("[yellow]Already at the main menu. Type 'exit' to quit.[/]")
@@ -5331,6 +5491,10 @@ def cmd_interactive():
                 elif base_cmd in ["remote", "update", "fetch", "pull", "git-pull", "check-remote"]:
                     st = check_remote_updates(interactive=True, show_uptodate=True, timeout=15, allow_manual_fetch_fallback=True)
                     watcher.set_baseline(st)
+                    watcher.check_code_changes()
+                    if watcher.offer_code_reload(default_restart=True, interactive=True):
+                        restart_requested = True
+                        break
                 elif base_cmd == "watch":
                     _handle_watch_command(watcher, " ".join(parts[1:]), pt_session is not None)
                 elif base_cmd in ["deps", "install-deps", "env"]:
@@ -5382,6 +5546,8 @@ def cmd_interactive():
                 break
     finally:
         watcher.stop()
+    if restart_requested:
+        raise SystemExit(restart_cli_process(launch_cwd, launch_args))
 
 
 def main():
