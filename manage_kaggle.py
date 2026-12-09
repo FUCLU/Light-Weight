@@ -695,12 +695,22 @@ def pull_results(kernel_id: str = None, destination: str = None) -> bool:
                     eval_meta = loaded_m
         except Exception:
             pass
+    raw_ds = dict(cfg.get("dataset") or {})
+    canonical_ds = {
+        "max_repos": raw_ds.get("max_repos", 500),
+        "min_stars": raw_ds.get("min_stars", 10),
+        "seed": raw_ds.get("seed", 42),
+        "pilot_size": raw_ds.get("pilot_size", 200),
+        "train_balance": float(raw_ds.get("train_balance", 4.0)),
+        "test_balance": float(raw_ds.get("test_balance", 1.0)),
+        "group_by": raw_ds.get("group_by", "repo"),
+    }
     eval_meta.update({
         "stage3_source": "kaggle",
         "kaggle_kernel_id": kernel_id,
         "features_sha256": _file_sha256(active_csv),
         "table4_sha256": _file_sha256(os.path.join(eval_dir, "table4_results.json")),
-        "dataset_config": dict(cfg.get("dataset") or {}),
+        "dataset_config": canonical_ds,
         "stage3_updated_at": time.strftime("%Y-%m-%d %H:%M:%S"),
     })
     try:

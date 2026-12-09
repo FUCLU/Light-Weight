@@ -174,6 +174,8 @@ def load_config() -> dict:
             "min_stars": 10,
             "seed": 42,
             "pilot_size": 200,
+            "train_balance": 4.0,
+            "test_balance": 1.0,
             "group_by": "repo"
         }
     }
@@ -290,13 +292,14 @@ def count_files(folder: str, ext: str = ".ps1") -> int:
 
 
 def _inspect_manifest_count(filename: str) -> int:
-    """Count non-empty lines across data/, splits/, splits/<part>/, and vm_pulled/ manifests."""
-    candidates = [os.path.join(DATA_DIR, filename)]
+    """Count non-empty lines across splits/<part>/, splits/, data/, and vm_pulled/ manifests."""
+    candidates = []
     if filename.startswith("manifest_") and filename.endswith(".jsonl"):
         part = filename[len("manifest_"):-len(".jsonl")]
         if part and part != "clean":
             candidates.append(os.path.join(SPLITS_DIR, part, filename))
         candidates.append(os.path.join(SPLITS_DIR, filename))
+    candidates.append(os.path.join(DATA_DIR, filename))
     candidates.append(os.path.join(VM_PULLED_DIR, filename))
     for path in candidates:
         if os.path.exists(path):
@@ -382,6 +385,66 @@ def get_git_info() -> Dict[str, str]:
         info["status"] = " | ".join(parts) if parts else "[bold green]Sạch (Đã đồng bộ)[/]"
     except Exception as e:
         info["status"] = f"[red]Lỗi Git: {e}[/]"
+    return info
+
+
+def _get_git_identity_info(cfg: Optional[dict] = None) -> dict:
+    """Inspect active repo-local/global Git commit author, remote owner, gh CLI account, and latest commit."""
+    if cfg is None:
+        cfg = load_config()
+    git_bin = _find_git_bin()
+    info = {
+        "is_git_repo": os.path.isdir(os.path.join(BASE_DIR, ".git")) and bool(git_bin),
+        "git_bin": git_bin or "",
+        "effective_name": "",
+        "effective_email": "",
+        "scope": "unset",
+        "remote_url": "",
+        "remote_owner": "",
+        "gh_active_user": "",
+        "last_hash": "",
+        "last_author_name": "",
+        "last_author_email": "",
+        "last_subject": "",
+        "mismatch_reasons": [],
+    }
+    if not info["is_git_repo"] or not git_bin:
+        return info
+
+    def _git_out(args: list) -> str:
+        try:
+            r = _run_git(git_bin, args, timeout=5)
+            return r.stdout.strip() if r.returncode == 0 else ""
+        except Exception:
+            return ""
+
+    local_name = _git_out(["config", "--local", "--get", "user.name"])
+    local_email = _git_out(["config", "--local", "--get", "user.email"])
+    info["effective_name"] = _git_out(["config", "--get", "user.name"])
+    info["effective_email"] = _git_out(["config", "--get", "user.email"])
+    if local_name and local_email:
+        info["scope"] = "local"
+    elif info["effective_name"] or info["effective_email"]:
+        info["scope"] = "global"
+
+    remote_url = _git_out(["config", "--get", "remote.origin.url"])
+    info["remote_url"] = remote_url
+    m_own = re.search(r"github\.com[:/]([^/]+)/", remote_url, re.IGNORECASE)
+    if m_own:
+        info["remote_owner"] = m_own.group(1)
+
+    last_raw = _git_out(["log", "-1", "--format=%h|%an|%ae|%s"])
+    if last_raw and "|" in last_raw:
+        parts = last_raw.split("|", 3)
+        if len(parts) == 4:
+            info["last_hash"], info["last_author_name"], info["last_author_email"], info["last_subject"] = parts
+
+    reasons = []
+    if not info["effective_name"] or not info["effective_email"]:
+        reasons.append("Chưa cấu hình user.name / user.email")
+    elif info["scope"] != "local" and info["remote_owner"] and info["effective_name"].lower() != info["remote_owner"].lower():
+        reasons.append(f"Global '{info['effective_name']}' khác owner remote '{info['remote_owner']}'")
+    info["mismatch_reasons"] = reasons
     return info
 
 
@@ -570,22 +633,34 @@ def _record_vm_sync_meta(source: str = "upload", session_id: str = "") -> dict:
 
 
 def _compute_active_input_fingerprint(cfg: Optional[dict] = None) -> dict:
-    """Compute SHA-256 fingerprint of active Stage 2/3/4 inputs and dataset config."""
+    """Compute SHA-256 fingerprint of active Stage 2/3/4 + Track B inputs and dataset config."""
     cfg = load_config() if cfg is None else cfg
     feat_csv, obf_zip, tx_path = _active_stage2_files()
     feat_sha = _file_sha256_fast(feat_csv)
     obf_sha = _file_sha256_fast(obf_zip)
     tx_sha = _file_sha256_fast(tx_path)
+    tel_path = os.path.join(DATA_DIR, "telemetry_corpus.jsonl")
+    tx_b_path = os.path.join(DATA_DIR, "transactions_track_b.json")
+    tel_sha = _file_sha256_fast(tel_path if os.path.isfile(tel_path) else "")
+    tx_b_sha = _file_sha256_fast(tx_b_path if os.path.isfile(tx_b_path) else "")
     pilot_sig = _compute_split_fingerprint()
+    raw_ds = cfg.get("dataset") or {}
     ds_cfg = {
-        k: v for k, v in (cfg.get("dataset") or {}).items()
-        if k in ("max_repos", "min_stars", "seed", "pilot_size", "group_by")
+        "max_repos": raw_ds.get("max_repos", 500),
+        "min_stars": raw_ds.get("min_stars", 10),
+        "seed": raw_ds.get("seed", 42),
+        "pilot_size": raw_ds.get("pilot_size", 200),
+        "train_balance": float(raw_ds.get("train_balance", 4.0)),
+        "test_balance": float(raw_ds.get("test_balance", 1.0)),
+        "group_by": raw_ds.get("group_by", "repo"),
     }
     raw_payload = json.dumps(
         {
             "features_sha256": feat_sha,
             "obf_zip_sha256": obf_sha,
             "transactions_sha256": tx_sha,
+            "telemetry_sha256": tel_sha,
+            "tx_b_sha256": tx_b_sha,
             "dataset_config": ds_cfg,
         },
         sort_keys=True,
@@ -599,6 +674,8 @@ def _compute_active_input_fingerprint(cfg: Optional[dict] = None) -> dict:
         "obf_zip_sha256": obf_sha,
         "tx_path": tx_path,
         "transactions_sha256": tx_sha,
+        "telemetry_sha256": tel_sha,
+        "tx_b_sha256": tx_b_sha,
         "pilot_sig": pilot_sig,
         "dataset_config": ds_cfg,
         "data_sig": data_sig,
@@ -639,7 +716,7 @@ def _compute_eval_sig(data_sig: str, eval_dir: Optional[str] = None) -> str:
     """Compute canonical SHA-256 signature combining input fingerprint and evaluation artifacts."""
     target = eval_dir or EVAL_DIR
     hashes = {}
-    for fname in ("table4_results.json", "table5_similarity.json", "table6_rules.json", "detection_report.json"):
+    for fname in ("table4_results.json", "table5_similarity.json", "table6_rules.json", "table6_rules_track_b.json", "detection_report.json"):
         hashes[fname] = _file_sha256_fast(os.path.join(target, fname))
     payload = json.dumps({"data_sig": data_sig, "artifacts": hashes}, sort_keys=True)
     return hashlib.sha256(payload.encode("utf-8")).hexdigest()[:16]
@@ -653,6 +730,7 @@ _EVAL_ARTIFACT_FILES = (
     "table5_similarity.csv",
     "table6_rules.json",
     "table6_rules.csv",
+    "table6_rules_track_b.json",
     "detection_report.json",
     "EXPERIMENT_REPORT.md",
     "run_meta.json",
@@ -706,6 +784,8 @@ def _seed_legacy_eval_snapshot() -> Optional[str]:
         "features_sha256": fp_info["features_sha256"],
         "obf_zip_sha256": fp_info["obf_zip_sha256"],
         "transactions_sha256": fp_info["transactions_sha256"],
+        "telemetry_sha256": fp_info.get("telemetry_sha256", ""),
+        "tx_b_sha256": fp_info.get("tx_b_sha256", ""),
         "pilot_sig": fp_info.get("pilot_sig", ""),
         "dataset_config": fp_info["dataset_config"],
         "data_sig": fp_info["data_sig"],
@@ -895,15 +975,31 @@ def _inspect_active_pipeline_state(cfg: Optional[dict] = None) -> dict:
     has_weights = _first_existing(os.path.join(EVAL_DIR, "lr_weights.json"), os.path.join(KAGGLE_RES_DIR, "lr_weights.json"), os.path.join(RESULTS_DIR, "lr_weights.json")) is not None
     has_t5 = _first_existing(os.path.join(EVAL_DIR, "table5_similarity.json"), os.path.join(EVAL_DIR, "table5_similarity.csv"), os.path.join(RESULTS_DIR, "table5_similarity.csv")) is not None
     has_t6 = _first_existing(os.path.join(EVAL_DIR, "table6_rules.json"), os.path.join(EVAL_DIR, "table6_rules.csv"), os.path.join(RESULTS_DIR, "table6_rules.csv")) is not None
+    has_t6_tb = os.path.isfile(os.path.join(EVAL_DIR, "table6_rules_track_b.json"))
+
+    tel_path = os.path.join(DATA_DIR, "telemetry_corpus.jsonl")
+    tx_b_path = os.path.join(DATA_DIR, "transactions_track_b.json")
+    has_tel_jsonl = os.path.isfile(tel_path)
+    has_tx_b = os.path.isfile(tx_b_path)
+    track_b_needs_tx = bool(
+        has_tel_jsonl and (not has_tx_b or os.path.getmtime(tel_path) > os.path.getmtime(tx_b_path) + 2.0)
+    )
 
     rec_feat_sha = meta.get("features_sha256", "")
     rec_obf_sha = meta.get("obf_zip_sha256", "")
     rec_tx_sha = meta.get("transactions_sha256", "")
+    rec_tel_sha = meta.get("telemetry_sha256", "")
+    rec_tx_b_sha = meta.get("tx_b_sha256", "")
     rec_pilot_sig = meta.get("pilot_sig", "")
     rec_ds = meta.get("dataset_config") if isinstance(meta.get("dataset_config"), dict) else {}
 
     ds_changed = bool(rec_ds and rec_ds != fp_info["dataset_config"])
     pilot_changed_eval = bool(rec_pilot_sig and cur_pilot_sig and rec_pilot_sig != cur_pilot_sig)
+    tel_changed_eval = bool(
+        (rec_tel_sha and fp_info.get("telemetry_sha256") and rec_tel_sha != fp_info.get("telemetry_sha256"))
+        or (rec_tx_b_sha and fp_info.get("tx_b_sha256") and rec_tx_b_sha != fp_info.get("tx_b_sha256"))
+        or (has_tel_jsonl and (has_t5 or has_t6) and not has_t6_tb)
+    )
     s3_stale = bool(
         (has_t4 or has_weights)
         and (
@@ -918,6 +1014,7 @@ def _inspect_active_pipeline_state(cfg: Optional[dict] = None) -> dict:
         and (
             s2_stale
             or pilot_changed_eval
+            or tel_changed_eval
             or (rec_obf_sha and fp_info["obf_zip_sha256"] and rec_obf_sha != fp_info["obf_zip_sha256"])
             or (rec_tx_sha and fp_info["transactions_sha256"] and rec_tx_sha != fp_info["transactions_sha256"])
             or ds_changed
@@ -926,9 +1023,11 @@ def _inspect_active_pipeline_state(cfg: Optional[dict] = None) -> dict:
 
     t5_or_t6_partial = (has_t5 and not has_t6) or (has_t6 and not has_t5)
     t4_without_s4 = (has_t4 or has_weights) and not (has_t5 and has_t6)
-    s4_without_t4 = (has_t5 and has_t6) and not (has_t4 or has_weights)
+    s4_without_t4 = (has_t5 and has_t6) and not (has_t4 or has_weights) and has_stage2_data
     has_partial_downstream = bool(t5_or_t6_partial or t4_without_s4 or s4_without_t4)
-    has_unfinished_run = bool(stage1_upstream_dirty or s2_stale or s3_stale or s4_stale or has_partial_downstream)
+    has_unfinished_run = bool(
+        stage1_upstream_dirty or s2_stale or s3_stale or s4_stale or track_b_needs_tx or has_partial_downstream
+    )
 
     reasons = []
     if raw_pending_clean:
@@ -939,10 +1038,12 @@ def _inspect_active_pipeline_state(cfg: Optional[dict] = None) -> dict:
         reasons.append("Stage 1 vừa chia tập train/pilot mới — cần chạy pack-vm để đóng gói cho VMware")
     if s2_stale:
         reasons.append("Stage 2 (obfuscated_results.zip / features.csv) đang từ tập dữ liệu cũ — chờ chạy serve VM mới")
+    if track_b_needs_tx:
+        reasons.append("Track B telemetry_corpus.jsonl mới hơn transactions_track_b.json — cần chạy lại 'telemetry'")
     if s3_stale:
         reasons.append("Dữ liệu/cấu hình Stage 1–2 đã đổi sau khi chạy Table 4 (Stage 3 bị cũ)")
     if s4_stale:
-        reasons.append("Dữ liệu/cấu hình Stage 1–2 đã đổi sau khi chạy Stage 4 (Table 5/6 bị cũ)")
+        reasons.append("Dữ liệu Stage 1–2 / Track B / cấu hình đã đổi sau khi chạy Stage 4 (Table 5/6 bị cũ)")
     if t4_without_s4:
         reasons.append("Đã có Table 4 (Stage 3) nhưng chưa hoàn thành Stage 4 (Table 5 & 6)")
     if s4_without_t4:
@@ -963,10 +1064,12 @@ def _inspect_active_pipeline_state(cfg: Optional[dict] = None) -> dict:
         "stage1_upstream_dirty": stage1_upstream_dirty,
         "stage2_waiting_new_pack": stage2_waiting_new_pack,
         "stage2_stale": s2_stale,
+        "track_b_needs_tx": track_b_needs_tx,
         "has_t4": has_t4,
         "has_weights": has_weights,
         "has_t5": has_t5,
         "has_t6": has_t6,
+        "has_t6_tb": has_t6_tb,
         "stage3_stale": s3_stale,
         "stage4_stale": s4_stale,
         "has_partial_downstream": has_partial_downstream,
@@ -1227,33 +1330,65 @@ def _ensure_vmware_ready_or_prompt(action_label: str, interactive: bool = True) 
 
 
 def cmd_status():
-    """Render comprehensive system status dashboard matching Next-Gen aesthetic."""
+    """Render comprehensive system status dashboard synchronized with live data & hygiene."""
     render_header()
     cfg = load_config()
     git_info = get_git_info()
+    git_id = _get_git_identity_info(cfg)
     pipe_state = _inspect_active_pipeline_state(cfg)
     snaps = _discover_run_snapshots(auto_seed_legacy=True)
     ds_cfg = pipe_state["fingerprint"]["dataset_config"]
 
-    # Section 1: Active Environment & Credentials
+    from src.data_hygiene import inspect_data_hygiene, render_hygiene_summary
+    hygiene = inspect_data_hygiene(
+        base_dir=BASE_DIR,
+        data_dir=DATA_DIR,
+        splits_dir=SPLITS_DIR,
+        eval_dir=EVAL_DIR,
+        kaggle_res_dir=KAGGLE_RES_DIR,
+        runs_dir=RUNS_DIR,
+        vm_bridge_dir=VM_BRIDGE_DIR,
+        vm_pulled_dir=VM_PULLED_DIR,
+        pipe_state=pipe_state,
+        snaps=snaps,
+        cfg=cfg,
+    )
+    issue_codes = hygiene.get("issue_codes") or set()
+
+    # Section 1: Active Environment & Git Identity
     info_table = Table(box=box.SIMPLE, show_header=False, padding=(0, 2))
     info_table.add_column("Key", style="dim cyan", width=24)
     info_table.add_column("Value", style="bold white")
 
-    # Badges
     vm_state = _inspect_vmware_readiness(cfg)
     if vm_state["ready"]:
         vm_badge = f"[bold green on #12281a] 💻 VMWARE READY ({vm_state['vm_name']}) [/] [dim]IP: {vm_state['primary_ip']} | Snap: {vm_state['snapshot']}[/]"
     else:
         vm_badge = f"[bold yellow on #2a200b] ⚠ VMWARE CHƯA ĐỦ ({vm_state['vm_name']}) [/] [dim]Gõ 'v' (vmware) để kiểm tra & xem hướng dẫn[/]"
     info_table.add_row("Execution Target", vm_badge)
+
     tr_b = ds_cfg.get("train_balance", 4.0)
     te_b = ds_cfg.get("test_balance", 1.0)
     tr_b_txt = "all" if float(tr_b) <= 0 else f"1:{float(tr_b):g}"
     te_b_txt = "all" if float(te_b) <= 0 else f"1:{float(te_b):g}"
-    info_table.add_row("Dataset Config", f"seed={ds_cfg.get('seed', 42)} | pilot={ds_cfg.get('pilot_size', 200)} | Tr/V={tr_b_txt}, Te={te_b_txt} | Runs: [cyan]{len(snaps)}[/]")
+    data_sig_txt = pipe_state["fingerprint"].get("data_sig") or "-"
+    info_table.add_row(
+        "Dataset Config",
+        f"seed={ds_cfg.get('seed', 42)} | pilot={ds_cfg.get('pilot_size', 200)} | Tr/V={tr_b_txt}, Te={te_b_txt} | sig=[cyan]{data_sig_txt}[/] | Runs: [cyan]{len(snaps)}[/]",
+    )
     info_table.add_row("Git Repository", f"[link={git_info['remote']}]{git_info['remote']}[/link]")
     info_table.add_row("Git Branch & Sync", f"{git_info['branch']} ➔ {git_info['status']}")
+    if git_id.get("is_git_repo"):
+        id_str = f"{git_id['effective_name'] or '(unset)'} <{git_id['effective_email'] or '(unset)'}> ({git_id['scope']})"
+        if git_id["mismatch_reasons"]:
+            info_table.add_row("Git Commit Identity", f"[bold yellow]⚠ {id_str}[/] [dim]({'; '.join(git_id['mismatch_reasons'])})[/]")
+        else:
+            info_table.add_row("Git Commit Identity", f"[bold green]✔ {id_str}[/]")
+        if git_id.get("last_hash"):
+            info_table.add_row(
+                "Last Git Commit",
+                f"[cyan]{git_id['last_hash']}[/] · [white]{git_id['last_author_name']}[/] — [dim]{git_id['last_subject'][:52]}[/]",
+            )
 
     k_user = _resolve_kaggle_username(cfg)
     has_k_key = bool(_resolve_kaggle_key(cfg))
@@ -1269,7 +1404,7 @@ def cmd_status():
 
     console.print(Panel(info_table, title="[bold]Active Environment & Research Infrastructure[/]", box=box.ROUNDED, border_style="blue"))
 
-    # Section 2: 4 Core Research Phases (Li et al., CCS '19)
+    # Section 2: Dual-Track Pipeline Table (Active Config & Sync vs On Disk / Latest)
     n_raw = _count_raw_scripts()
     raw_zip = os.path.exists(os.path.join(DATA_DIR, "benign_raw.zip"))
     n_clean = count_files(CLEAN_DIR) or _inspect_manifest_count("manifest_clean.jsonl")
@@ -1290,119 +1425,181 @@ def cmd_status():
     has_table5 = pipe_state["has_t5"]
     has_table6 = pipe_state["has_t6"]
 
+    tel_jsonl_p = os.path.join(DATA_DIR, "telemetry_corpus.jsonl")
+    tx_b_p = os.path.join(DATA_DIR, "transactions_track_b.json")
+    has_tel_jsonl = os.path.isfile(tel_jsonl_p)
+    has_tx_b = os.path.isfile(tx_b_p)
+    n_tel = sum(1 for ln in open(tel_jsonl_p, "r", encoding="utf-8", errors="ignore") if ln.strip()) if has_tel_jsonl else 0
+
+    latest_snap = snaps[0] if snaps else None
+    latest_snap_lbl = (
+        f"{latest_snap['name']} ([{'green' if latest_snap['status'] == 'FINISHED' else 'yellow'}]{latest_snap['status']}[/])"
+        if latest_snap else "[dim]NONE[/]"
+    )
+
     pipe_table = Table(box=box.ROUNDED, header_style="bold cyan", border_style="dim", expand=True)
     pipe_table.add_column("Research Phase", style="bold white", width=22)
-    pipe_table.add_column("Scientific Method & Tools", style="cyan", width=30)
-    pipe_table.add_column("Target Artifacts", style="dim", width=26)
-    pipe_table.add_column("Execution Status", justify="center", width=24)
+    pipe_table.add_column("Scientific Method & Tools", style="cyan", width=27)
+    pipe_table.add_column(f"Active (seed={ds_cfg.get('seed', 42)}, {tr_b_txt}/{te_b_txt})", justify="center", width=26)
+    pipe_table.add_column("On Disk / Latest", justify="center", width=25)
 
-    # Phase 1: Theo dõi chuỗi collect -> clean -> split -> pack-vm
-    if pipe_state["raw_pending_clean"]:
+    # Phase 1: Stage 1 Data & Splits (synced with hygiene LEAK / DRIFT / DUPLICATE)
+    if "split_repo_overlap" in issue_codes:
+        st1 = f"[bold red]⚠ LEAK ({hygiene.get('leak_overlap_count', 0)} trùng)[/]"
+    elif "ratio_drift" in issue_codes:
+        st1 = "[bold yellow]↻ DRIFT (Lệch config)[/]"
+    elif pipe_state["raw_pending_clean"]:
         st1 = f"[bold yellow]RAW MỚI ({n_raw:,}) — Cần clean[/]"
     elif pipe_state["clean_pending_split"]:
         st1 = f"[bold yellow]CLEAN MỚI ({n_clean:,}) — Cần split[/]"
     elif pipe_state["split_pending_pack"]:
-        st1 = f"[bold yellow]SPLIT MỚI ({n_pilot} pilot) — Cần pack-vm[/]"
-    elif n_clean > 0 and (n_pilot > 0 or has_stage2_data):
-        st1 = f"[bold green]COMPLETED ({n_clean:,} scripts)[/]"
+        st1 = f"[bold yellow]SPLIT MỚI ({n_pilot} pilot) — pack-vm[/]"
+    elif n_clean > 0 and n_train > 0 and (n_pilot > 0 or has_stage2_data):
+        st1 = f"[bold green]SYNCED ({n_clean:,} scripts)[/]"
     elif n_clean > 0:
         st1 = f"[bold yellow]CLEAN READY ({n_clean:,}) — Cần split[/]"
     elif n_raw > 0 or raw_zip:
         st1 = f"[bold yellow]RAW READY ({n_raw:,} scripts)[/]"
     else:
-        st1 = "[bold red]EMPTY (Need Collect)[/]"
-    pipe_table.add_row(
-        "Stage 1: Data & Splits",
-        "GitHub Crawler, 6-Stage Clean, GroupKFold",
-        f"clean:{n_clean:,} | tr:{n_train:,} | p:{n_pilot}",
-        st1
-    )
+        st1 = "[dim]NOT RUN (Empty)[/]"
+    disk1 = f"clean:{n_clean:,} | tr:{n_train:,} | p:{n_pilot}" if (n_clean or n_train or n_pilot) else (f"raw:{n_raw:,}" if n_raw else "[dim]0 scripts[/]")
+    pipe_table.add_row("Stage 1: Data & Splits", "Crawler, 6-Stage Clean, GroupSplit", st1, disk1)
 
-    # Phase 2: Theo dõi đồng bộ giữa Stage 1 -> pack-vm -> VM upload
-    if pipe_state["stage1_upstream_dirty"]:
-        st2 = "[bold yellow]STALE (Stage 1 mới — Cần pack-vm)[/]"
+    # Phase 2: Stage 2 Obf & Deob
+    if "orphan_stage2" in issue_codes:
+        st2 = "[bold red]✘ ORPHANED (Thiếu S1)[/]"
+    elif pipe_state["stage1_upstream_dirty"]:
+        st2 = "[bold yellow]↻ STALE (S1 mới — Cần pack-vm)[/]"
     elif pipe_state["stage2_stale"]:
-        st2 = "[bold yellow]STALE (Gói pack mới — Chờ serve VM)[/]"
+        st2 = "[bold yellow]↻ STALE (Chờ serve VM mới)[/]"
     elif pipe_state["stage2_waiting_new_pack"] and has_vm_pack:
-        st2 = "[bold yellow]PILOT PACKED MỚI (Chờ serve VM)[/]"
-    elif obf_pairs > 0:
-        st2 = f"[bold green]OBF READY ({obf_pairs:,} files)[/]"
-    elif has_obf_zip:
-        st2 = "[bold green]ZIP READY (An toàn trên Host)[/]"
+        st2 = "[bold yellow]PACK MỚI (Chờ serve VM)[/]"
+    elif obf_pairs > 0 or has_obf_zip:
+        st2 = f"[bold green]SYNCED ({obf_pairs:,} .ps1)[/]" if obf_pairs > 0 else "[bold green]ZIP READY (An toàn)[/]"
+    elif n_feat_rows > 0:
+        st2 = f"[bold green]FEATURES READY ({n_feat_rows:,})[/]"
     elif has_vm_pack:
-        st2 = "[bold yellow]PILOT PACKED (Chờ chạy trong VM)[/]"
+        st2 = "[bold yellow]PILOT PACKED (Chờ VM)[/]"
     else:
-        st2 = "[bold red]CHƯA ĐÓNG GÓI (Cần pack-vm)[/]"
-    pipe_table.add_row(
-        "Stage 2: Obf & Deob",
-        "VMware S1-S4 & C# Deob (--stdin Track A+B)",
-        "data/obfuscated_results.zip" if has_obf_zip else f"data/obfuscated ({obf_pairs:,} .ps1)",
-        st2
+        st2 = "[dim]NOT RUN[/]"
+    disk2 = (
+        f"zip + {obf_pairs:,} .ps1" if (has_obf_zip and obf_pairs > 0)
+        else ("obfuscated_results.zip" if has_obf_zip else (f"{obf_pairs:,} .ps1" if obf_pairs > 0 else (os.path.basename(vm_pack) if vm_pack else "[dim]NONE[/]")))
     )
+    pipe_table.add_row("Stage 2: Obf & Deob", "VMware S1-S4 & C# Deob (--stdin)", st2, disk2)
 
-    # Track B Telemetry row
-    tel_jsonl_p = os.path.join(DATA_DIR, "telemetry_corpus.jsonl")
-    tx_b_p = os.path.join(DATA_DIR, "transactions_track_b.json")
-    has_tel_jsonl = os.path.exists(tel_jsonl_p)
-    n_tel = sum(1 for _ in open(tel_jsonl_p, "r", encoding="utf-8")) if has_tel_jsonl else 0
-    if os.path.exists(tx_b_p) or (pipe_state.get("has_t6") and has_tel_jsonl):
-        st_tb = f"[bold green]READY ({n_tel:,} telemetry)[/]"
+    # Track B Telemetry
+    if "orphan_tx_track_b" in issue_codes:
+        st_tb = "[bold red]✘ ORPHANED (Thiếu JSONL)[/]"
+    elif pipe_state.get("track_b_needs_tx") or ("track_b_missing_tx" in issue_codes) or ("track_b_stale_tx" in issue_codes):
+        st_tb = f"[bold yellow]↻ NEEDS TX ({n_tel:,} — chạy telemetry)[/]"
+    elif "ratio_drift" in issue_codes and has_tel_jsonl:
+        st_tb = f"[bold yellow]↻ DRIFT ({n_tel:,} — lệch tỷ lệ)[/]"
+    elif has_tel_jsonl and has_tx_b:
+        if pipe_state.get("stage4_stale") or not pipe_state.get("has_t6_tb"):
+            st_tb = f"[bold cyan]READY ({n_tel:,}) — Cần detect[/]"
+        else:
+            st_tb = f"[bold green]SYNCED ({n_tel:,} telemetry)[/]"
     elif has_tel_jsonl:
         st_tb = f"[bold yellow]JSONL READY ({n_tel:,}) — Cần detect[/]"
     else:
-        st_tb = "[dim yellow]Chưa tạo (chạy trong VMware hoặc 'telemetry')[/]"
-    pipe_table.add_row(
-        "Track B: Fileless",
-        "4688 Cmdline (-Enc/GZip) & 4104 RAM",
-        "data/telemetry_corpus.jsonl" if has_tel_jsonl else "VMware / transactions.json",
-        st_tb,
-    )
+        st_tb = "[dim]NOT RUN (telemetry)[/]"
+    disk_tb = f"{n_tel:,} rec" + (" + tx_b" if has_tx_b else "") if has_tel_jsonl else ("tx_b (orphan)" if has_tx_b else "[dim]0 telemetry[/]")
+    pipe_table.add_row("Track B: Fileless", "4688 Cmdline & 4104 RAM Unwrap", st_tb, disk_tb)
 
-    # Phase 3: Theo dõi trạng thái khớp dữ liệu/cấu hình hiện tại
+    # Phase 3: Classifier (Table 4)
     feat_label = f"{n_feat_cols} AST Features" if n_feat_cols > 0 else "AST Features"
-    if pipe_state["stage3_stale"]:
-        st3 = "[bold yellow]STALE (Dữ liệu/Config mới — Cần train lại)[/]"
+    if "orphan_eval" in issue_codes and (has_table4 or has_weights):
+        st3 = "[bold red]✘ ORPHANED (Thiếu Stage 2)[/]"
+    elif pipe_state["stage3_stale"]:
+        st3 = "[bold yellow]↻ STALE (Cần train lại)[/]"
     elif has_stage2_data and (has_table4 or has_weights):
-        st3 = f"[bold green]TABLE 4 READY ({n_feat_rows:,} mẫu)[/]" if n_feat_rows > 0 else "[bold green]TABLE 4 GENERATED[/]"
+        st3 = f"[bold green]READY ({n_feat_rows:,} mẫu)[/]" if n_feat_rows > 0 else "[bold green]TABLE 4 READY[/]"
     elif has_stage2_data:
         st3 = "[bold cyan]SẴN SÀNG TRAIN[/]"
     else:
-        st3 = "[dim yellow]PENDING (Cần hoàn thành Stage 2 trước)[/]"
-    pipe_table.add_row(
-        "Stage 3: Classifier",
-        f"{feat_label}, Logistic Regression (T4)",
-        "results/evaluation/lr_weights.json",
-        st3
+        st3 = "[dim]PENDING[/]"
+    disk3 = (
+        f"T4 ({latest_snap['n_samples']:,}m)" if (latest_snap and latest_snap.get("has_t4") and latest_snap.get("n_samples"))
+        else ("table4 + weights" if (has_table4 or has_weights) else "[dim]NONE[/]")
     )
+    pipe_table.add_row("Stage 3: Classifier", f"{feat_label}, Logistic Reg (T4)", st3, disk3)
 
-    # Phase 4: Theo dõi đầy đủ cả Table 5 & Table 6 + độ khớp dữ liệu
-    if pipe_state["stage4_stale"]:
-        st4 = "[bold yellow]STALE (Dữ liệu/Config mới — Cần detect lại)[/]"
-    elif has_stage2_data and (has_table5 and has_table6):
+    # Phase 4: Detection (Table 5 & 6)
+    has_det_inputs = bool(has_stage2_data or has_tel_jsonl)
+    if "orphan_eval" in issue_codes and (has_table5 or has_table6):
+        st4 = "[bold red]✘ ORPHANED (Thiếu input)[/]"
+    elif pipe_state["stage4_stale"]:
+        st4 = "[bold yellow]↻ STALE (Cần detect lại)[/]"
+    elif has_det_inputs and (has_table5 and has_table6):
         st4 = "[bold green]TABLE 5 & 6 READY[/]"
-    elif has_stage2_data and (has_table5 or has_table6):
+    elif has_det_inputs and (has_table5 or has_table6):
         st4 = "[bold yellow]PARTIAL (Thiếu " + ("T6" if has_table5 else "T5") + ")[/]"
-    elif has_stage2_data:
-        st4 = "[bold cyan]SẴN SÀNG CHẠY[/]"
+    elif has_det_inputs:
+        st4 = "[bold cyan]SẴN SÀNG DETECT[/]"
     else:
-        st4 = "[dim yellow]PENDING (Cần hoàn thành Stage 2 & 3)[/]"
-    pipe_table.add_row(
-        "Stage 4: Detection",
-        "AST Sim (T5) & OOA Track A+B (T6A/T6C)",
-        "results/evaluation/detection_report.json",
-        st4
-    )
+        st4 = "[dim]PENDING[/]"
+    pipe_table.add_row("Stage 4: Detection", "AST Sim (T5) & OOA Track A+B (T6)", st4, latest_snap_lbl)
 
     console.print(Panel(pipe_table, title="[bold]Dual-Track Research Pipeline (Track A: CCS '19 · Track B: Fileless)[/]", box=box.ROUNDED, border_style="cyan"))
+
+    # Section 3: Compact Track Coverage & Ratio Sync Breakdown (when data or snapshots exist)
+    if hygiene.get("has_track_a_data") or hygiene.get("has_track_b_data") or snaps:
+        cov_tbl = Table(box=box.SIMPLE, header_style="bold dim cyan", padding=(0, 1), expand=True)
+        cov_tbl.add_column("Track / Data", style="bold white", width=20)
+        cov_tbl.add_column("Raw / Clean", justify="right")
+        cov_tbl.add_column("Splits (Tr / Va / Te / P)", justify="right")
+        cov_tbl.add_column("Stage 2 / Unwrap", justify="right")
+        cov_tbl.add_column("Eval / Hygiene", justify="right")
+
+        a_hyg = "[red]LEAK[/]" if "split_repo_overlap" in issue_codes else ("[yellow]DRIFT[/]" if "ratio_drift" in issue_codes else "[green]OK[/]")
+        a_s2 = f"{n_feat_rows:,}×{n_feat_cols} AST" if n_feat_rows else (f"{obf_pairs:,} .ps1" if obf_pairs else ("ZIP" if has_obf_zip else "0"))
+        cov_tbl.add_row(
+            "[cyan]Track A (.ps1)[/]",
+            f"{n_raw:,} / {n_clean:,}",
+            f"{n_train:,} / {n_val:,} / {n_test:,} / {n_pilot:,}",
+            a_s2,
+            f"T4:{'✔' if has_table4 else '—'} T5:{'✔' if has_table5 else '—'} T6:{'✔' if has_table6 else '—'} ({a_hyg})",
+        )
+        b_tx_cnt = "tx_b ✔" if has_tx_b else "tx_b —"
+        b_hyg = "[green]OK[/]" if (has_tel_jsonl and pipe_state.get("has_t6_tb") and not pipe_state.get("stage4_stale")) else ("[yellow]SYNC[/]" if has_tel_jsonl else "[dim]—[/]")
+        cov_tbl.add_row(
+            "[magenta]Track B (Fileless)[/]",
+            f"{n_tel:,} JSONL",
+            f"Tr 1:{_compute_synced_track_b_ratios(float(tr_b), float(te_b))[0]:g} | Te 1:{_compute_synced_track_b_ratios(float(tr_b), float(te_b))[1]:g}",
+            b_tx_cnt,
+            f"T6-B:{'✔' if pipe_state.get('has_t6_tb') else '—'} ({b_hyg})",
+        )
+        console.print(Panel(cov_tbl, title="[bold]Track Coverage & Data Synchronization[/]", box=box.ROUNDED, border_style="dim"))
+
+    # Section 4: Data Hygiene & Overwrite Policy
+    render_hygiene_summary(console, hygiene)
+
+    # Section 5: Unified Sync & Next Actions Panel (matching Next-Gen & llmxcpg)
+    sync_notes = []
     if pipe_state["has_unfinished_run"]:
-        console.print("[yellow]⚠ Active workspace có kết quả chạy dở hoặc chưa đồng bộ với cấu hình/dữ liệu mới:[/]")
         for r in pipe_state["reasons"]:
-            console.print(f"    [dim]• {r}[/]")
-    console.print("[dim]➔ Gõ [bold green]tree[/] để mở Cây thư mục Output phân cấp chi tiết toàn bộ dataset và artifacts.[/]")
-    console.print("[dim]➔ Gõ [bold yellow]check[/] để chạy Bước kiểm tra tiền điều kiện (Pre-flight Validation) trước khi chạy thực nghiệm.[/]")
-    console.print("[dim]➔ Gõ [bold blue]vmware[/] (hoặc [bold blue]v[/]) để kiểm tra môi trường VMware & xem hướng dẫn kết nối Win10-Lab.[/]")
-    console.print("[dim]➔ Gõ [bold magenta]flow[/] để xem Sơ đồ luồng dữ liệu 2D (S1–S4, VMware, Kaggle, OOA) & chú giải cơ chế bài báo.[/]")
-    console.print("[dim]➔ Gõ [bold cyan]report[/] để xem 4 bảng kết quả, chú giải ngưỡng đọc & chọn giữa các snapshot trong results/runs/.[/]\n")
+            sync_notes.append(f"• [yellow]{r}[/]")
+    for it in hygiene.get("issues") or []:
+        if it["code"] in ("stage2_stale", "eval_stale"):
+            continue
+        sync_notes.append(f"• [yellow][{it['severity']}] {it['scope']}:[/] {it['detail']} ➔ [dim]{it['fix_hint']}[/]")
+
+    if sync_notes:
+        console.print(Panel("\n".join(sync_notes), title="[bold yellow]Trạng Thái Đồng Bộ & Việc Cần Chạy Tiếp[/]", border_style="yellow", box=box.ROUNDED))
+    elif not hygiene.get("has_track_a_data") and not hygiene.get("has_track_b_data"):
+        console.print(Panel(
+            "• Workspace hiện đang sạch (0 data trên đĩa).\n"
+            "• Bắt đầu Track A: [bold cyan]3a (collect)[/] ➔ [bold cyan]3b (clean)[/] ➔ [bold cyan]3c (split)[/] ➔ [bold cyan]4 (pack-vm)[/] ➔ [bold cyan]5 (serve)[/] ➔ [bold cyan]6 (train)[/] ➔ [bold cyan]7 (detect)[/]\n"
+            "• Hoặc chạy Track B Fileless: [bold magenta]t (telemetry)[/] ➔ [bold cyan]7 (detect)[/]",
+            title="[bold cyan]Sẵn Sàng Khởi Chạy Pipeline Mới[/]",
+            border_style="cyan",
+            box=box.ROUNDED,
+        ))
+    else:
+        console.print("[dim green]✔ Toàn bộ dữ liệu, cấu hình & kết quả trên đĩa đang ĐỒNG BỘ tới Stage 4 (không có rò rỉ hay dữ liệu mồ côi).[/]")
+
+    console.print("[dim]➔ Lệnh hữu ích: [bold green]r[/] (resume bước tiếp) | [bold cyan]p[/] (profile) | [bold green]8 tree[/] | [bold yellow]check[/] | [bold blue]v[/] (vmware) | [bold magenta]f[/] (flow) | [bold cyan]10 report[/] | [bold red]reset[/][/]\n")
 
 
 def verify_stage3_prerequisites(interactive: bool = True) -> bool:
@@ -1445,7 +1642,24 @@ def cmd_check():
     check_table.add_column("Đánh giá & Khuyến nghị", style="dim")
 
     # Stage 1 Checks
-    pipe_state = _inspect_active_pipeline_state()
+    cfg = load_config()
+    pipe_state = _inspect_active_pipeline_state(cfg)
+    snaps = _discover_run_snapshots(auto_seed_legacy=True)
+    from src.data_hygiene import inspect_data_hygiene
+    hygiene = inspect_data_hygiene(
+        base_dir=BASE_DIR,
+        data_dir=DATA_DIR,
+        splits_dir=SPLITS_DIR,
+        eval_dir=EVAL_DIR,
+        kaggle_res_dir=KAGGLE_RES_DIR,
+        runs_dir=RUNS_DIR,
+        vm_bridge_dir=VM_BRIDGE_DIR,
+        vm_pulled_dir=VM_PULLED_DIR,
+        pipe_state=pipe_state,
+        snaps=snaps,
+        cfg=cfg,
+    )
+    issue_codes = hygiene.get("issue_codes") or set()
     n_raw = _count_raw_scripts()
     raw_zip = os.path.exists(os.path.join(DATA_DIR, "benign_raw.zip"))
     n_clean = count_files(CLEAN_DIR) or _inspect_manifest_count("manifest_clean.jsonl")
@@ -1457,28 +1671,36 @@ def cmd_check():
     obf_pairs = count_files(obf_dir) if os.path.exists(obf_dir) else 0
     has_obf_zip = bool(pipe_state["fingerprint"].get("obf_zip_path"))
     has_stage2_data = obf_pairs > 0 or has_obf_zip or n_feat_rows > 0
+    has_tel_jsonl = os.path.isfile(os.path.join(DATA_DIR, "telemetry_corpus.jsonl"))
+    has_tx_b = os.path.isfile(os.path.join(DATA_DIR, "transactions_track_b.json"))
 
-    if pipe_state["raw_pending_clean"]:
+    if "split_repo_overlap" in issue_codes:
+        st1_badge = "[bold red]✘ RÒ RỈ (LEAK)[/]"
+        st1_msg = f"Phát hiện {hygiene.get('leak_overlap_count', 0)} mục trùng giữa splits ➔ Chạy '3c (split)' hoặc 'reset stale'"
+    elif "ratio_drift" in issue_codes:
+        st1_badge = "[bold yellow]⚠ LỆCH CONFIG[/]"
+        st1_msg = "Tỷ lệ/seed đã chia khác config.json ➔ Chạy '3c (split)' để đồng bộ"
+    elif pipe_state["raw_pending_clean"]:
         st1_badge = "[bold yellow]⚠ CÓ RAW MỚI[/]"
-        st1_msg = f"Đã cào {n_raw:,} scripts mới ➔ Cần chạy 'clean'"
+        st1_msg = f"Đã cào {n_raw:,} scripts mới ➔ Cần chạy '3b (clean)'"
     elif pipe_state["clean_pending_split"]:
         st1_badge = "[bold yellow]⚠ CÓ CLEAN MỚI[/]"
-        st1_msg = f"Đã lọc {n_clean:,} scripts mới ➔ Cần chạy 'split'"
+        st1_msg = f"Đã lọc {n_clean:,} scripts mới ➔ Cần chạy '3c (split)'"
     elif pipe_state["split_pending_pack"]:
         st1_badge = "[bold yellow]⚠ CHỜ PACK-VM[/]"
-        st1_msg = f"Đã chia tập mới (train={n_train:,}, pilot={n_pilot}) ➔ Cần 'pack-vm'"
+        st1_msg = f"Đã chia tập mới (train={n_train:,}, pilot={n_pilot}) ➔ Cần '4 (pack-vm)'"
     elif n_clean > 0 and (n_pilot > 0 or has_stage2_data):
         st1_badge = "[bold green]✔ ĐẠT CHUẨN (READY)[/]"
         st1_msg = f"Đã có {n_clean:,} script sạch (train={n_train:,}, pilot={n_pilot})"
     elif n_clean > 0:
         st1_badge = "[bold yellow]⚠ CẦN CHIA TẬP[/]"
-        st1_msg = "Đã lọc sạch nhưng chưa chia tập (Cần chạy 'split')"
+        st1_msg = "Đã lọc sạch nhưng chưa chia tập (Cần chạy '3c (split)')"
     elif n_raw > 0 or raw_zip:
         st1_badge = "[bold yellow]⚠ CHƯA LỌC AST[/]"
-        st1_msg = "Đã có dữ liệu thô nhưng chưa lọc 6 tầng (Cần chạy 'clean')"
+        st1_msg = "Đã có dữ liệu thô nhưng chưa lọc 6 tầng (Cần chạy '3b (clean)')"
     else:
         st1_badge = "[bold red]✘ CHƯA ĐỦ DỮ LIỆU[/]"
-        st1_msg = "Chưa có dữ liệu thô (Cần chạy 'collect')"
+        st1_msg = "Chưa có dữ liệu thô (Cần chạy '3a (collect)')"
 
     check_table.add_row(
         "Stage 1: Data & Splits",
@@ -1488,15 +1710,18 @@ def cmd_check():
     )
 
     # Stage 2 Checks
-    if pipe_state["stage1_upstream_dirty"]:
+    if "orphan_stage2" in issue_codes:
+        st2_badge = "[bold red]✘ MỒ CÔI (ORPHAN)[/]"
+        st2_msg = "Có file Stage 2 cũ nhưng thiếu Stage 1 ➔ Chạy 'reset stale'"
+    elif pipe_state["stage1_upstream_dirty"]:
         st2_badge = "[bold yellow]⚠ CẦN ĐÓNG GÓI LẠI[/]"
-        st2_msg = "Stage 1 vừa có dữ liệu/chia tập mới ➔ Cần 'pack-vm' & chạy VM"
+        st2_msg = "Stage 1 vừa có dữ liệu/chia tập mới ➔ Cần '4 (pack-vm)' & chạy VM"
     elif pipe_state["stage2_stale"]:
         st2_badge = "[bold yellow]⚠ ĐÃ CŨ (STALE)[/]"
-        st2_msg = "Đã pack gói mới — cần mở 'serve' & chạy lại trong VMware"
+        st2_msg = "Đã pack gói mới — cần mở '5 (serve)' & chạy lại trong VMware"
     elif pipe_state["stage2_waiting_new_pack"] and has_vm_pack:
         st2_badge = "[bold yellow]⏳ CHỜ CHẠY VM MỚI[/]"
-        st2_msg = "Gói vm_pilot_package.zip mới đã sẵn sàng ➔ Cần 'serve'"
+        st2_msg = "Gói vm_pilot_package.zip mới đã sẵn sàng ➔ Cần '5 (serve)'"
     elif has_obf_zip and obf_pairs == 0:
         st2_badge = "[bold green]✔ ĐÃ HOÀN THÀNH (ZIP)[/]"
         st2_msg = "Đã lưu an toàn trong data/obfuscated_results.zip (không bung file độc ra đĩa)"
@@ -1505,31 +1730,52 @@ def cmd_check():
         st2_msg = f"Đã nhận {obf_pairs:,} file từ máy ảo VMware"
     elif has_vm_pack:
         st2_badge = "[bold yellow]⏳ CHỜ CHẠY TRONG VM[/]"
-        st2_msg = "Đã pack zip ➔ Cần mở Webserver & chạy trong VM"
-    else:
+        st2_msg = "Đã pack zip ➔ Cần mở '5 (serve)' & chạy trong VM"
+    elif n_pilot > 0:
         st2_badge = "[bold red]✘ CHƯA ĐÓNG GÓI[/]"
-        st2_msg = "Cần chạy 'pack-vm' để đóng gói bộ công cụ cho VMware"
+        st2_msg = "Đã có pilot ➔ Cần chạy '4 (pack-vm)' cho VMware"
+    else:
+        st2_badge = "[dim]○ CHỜ STAGE 1[/]"
+        st2_msg = "Hoàn thành Stage 1 (collect ➔ clean ➔ split) trước khi đóng gói VMware"
 
     check_table.add_row(
         "Stage 2: VMware Lab",
-        "vm_pilot_package.zip ➔ data/obfuscated",
+        "vm_pilot_package.zip ➔ features.csv",
         st2_badge,
         st2_msg
     )
+
+    # Track B Check
+    if "orphan_tx_track_b" in issue_codes:
+        tb_badge = "[bold red]✘ MỒ CÔI[/]"
+        tb_msg = "Còn transactions_track_b.json nhưng thiếu JSONL ➔ Chạy 'reset stale'"
+    elif pipe_state.get("track_b_needs_tx"):
+        tb_badge = "[bold yellow]⚠ CHỜ TX[/]"
+        tb_msg = "telemetry_corpus.jsonl mới ➔ Chạy 't (telemetry)' để trích transactions"
+    elif has_tel_jsonl and has_tx_b:
+        tb_badge = "[bold green]✔ ĐỒNG BỘ[/]"
+        tb_msg = "Đã sẵn sàng dữ liệu Fileless 4688/4104 cho Stage 4 ('7 detect')"
+    else:
+        tb_badge = "[dim]○ CHƯA TẠO[/]"
+        tb_msg = "Tùy chọn: Chạy 't (telemetry)' hoặc tạo trong VMware"
+    check_table.add_row("Track B: Fileless", "telemetry_corpus.jsonl + tx_b", tb_badge, tb_msg)
 
     # Stage 3 Checks
     has_table4 = pipe_state["has_t4"]
     has_weights = pipe_state["has_weights"]
 
-    if pipe_state["stage3_stale"]:
+    if "orphan_eval" in issue_codes and (has_table4 or has_weights):
+        st3_badge = "[bold red]✘ MỒ CÔI (ORPHAN)[/]"
+        st3_msg = "Còn Table 4 cũ nhưng thiếu Stage 2 ➔ Chạy 'reset stale'"
+    elif pipe_state["stage3_stale"]:
         st3_badge = "[bold yellow]⚠ ĐÃ CŨ (STALE)[/]"
-        st3_msg = "Dữ liệu/cấu hình mới hơn Table 4 hiện có ➔ Cần chạy lại 'train'"
+        st3_msg = "Dữ liệu/cấu hình mới hơn Table 4 hiện có ➔ Cần chạy lại '6 (train)'"
     elif n_feat_rows > 0 and (has_table4 or has_weights):
         st3_badge = "[bold green]✔ HOÀN THÀNH THẬT[/]"
         st3_msg = f"Đã huấn luyện Table 4 trên {n_feat_rows:,} mẫu ({n_feat_cols} features)"
     elif n_feat_rows > 0:
         st3_badge = "[bold cyan]● SẴN SÀNG CHẠY[/]"
-        st3_msg = f"Đã có features.csv ({n_feat_rows:,} mẫu) ➔ Có thể chạy 'train'"
+        st3_msg = f"Đã có features.csv ({n_feat_rows:,} mẫu) ➔ Có thể chạy '6 (train)'"
     else:
         st3_badge = "[bold red]✘ CHƯA ĐỦ ĐIỀU KIỆN[/]"
         st3_msg = "BỊ KHÓA: Cần trích xuất data/features.csv từ Stage 2!"
@@ -1544,54 +1790,39 @@ def cmd_check():
     # Stage 4 Checks
     has_table5 = pipe_state["has_t5"]
     has_table6 = pipe_state["has_t6"]
+    has_det_inputs = bool(has_stage2_data or has_tel_jsonl)
 
-    if pipe_state["stage4_stale"]:
+    if "orphan_eval" in issue_codes and (has_table5 or has_table6):
+        st4_badge = "[bold red]✘ MỒ CÔI (ORPHAN)[/]"
+        st4_msg = "Còn Table 5/6 cũ nhưng thiếu dữ liệu nguồn ➔ Chạy 'reset stale'"
+    elif pipe_state["stage4_stale"]:
         st4_badge = "[bold yellow]⚠ ĐÃ CŨ (STALE)[/]"
-        st4_msg = "Dữ liệu/cấu hình mới hơn Table 5/6 hiện có ➔ Cần chạy lại 'detect'"
-    elif has_stage2_data and (has_table5 and has_table6):
+        st4_msg = "Dữ liệu/cấu hình mới hơn Table 5/6 hiện có ➔ Cần chạy lại '7 (detect)'"
+    elif has_det_inputs and (has_table5 and has_table6):
         st4_badge = "[bold green]✔ HOÀN THÀNH THẬT[/]"
         st4_msg = "Đã đo độ tương đồng AST Table 5 & luật OOA Table 6"
-    elif has_stage2_data and (has_table5 or has_table6):
+    elif has_det_inputs and (has_table5 or has_table6):
         st4_badge = "[bold yellow]⏳ CHẠY DỞ[/]"
-        st4_msg = "Mới có " + ("Table 5" if has_table5 else "Table 6") + " ➔ Gõ 'detect' để hoàn tất"
-    elif has_stage2_data:
+        st4_msg = "Mới có " + ("Table 5" if has_table5 else "Table 6") + " ➔ Gõ '7 (detect)' để hoàn tất"
+    elif has_det_inputs:
         st4_badge = "[bold cyan]● SẴN SÀNG CHẠY[/]"
-        st4_msg = "Đủ dữ liệu Stage 2 ➔ Có thể chạy 'detect'"
+        st4_msg = "Đủ dữ liệu đầu vào ➔ Có thể chạy '7 (detect)'"
     else:
         st4_badge = "[bold red]✘ CHƯA ĐỦ ĐIỀU KIỆN[/]"
-        st4_msg = "BỊ KHÓA: Cần dữ liệu Stage 2"
+        st4_msg = "BỊ KHÓA: Cần dữ liệu Stage 2 hoặc Track B"
 
     check_table.add_row(
         "Stage 4: Attack Detector",
-        "data/obfuscated + lr_weights.json",
+        "obfuscated / transactions ➔ Table 5 & 6",
         st4_badge,
         st4_msg
     )
 
     console.print(Panel(check_table, box=box.ROUNDED, border_style="cyan"))
 
-    # Next action suggestion box
-    if pipe_state["raw_pending_clean"] or (n_clean == 0 and (n_raw > 0 or raw_zip)):
-        advice = "[bold yellow]Khuyến nghị bước tiếp theo:[/] Gõ [bold cyan]clean[/] để lọc AST tĩnh 6 tầng & chuẩn bị Track A (.ps1)."
-    elif pipe_state["clean_pending_split"] or (n_clean > 0 and n_pilot == 0 and not has_stage2_data):
-        advice = "[bold yellow]Khuyến nghị bước tiếp theo:[/] Gõ [bold cyan]split[/] để chia train/val/test/pilot chống rò rỉ theo repo."
-    elif pipe_state["split_pending_pack"] or (n_pilot > 0 and not has_vm_pack):
-        advice = "[bold yellow]Khuyến nghị bước tiếp theo:[/] Gõ [bold cyan]pack-vm[/] để đóng gói tập pilot mới nhất cho VMware."
-    elif not has_stage2_data or pipe_state["stage2_stale"] or pipe_state["stage2_waiting_new_pack"]:
-        advice = (
-            "[bold green]Khuyến nghị bước tiếp theo (QUAN TRỌNG NHẤT):[/]\n"
-            "• Gõ [bold cyan]serve[/] để bật Web Server trên máy thật.\n"
-            "• Mở máy ảo VMware Win10, chạy [bold yellow]irm http://192.168.200.1:8080/vm_run_pipeline.ps1 | iex[/]\n"
-            "• Chờ máy ảo làm rối S1–S4, giải rối C# và đẩy kết quả về Host."
-        )
-    elif pipe_state["stage3_stale"] or not (has_table4 or has_weights):
-        advice = "[bold yellow]Khuyến nghị bước tiếp theo:[/] Dữ liệu giải rối đã có! Gõ [bold cyan]train[/] để huấn luyện lại Table 4."
-    elif pipe_state["stage4_stale"] or not (has_table5 and has_table6):
-        advice = "[bold green]Khuyến nghị bước tiếp theo:[/] Gõ [bold cyan]detect[/] để chạy Stage 4 (Table 5 AST Sim & Table 6 OOA)."
-    else:
-        advice = "[bold green]✔ Toàn bộ 4 Stage đang đồng bộ![/] Gõ [bold cyan]report[/] để xem 4 bảng kết quả."
-
-    console.print(Panel(advice, title="[bold green]HÀNH ĐỘNG TIẾP THEO KHUYẾN NGHỊ[/]", box=box.ROUNDED, border_style="green"))
+    # Next action suggestion box synced with _compute_next_step_hint()
+    hint_title, hint_body, _, hint_style = _compute_next_step_hint(cfg)
+    console.print(Panel(hint_body, title=f"[bold {hint_style}]HÀNH ĐỘNG TIẾP THEO: {hint_title}[/]", box=box.ROUNDED, border_style=hint_style))
     if sys.stdin.isatty():
         Prompt.ask("\n[dim]Nhấn Enter để quay lại...[/]", default="")
 
@@ -1633,57 +1864,45 @@ def render_output_tree():
     else:
         d_tree.add("[dim yellow]📁 benign_raw/[/] [dim](Chưa có dữ liệu thô - dùng lệnh 'collect')[/]")
 
-    # 1.2 benign_clean
-    if os.path.isdir(CLEAN_DIR):
-        clean_count = 0
-        clean_bytes = 0
-        clean_samples = []
-        with os.scandir(CLEAN_DIR) as it:
-            for entry in it:
-                if entry.is_file() and entry.name.endswith(".ps1"):
-                    clean_count += 1
-                    clean_bytes += entry.stat().st_size
-                    if len(clean_samples) < 3:
-                        clean_samples.append((entry.name, entry.stat().st_size))
-        if clean_count > 0:
-            clean_node = d_tree.add(f"[bold green]📁 benign_clean/[/] [dim]({clean_count:,} script đã lọc 6 tầng AST - {clean_bytes / (1024*1024):.1f} MB)[/]")
-            for cname, csize in clean_samples:
-                clean_node.add(f"[dim green]{cname}[/] [dim magenta]({csize} B)[/]")
-            if clean_count > 3:
-                clean_node.add(f"[dim italic]... và {clean_count - 3:,} script sạch khác ...[/]")
-        else:
-            d_tree.add("[dim yellow]📁 benign_clean/[/] [dim](Chưa lọc - dùng lệnh 'clean')[/]")
+    # 1.2 clean Track A (data/benign & data/malicious, plus legacy benign_clean if present)
+    n_clean_ben = count_files(os.path.join(DATA_DIR, "benign"))
+    n_clean_mal = count_files(os.path.join(DATA_DIR, "malicious"))
+    n_clean_mf = _inspect_manifest_count("manifest_clean.jsonl")
+    if n_clean_ben > 0 or n_clean_mal > 0 or n_clean_mf > 0:
+        d_tree.add(
+            f"[bold green]📁 clean Track A (benign/ & malicious/)[/] "
+            f"[dim](ben={n_clean_ben:,}, mal={n_clean_mal:,}, manifest={n_clean_mf:,})[/]"
+        )
+    elif os.path.isdir(CLEAN_DIR) and count_files(CLEAN_DIR) > 0:
+        d_tree.add(f"[bold green]📁 benign_clean/[/] [dim]({count_files(CLEAN_DIR):,} scripts)[/]")
     else:
-        d_tree.add("[dim yellow]📁 benign_clean/[/] [dim](Chưa lọc - dùng lệnh 'clean')[/]")
+        d_tree.add("[dim yellow]📁 clean Track A/[/] [dim](Chưa lọc - dùng lệnh '3b clean')[/]")
 
     # 1.3 splits
-    s_tree = d_tree.add("[bold magenta]📁 splits/ (Phân Tập Huấn Luyện & Đánh Giá GroupKFold)[/]")
+    s_tree = d_tree.add("[bold magenta]📁 splits/ (Phân Tập Huấn Luyện & Đánh Giá GroupSplit)[/]")
     for part in ["train", "val", "test", "pilot"]:
         p_dir = os.path.join(SPLITS_DIR, part)
         badge = "✈️" if part == "pilot" else "📄"
-        if os.path.isdir(p_dir):
-            p_count = 0
-            p_samples = []
-            with os.scandir(p_dir) as it:
-                for entry in it:
-                    if entry.is_file() and entry.name.endswith(".ps1"):
-                        p_count += 1
-                        if len(p_samples) < 2:
-                            p_samples.append(entry.name)
-            if p_count > 0:
-                p_node = s_tree.add(f"[bold cyan]{badge} {part}/[/] [dim]({p_count:,} scripts)[/]")
-                for pname in p_samples:
-                    p_node.add(f"[dim]{pname}[/]")
-                if p_count > 2:
-                    p_node.add(f"[dim italic]... và {p_count - 2:,} script khác ...[/]")
-            else:
-                s_tree.add(f"[dim]{badge} {part}/ (Chưa chia tập - dùng lệnh 'split')[/]")
+        p_count = count_files(p_dir) if os.path.isdir(p_dir) else _inspect_manifest_count(f"manifest_{part}.jsonl")
+        if p_count > 0:
+            s_tree.add(f"[bold cyan]{badge} {part}/[/] [dim]({p_count:,} scripts)[/]")
         else:
-            s_tree.add(f"[dim]{badge} {part}/ (Chưa chia tập - dùng lệnh 'split')[/]")
+            s_tree.add(f"[dim]{badge} {part}/ (Chưa chia tập - dùng lệnh '3c split')[/]")
 
     p_index = os.path.join(DATA_DIR, "parse_index.jsonl")
     if os.path.exists(p_index):
         d_tree.add(f"[bold white]📄 parse_index.jsonl[/] [dim]({os.path.getsize(p_index) / (1024*1024):.2f} MB)[/]")
+    for extra_fn, extra_lbl in [
+        ("features.csv", "Ma trận AST Stage 2–3"),
+        ("transactions.json", "Transactions OOA tổng hợp"),
+        ("telemetry_corpus.jsonl", "Track B Fileless Telemetry"),
+        ("transactions_track_b.json", "Transactions Track B"),
+    ]:
+        extra_p = os.path.join(DATA_DIR, extra_fn)
+        if os.path.isfile(extra_p):
+            sz_mb = os.path.getsize(extra_p) / (1024 * 1024)
+            sz_txt = f"{sz_mb:.2f} MB" if sz_mb >= 1.0 else f"{os.path.getsize(extra_p) / 1024:.1f} KB"
+            d_tree.add(f"[bold green]📄 {extra_fn}[/] [dim]({sz_txt} • {extra_lbl})[/]")
 
     # 1.4 Track A Paper CCS '19 (benign / malicious) & obfuscated
     for cls_name, cls_icon in [("benign", "🟢"), ("malicious", "🔴")]:
@@ -2077,98 +2296,89 @@ def cmd_clean_results():
 
 
 def cmd_reset_data(target: str = "interactive"):
-    """Safely reset or delete data subsets (raw, clean, splits, or all)."""
+    """Status-driven data cleanup & selective reset across Track A, Track B, Stage 2, and Results."""
     render_header()
+    from src.data_hygiene import inspect_data_hygiene, cleanup_workspace_scope
+    hygiene = inspect_data_hygiene(
+        base_dir=BASE_DIR,
+        data_dir=DATA_DIR,
+        splits_dir=SPLITS_DIR,
+        eval_dir=EVAL_DIR,
+        kaggle_res_dir=KAGGLE_RES_DIR,
+        runs_dir=RUNS_DIR,
+        vm_bridge_dir=VM_BRIDGE_DIR,
+        vm_pulled_dir=VM_PULLED_DIR,
+        pipe_state=_inspect_active_pipeline_state(),
+        snaps=_discover_run_snapshots(auto_seed_legacy=True),
+        cfg=load_config(),
+    )
+    n_issues = len(hygiene.get("issues") or [])
+    issue_hint = (
+        f"[bold yellow]Đang phát hiện {n_issues} mục cũ / mồ côi / trùng theo status[/]"
+        if n_issues
+        else "[green]Không phát hiện file cũ mồ côi hoặc trùng lặp theo status[/]"
+    )
     console.print(Panel(
-        "[bold red]── QUẢN LÝ & RESET DỮ LIỆU (DATA CLEANUP & RESET) ───────────[/]\n"
-        "Xóa dữ liệu để chuẩn bị thu thập lại repos mới hoặc chạy lại pipeline làm sạch.",
-        border_style="red"
+        "[bold red]── QUẢN LÝ, DỌN TRÙNG & RESET DỮ LIỆU THEO STATUS ───────────[/]\n"
+        f"• Trạng thái hiện tại: {issue_hint}\n"
+        "• Mọi thao tác đều hiển thị [bold white]Xem trước danh sách file + dung lượng[/] trước khi xóa.",
+        border_style="red",
     ))
 
     if target == "interactive":
-        console.print("[yellow]Chọn phạm vi dữ liệu muốn xóa:[/]")
-        console.print("  [bold white]1[/] : [bold red]Reset toàn bộ data (Xóa raw, clean, splits, vm package)[/]")
-        console.print("  [bold white]2[/] : [bold yellow]Xóa dữ liệu thô (Chỉ xóa data/benign_raw)[/]")
-        console.print("  [bold white]3[/] : [bold yellow]Xóa dữ liệu sạch (Chỉ xóa data/benign_clean để lọc lại)[/]")
-        console.print("  [bold white]4[/] : [bold yellow]Xóa tập chia (Chỉ xóa data/splits để chia lại)[/]")
-        console.print("  [bold white]5[/] : [bold yellow]Xóa kết quả giải mã AST (results/deobfuscated theo ngày để chạy lại)[/]")
+        console.print("[yellow]Chọn phạm vi dữ liệu muốn dọn / reset:[/]")
+        console.print("  [bold green]1[/] : [bold white]Dọn thông minh theo Status (Smart Stale Clean)[/] — xóa dữ liệu cũ, mồ côi, trùng repo/eval (giữ phần còn hợp lệ)")
+        console.print("  [bold white]2[/] : [bold yellow]Reset toàn bộ Track A[/] (raw, clean, splits, obfuscated*, features.csv, vm_bridge, eval cũ — giữ Track B)")
+        console.print("  [bold white]3[/] : [bold magenta]Reset chỉ Track B[/] (telemetry_corpus.jsonl, TELEMETRY_CARD, transactions_track_b)")
+        console.print("  [bold white]4[/] : Dọn dữ liệu thô (chỉ data/benign_raw & data/malicious_raw)")
+        console.print("  [bold white]5[/] : Dọn dữ liệu sạch Track A (clean & manifest_clean để lọc lại)")
+        console.print("  [bold white]6[/] : Dọn tập chia Splits (data/splits & manifest_train/val/test/pilot để chia lại)")
+        console.print("  [bold white]7[/] : Dọn Stage 2 & VM Bridge (obfuscated*, features.csv, _kaggle_dataset, vm_*)")
+        console.print("  [bold white]8[/] : Quản lý kết quả thực nghiệm (results/runs/, evaluation — mở 'clean-results')")
+        console.print("  [bold white]9[/] : [bold red]Reset TOÀN BỘ sạch 100% (data/ + results/ như repo mới)[/]")
         console.print("  [bold white]0[/] : [dim]Hủy / Quay lại[/]")
 
-        opt = Prompt.ask("\n[bold cyan]Lựa chọn (0-5)[/]", default="0")
-        if opt == "1":
-            target = "all"
-        elif opt == "2":
-            target = "raw"
-        elif opt == "3":
-            target = "clean"
-        elif opt == "4":
-            target = "splits"
-        elif opt == "5":
+        opt = Prompt.ask("\n[bold cyan]Lựa chọn (0-9)[/]", choices=["0", "1", "2", "3", "4", "5", "6", "7", "8", "9"], default="1" if n_issues else "0").strip()
+        scope_map = {
+            "1": "stale",
+            "2": "track_a",
+            "3": "track_b",
+            "4": "raw",
+            "5": "clean",
+            "6": "splits",
+            "7": "stage2",
+            "9": "all",
+        }
+        if opt == "8":
             cmd_clean_results()
             return
-        else:
+        if opt not in scope_map:
             console.print("[dim]Đã hủy thao tác xóa dữ liệu.[/]")
             return
+        target = scope_map[opt]
 
-    def safe_delete(path: str, desc: str):
-        if os.path.exists(path):
-            try:
-                if os.path.isdir(path):
-                    shutil.rmtree(path, ignore_errors=True)
-                else:
-                    os.remove(path)
-                console.print(f"[bold green]✔ Đã xóa:[/] {desc} ({path})")
-            except Exception as e:
-                console.print(f"[bold red]✘ Lỗi khi xóa {desc}:[/] {e}")
-
-    if target == "all":
-        if Confirm.ask("[bold red]CẢNH BÁO: Bạn có chắc chắn muốn xóa TOÀN BỘ dữ liệu data/ không?[/]"):
-            safe_delete(RAW_DIR, "Tập thô benign_raw")
-            safe_delete(os.path.join(DATA_DIR, "malicious_raw"), "Tập thô malicious_raw")
-            safe_delete(os.path.join(DATA_DIR, "benign_raw.zip"), "File nén benign_raw.zip")
-            safe_delete(CLEAN_DIR, "Tập sạch benign_clean")
-            safe_delete(os.path.join(DATA_DIR, "benign"), "Tập sạch data/benign")
-            safe_delete(os.path.join(DATA_DIR, "malicious"), "Tập sạch data/malicious")
-            safe_delete(os.path.join(DATA_DIR, "manifest_clean.jsonl"), "Manifest clean")
-            safe_delete(SPLITS_DIR, "Tập chia splits")
-            safe_delete(os.path.join(VM_BRIDGE_DIR, "vm_pilot_package.zip"), "Gói vm_pilot_package.zip")
-            safe_delete(os.path.join(RESULTS_DIR, "vm_pilot_package.zip"), "Gói vm_pilot_package.zip (cũ)")
-            safe_delete(_stage1_meta_path(), "Metadata Stage 1")
-            safe_delete(_pack_meta_path(), "Metadata gói VM")
-            safe_delete(_vm_sync_meta_path(), "Metadata đồng bộ VM")
-            console.print("[bold green]✔ Đã reset toàn bộ dữ liệu sạch sẽ![/]\n")
-
-    elif target == "raw":
-        if Confirm.ask("Xác nhận xóa thư mục thô data/benign_raw?"):
-            safe_delete(RAW_DIR, "Tập thô benign_raw")
-            safe_delete(os.path.join(DATA_DIR, "malicious_raw"), "Tập thô malicious_raw")
-            safe_delete(os.path.join(DATA_DIR, "benign_raw.zip"), "File nén benign_raw.zip")
-            s1 = _read_json_dict(_stage1_meta_path())
-            if s1:
-                for k in ("raw_ts", "raw_updated_at", "raw_count", "raw_zip_sha256"):
-                    s1.pop(k, None)
-                _write_json_dict(_stage1_meta_path(), s1)
-
-    elif target == "clean":
-        if Confirm.ask("Xác nhận xóa thư mục sạch benign_clean / benign / malicious?"):
-            safe_delete(CLEAN_DIR, "Tập sạch benign_clean")
-            safe_delete(os.path.join(DATA_DIR, "benign"), "Tập sạch data/benign")
-            safe_delete(os.path.join(DATA_DIR, "malicious"), "Tập sạch data/malicious")
-            safe_delete(os.path.join(DATA_DIR, "manifest_clean.jsonl"), "Manifest clean")
-            s1 = _read_json_dict(_stage1_meta_path())
-            if s1:
-                for k in ("clean_ts", "clean_updated_at", "clean_raw_ts", "clean_count", "manifest_clean_sha256"):
-                    s1.pop(k, None)
-                _write_json_dict(_stage1_meta_path(), s1)
-
-    elif target == "splits":
-        if Confirm.ask("Xác nhận xóa thư mục data/splits?"):
-            safe_delete(SPLITS_DIR, "Tập chia splits")
-            s1 = _read_json_dict(_stage1_meta_path())
-            if s1:
-                for k in ("split_ts", "split_updated_at", "split_clean_sha256", "pilot_sig", "train_count", "val_count", "test_count", "pilot_count"):
-                    s1.pop(k, None)
-                _write_json_dict(_stage1_meta_path(), s1)
+    cleanup_workspace_scope(
+        scope=target,
+        console=console,
+        base_dir=BASE_DIR,
+        data_dir=DATA_DIR,
+        raw_dir=RAW_DIR,
+        clean_dir=CLEAN_DIR,
+        splits_dir=SPLITS_DIR,
+        results_dir=RESULTS_DIR,
+        eval_dir=EVAL_DIR,
+        kaggle_res_dir=KAGGLE_RES_DIR,
+        runs_dir=RUNS_DIR,
+        vm_bridge_dir=VM_BRIDGE_DIR,
+        vm_pulled_dir=VM_PULLED_DIR,
+        hygiene=hygiene,
+        interactive=True,
+        meta_paths={
+            "stage1": _stage1_meta_path(),
+            "pack": _pack_meta_path(),
+            "vm_sync": _vm_sync_meta_path(),
+        },
+    )
 
 
 def _choose_execution_mode(task_label: str) -> str:
@@ -2207,9 +2417,39 @@ def cmd_collect(max_repos: Optional[int] = None, token: Optional[str] = None):
         border_style="cyan"
     ))
     target_ds = Prompt.ask("Chọn loại dữ liệu muốn thu ([green]benign[/] / [red]malicious[/] / [yellow]both[/])", default="benign").strip().lower()
+    from src.data_hygiene import guard_stage_overwrite
+    mal_raw_dir = os.path.join(DATA_DIR, "malicious_raw")
+    raw_items = []
+    if target_ds in ["benign", "both"]:
+        raw_items.extend([
+            ("Thư mục thô benign_raw", RAW_DIR),
+            ("File nén benign_raw.zip", os.path.join(DATA_DIR, "benign_raw.zip")),
+        ])
+    if target_ds in ["malicious", "both"]:
+        raw_items.append(("Thư mục thô malicious_raw", mal_raw_dir))
+
+    def _clear_raw_meta():
+        s1 = _read_json_dict(_stage1_meta_path())
+        if s1:
+            for k in ("raw_ts", "raw_updated_at", "raw_count", "raw_zip_sha256"):
+                s1.pop(k, None)
+            _write_json_dict(_stage1_meta_path(), s1)
+
+    ow_mode = guard_stage_overwrite(
+        console=console,
+        stage_label=f"Thu thập dữ liệu thô ({target_ds})",
+        existing_items=raw_items,
+        status_hint=f"Hiện có {_count_raw_scripts():,} script thô trên đĩa.",
+        interactive=sys.stdin.isatty(),
+        allow_append=True,
+        clean_callback=_clear_raw_meta,
+    )
+    if ow_mode == "cancel":
+        return
+
     if target_ds in ["malicious", "both"]:
         mal_script = os.path.join(SCRIPTS_DIR, "collect_malicious.py")
-        p_mal = subprocess.run([sys.executable, mal_script, "--out-dir", os.path.join(DATA_DIR, "malicious_raw")])
+        p_mal = subprocess.run([sys.executable, mal_script, "--out-dir", mal_raw_dir])
         if p_mal.returncode == 0:
             _record_stage1_meta("collect", target=target_ds)
         if target_ds == "malicious":
@@ -2275,6 +2515,33 @@ def cmd_clean(skip_parse: bool = False):
     has_raw = os.path.exists(RAW_DIR) or os.path.exists(os.path.join(DATA_DIR, "malicious_raw"))
     if not has_raw:
         console.print(f"[bold red]✘ Chưa tìm thấy dữ liệu thô trong {RAW_DIR} hoặc data/malicious_raw. Hãy thu thập trước![/]")
+        return
+
+    from src.data_hygiene import guard_stage_overwrite
+
+    def _clear_clean_meta():
+        s1 = _read_json_dict(_stage1_meta_path())
+        if s1:
+            for k in ("clean_ts", "clean_updated_at", "clean_raw_ts", "clean_count", "manifest_clean_sha256"):
+                s1.pop(k, None)
+            _write_json_dict(_stage1_meta_path(), s1)
+
+    ow_clean = guard_stage_overwrite(
+        console=console,
+        stage_label="Lọc sạch AST Track A (clean)",
+        existing_items=[
+            ("Dữ liệu sạch data/benign", os.path.join(DATA_DIR, "benign")),
+            ("Dữ liệu sạch data/malicious", os.path.join(DATA_DIR, "malicious")),
+            ("Dữ liệu sạch cũ benign_clean", CLEAN_DIR),
+            ("Manifest clean", os.path.join(DATA_DIR, "manifest_clean.jsonl")),
+            ("Data Card", os.path.join(DATA_DIR, "DATA_CARD.md")),
+        ],
+        status_hint="Lọc sạch sẽ khử trùng lặp SHA-256 + AST hash và tạo lại manifest_clean.jsonl mới.",
+        interactive=sys.stdin.isatty(),
+        allow_append=False,
+        clean_callback=_clear_clean_meta,
+    )
+    if ow_clean == "cancel":
         return
 
     clean_script = os.path.join(SCRIPTS_DIR, "clean_benign.py")
@@ -2369,8 +2636,8 @@ def _prompt_split_ratios(
 
 
 def cmd_split(
-    seed: int = 42,
-    pilot_size: int = 200,
+    seed: Optional[int] = None,
+    pilot_size: Optional[int] = None,
     train_balance: Optional[float] = None,
     test_balance: Optional[float] = None,
 ):
@@ -2382,6 +2649,9 @@ def cmd_split(
         return
 
     cfg = load_config()
+    ds_cfg = cfg.get("dataset") or {}
+    seed = int(ds_cfg.get("seed", 42) if seed is None else seed)
+    pilot_size = int(ds_cfg.get("pilot_size", 200) if pilot_size is None else pilot_size)
     tr_bal, val_bal, te_bal = _prompt_split_ratios(cfg, train_balance=train_balance, test_balance=test_balance)
     tr_lbl = "all (cap 80)" if tr_bal <= 0 else f"1:{tr_bal:g}"
     te_lbl = "all (cap 80)" if te_bal <= 0 else f"1:{te_bal:g}"
@@ -2396,6 +2666,36 @@ def cmd_split(
     manifest_legacy = os.path.join(CLEAN_DIR, "manifest_clean.jsonl")
     if not os.path.exists(manifest_track_a) and not os.path.exists(manifest_legacy):
         console.print("[bold red]✘ Chưa có manifest_clean.jsonl. Hãy chạy lệnh 'clean' trước![/]")
+        return
+
+    from src.data_hygiene import guard_stage_overwrite
+
+    def _clear_split_meta():
+        s1 = _read_json_dict(_stage1_meta_path())
+        if s1:
+            for k in ("split_ts", "split_updated_at", "split_clean_sha256", "pilot_sig", "train_count", "val_count", "test_count", "pilot_count"):
+                s1.pop(k, None)
+            _write_json_dict(_stage1_meta_path(), s1)
+
+    ow_split = guard_stage_overwrite(
+        console=console,
+        stage_label="Chia tập Train/Val/Test/Pilot (split)",
+        existing_items=[
+            ("Thư mục tập chia data/splits", SPLITS_DIR),
+            ("Lưu trữ malicious splits", os.path.join(DATA_DIR, "archives")),
+            ("Manifest train cũ", os.path.join(DATA_DIR, "manifest_train.jsonl")),
+            ("Manifest val cũ", os.path.join(DATA_DIR, "manifest_val.jsonl")),
+            ("Manifest test cũ", os.path.join(DATA_DIR, "manifest_test.jsonl")),
+            ("Manifest pilot cũ", os.path.join(DATA_DIR, "manifest_pilot.jsonl")),
+            ("Tóm tắt split cũ", os.path.join(DATA_DIR, "SPLIT_SUMMARY.md")),
+            ("Thông số tỷ lệ cũ", os.path.join(DATA_DIR, "split_ratios.json")),
+        ],
+        status_hint="Luôn xóa sạch tập chia cũ để đảm bảo 0 repo trùng (leak-free) và đồng bộ tỷ lệ mới.",
+        interactive=sys.stdin.isatty(),
+        allow_append=False,
+        clean_callback=_clear_split_meta,
+    )
+    if ow_split == "cancel":
         return
 
     split_script = os.path.join(SCRIPTS_DIR, "split_dataset.py")
@@ -2459,6 +2759,33 @@ def cmd_telemetry(
 
     tel_script = os.path.join(SCRIPTS_DIR, "collect_telemetry.py")
     out_jsonl = os.path.join(DATA_DIR, "telemetry_corpus.jsonl")
+    out_tx = os.path.join(DATA_DIR, "transactions.json")
+    out_tx_b = os.path.join(DATA_DIR, "transactions_track_b.json")
+    tel_card = os.path.join(DATA_DIR, "TELEMETRY_CARD.md")
+
+    from src.data_hygiene import guard_stage_overwrite, _strip_transactions_by_track
+
+    def _clear_track_b_tx():
+        for tx_cand in (out_tx, os.path.join(VM_PULLED_DIR, "transactions.json")):
+            if os.path.isfile(tx_cand):
+                _strip_transactions_by_track(tx_cand, "fileless_telemetry", console=console)
+
+    ow_tel = guard_stage_overwrite(
+        console=console,
+        stage_label="Tạo dữ liệu Track B Fileless (telemetry)",
+        existing_items=[
+            ("Track B Corpus", out_jsonl),
+            ("Telemetry Card", tel_card),
+            ("Track B Transactions", out_tx_b),
+        ],
+        status_hint=f"Tỷ lệ mục tiêu đang chọn: Train/Val 1:{eff_tr:g} | Test 1:{eff_te:g}.",
+        interactive=sys.stdin.isatty(),
+        allow_append=True,
+        clean_callback=_clear_track_b_tx,
+    )
+    if ow_tel == "cancel":
+        return
+
     cmd = [
         sys.executable, tel_script,
         "--data-dir", DATA_DIR,
@@ -2467,6 +2794,8 @@ def cmd_telemetry(
         "--train-balance", str(eff_tr),
         "--test-balance", str(eff_te),
     ]
+    if ow_tel == "append" and os.path.isfile(out_jsonl):
+        cmd.append("--append")
     if fetch_online:
         cmd.append("--fetch-online")
     if evtx_jsonl:
@@ -3164,7 +3493,7 @@ def check_remote_updates(
             if status["new_remote_branches"]:
                 console.print(f"[yellow]ℹ Phát hiện nhánh mới trên remote:[/] {', '.join(status['new_remote_branches'][:8])} [dim](gõ 'remote' hoặc 'push' để xem)[/]")
             if status["dirty_count"] > 0:
-                console.print(f"[yellow]📤 Trên máy đang có {status['dirty_count']} file thay đổi chưa push[/] [cyan](gõ '3' / 'git-sync' để kiểm tra remote & đẩy lên)[/]:")
+                console.print(f"[yellow]📤 Trên máy đang có {status['dirty_count']} file thay đổi chưa push[/] [cyan](gõ '11' / 'git-sync' để kiểm tra remote & đẩy lên)[/]:")
                 for f_line in status["dirty_files"][:10]:
                     console.print(f"    [dim]• {f_line}[/]")
                 if status["dirty_count"] > 10:
@@ -4790,21 +5119,38 @@ class TwoWaySyncHTTPRequestHandler(SimpleHTTPRequestHandler):
                 os.makedirs(DATA_DIR, exist_ok=True)
                 dest_zip = os.path.join(DATA_DIR, "obfuscated_results.zip")
 
-                # Lưu trữ phiên theo Ngày - Tháng - Năm - Giờ - Phút - Giây
+                # Lưu trữ phiên theo Ngày - Tháng - Năm - Giờ - Phút - Giây (chống trùng SHA-256)
                 timestamp_tag = time.strftime("%Y-%m-%d_%H-%M-%S")
-                sess_dir = os.path.join(RESULTS_DIR, "sessions", timestamp_tag)
-                os.makedirs(sess_dir, exist_ok=True)
-                sess_zip = os.path.join(sess_dir, "obfuscated_results.zip")
-
-                with open(dest_zip, "wb") as f_main, open(sess_zip, "wb") as f_sess:
+                with open(dest_zip, "wb") as f_main:
                     remaining = content_length
                     while remaining > 0:
                         chunk = self.rfile.read(min(remaining, 64 * 1024))
                         if not chunk:
                             break
                         f_main.write(chunk)
-                        f_sess.write(chunk)
                         remaining -= len(chunk)
+
+                zip_sha = _file_sha256_fast(dest_zip)
+                sessions_root = os.path.join(RESULTS_DIR, "sessions")
+                os.makedirs(sessions_root, exist_ok=True)
+                dup_sess_dir = None
+                if zip_sha:
+                    for old_s in sorted(os.listdir(sessions_root), reverse=True):
+                        cand_z = os.path.join(sessions_root, old_s, "obfuscated_results.zip")
+                        if os.path.isfile(cand_z) and _file_sha256_fast(cand_z) == zip_sha:
+                            dup_sess_dir = os.path.join(sessions_root, old_s)
+                            timestamp_tag = old_s
+                            break
+                sess_dir = dup_sess_dir or os.path.join(sessions_root, timestamp_tag)
+                os.makedirs(sess_dir, exist_ok=True)
+                sess_zip = os.path.join(sess_dir, "obfuscated_results.zip")
+                if not dup_sess_dir or not os.path.isfile(sess_zip):
+                    shutil.copy2(dest_zip, sess_zip)
+
+                # Xóa bản giải nén data/obfuscated cũ và _kaggle_dataset đệm cũ để tránh trộn/lệch bản
+                for stale_dir in (os.path.join(DATA_DIR, "obfuscated"), os.path.join(DATA_DIR, "_kaggle_dataset")):
+                    if os.path.isdir(stale_dir):
+                        shutil.rmtree(stale_dir, ignore_errors=True)
 
                 # Chỉ giải nén artifact sạch ra Host (giữ mã độc .ps1 nằm an toàn trong file zip để tránh Windows Defender báo động)
                 extracted_ok = False
@@ -4839,6 +5185,8 @@ class TwoWaySyncHTTPRequestHandler(SimpleHTTPRequestHandler):
                             "timestamp": time.strftime("%Y-%m-%d %H:%M:%S"),
                             "source_ip": getattr(self, "client_address", ["127.0.0.1"])[0],
                             "file_size": os.path.getsize(sess_zip),
+                            "sha256": zip_sha,
+                            "dedup_reused": bool(dup_sess_dir),
                             "type": "vmware_sync"
                         }, fm, indent=2)
                 except Exception:
@@ -5625,6 +5973,7 @@ def cmd_train(subaction: Optional[str] = None):
             "pilot_sig": fp_info.get("pilot_sig", ""),
             "table4_sha256": _file_sha256_fast(os.path.join(EVAL_DIR, "table4_results.json")),
             "dataset_config": fp_info["dataset_config"],
+            "data_sig": fp_info["data_sig"],
             "stage3_updated_at": time.strftime("%Y-%m-%d %H:%M:%S"),
         }, EVAL_DIR)
         t4_table = Table(title="[bold green]Table 4 Reproduction Results (Li et al., CCS '19)[/]", box=box.ROUNDED)
@@ -6004,6 +6353,8 @@ def cmd_detect():
         "features_sha256": fp_info["features_sha256"],
         "obf_zip_sha256": fp_info["obf_zip_sha256"],
         "transactions_sha256": fp_info["transactions_sha256"],
+        "telemetry_sha256": fp_info.get("telemetry_sha256", ""),
+        "tx_b_sha256": fp_info.get("tx_b_sha256", ""),
         "pilot_sig": fp_info.get("pilot_sig", ""),
         "table4_sha256": _file_sha256_fast(os.path.join(EVAL_DIR, "table4_results.json")),
         "table5_sha256": _file_sha256_fast(os.path.join(EVAL_DIR, "table5_similarity.json")),
@@ -6125,7 +6476,13 @@ def generate_experiment_report(render_ui: bool = True, snapshot: Optional[str] =
 
     # --- Gather Data & Sample Counts ---
     def _inspect_manifest_cats(filename: str) -> tuple[int, int, int]:
-        for base_d in (DATA_DIR, SPLITS_DIR, os.path.join(SPLITS_DIR, filename.replace("manifest_", "").replace(".jsonl", "")), VM_PULLED_DIR):
+        part = filename.replace("manifest_", "").replace(".jsonl", "")
+        search_dirs = (
+            [os.path.join(SPLITS_DIR, part), SPLITS_DIR, DATA_DIR, VM_PULLED_DIR]
+            if part and part != "clean"
+            else [DATA_DIR, VM_PULLED_DIR, SPLITS_DIR]
+        )
+        for base_d in search_dirs:
             cand = os.path.join(base_d, filename)
             if os.path.exists(cand):
                 b, m = 0, 0
@@ -7266,7 +7623,7 @@ def cmd_data():
         "  [bold yellow]5[/] hoặc [bold white]reset[/]         : [bold red]Xóa / Reset dữ liệu (Toàn bộ / Raw / Clean / Splits)[/]\n"
         "  [bold yellow]6[/] hoặc [bold white]clean-results[/] : [bold yellow]Quản lý & Xóa kết quả giải mã theo ngày (results/deobfuscated)[/]\n"
         "  [bold yellow]7[/] hoặc [bold white]tree[/]          : [bold green]Khám phá Cây thư mục Output 5 tầng phân cấp (Tree Explorer)[/]\n"
-        "  [bold yellow]p[/] hoặc [bold white]profile[/]       : [bold cyan]Xem Hồ sơ Dữ liệu (Kiểu file, nguồn repo, đặc tính Track A+B)[/]\n\n"
+        "  [bold yellow]p[/] hoặc [bold white]profile[/]       : [bold cyan]Xem Hồ sơ Dữ liệu (Track A Splits, S1–S4, Track B & VMware)[/]\n\n"
         "[dim]TIỆN ÍCH:[/] [cyan]back[/] (quay lại menu chính)"
     )
     console.print(Panel(menu_data, title="[bold cyan]Data Management Center[/]", box=box.ROUNDED, border_style="cyan"))
@@ -7299,164 +7656,18 @@ def cmd_data():
 
 
 def cmd_profile():
-    """Show detailed breakdown of all collected/pulled datasets, file types, sources, and characteristics."""
+    """Show dynamic breakdown of all collected/pulled datasets, splits, obfuscation tiers, Track B, and artifacts."""
     render_header()
-    console.print(Panel(
-        "[bold cyan]── HỒ SƠ DỮ LIỆU & ĐẶC TÍNH MẪU TRÊN HOST (DATA PROFILE) ──[/]\n"
-        "Tổng hợp chi tiết các file đã thu thập / kéo từ VMware, định dạng, nguồn repo và đặc tính hành vi.",
-        border_style="cyan",
-    ))
-
-    # 1. Artifacts table (data/ + results/vm_pulled/)
-    art_tbl = Table(title="[bold green]1. CÁC FILE DỮ LIỆU & ARTIFACTS ĐANG CÓ TRÊN HOST[/]", box=box.ROUNDED, expand=False, padding=(0, 1))
-    art_tbl.add_column("Vị trí / File", style="bold white", overflow="fold")
-    art_tbl.add_column("Kiểu", style="cyan", no_wrap=True)
-    art_tbl.add_column("Cỡ", justify="right", no_wrap=True)
-    art_tbl.add_column("Cập nhật", style="dim", no_wrap=True)
-    art_tbl.add_column("Nội dung / Đặc tính tóm tắt", style="green", overflow="fold")
-
-    def _fmt_sz(b: int) -> str:
-        if b >= 1024 * 1024:
-            return f"{b / (1024*1024):.2f} MB"
-        if b >= 1024:
-            return f"{b / 1024:.1f} KB"
-        return f"{b} B"
-
-    cand_files = [
-        (os.path.join(DATA_DIR, "manifest_clean.jsonl"), "JSONL"),
-        (os.path.join(DATA_DIR, "features.csv"), "CSV"),
-        (os.path.join(DATA_DIR, "transactions.json"), "JSON"),
-        (os.path.join(DATA_DIR, "obfuscated_results.zip"), "ZIP"),
-        (os.path.join(DATA_DIR, "telemetry_corpus.jsonl"), "JSONL"),
-    ]
-    if os.path.isdir(VM_PULLED_DIR):
-        for fn in sorted(os.listdir(VM_PULLED_DIR)):
-            fp_p = os.path.join(VM_PULLED_DIR, fn)
-            if os.path.isfile(fp_p):
-                ext = os.path.splitext(fn)[1].upper().lstrip(".") or "FILE"
-                cand_files.append((fp_p, f"{ext} (VM)"))
-
-    seen_abs = set()
-    for fpath, ftype in cand_files:
-        if not os.path.isfile(fpath):
-            continue
-        ap = os.path.abspath(fpath)
-        if ap in seen_abs:
-            continue
-        seen_abs.add(ap)
-        rel = os.path.relpath(fpath, BASE_DIR).replace("\\", "/")
-        sz = os.path.getsize(fpath)
-        mt = time.strftime("%m-%d %H:%M", time.localtime(os.path.getmtime(fpath)))
-        desc = "—"
-        try:
-            bn = os.path.basename(fpath)
-            if bn == "features.csv":
-                import pandas as _pd
-                df_f = _pd.read_csv(fpath, usecols=lambda c: c in ("repo", "label"))
-                n_cols = len(_pd.read_csv(fpath, nrows=1).columns) - (2 if "repo" in df_f.columns else 1)
-                n0 = int((df_f["label"] == 0).sum()) if "label" in df_f.columns else 0
-                n1 = int((df_f["label"] == 1).sum()) if "label" in df_f.columns else 0
-                desc = f"{len(df_f):,} mẫu ({n0:,} sạch / {n1:,} rối) × {n_cols} đặc trưng AST"
-            elif bn == "transactions.json":
-                tx = json.load(open(fpath, "r", encoding="utf-8"))
-                na = sum(1 for r in tx if (r.get("track") or "repro_ccs19") == "repro_ccs19")
-                nb = sum(1 for r in tx if r.get("track") == "fileless_telemetry")
-                desc = f"{len(tx):,} bản ghi (Track A: {na:,} | Track B: {nb:,})"
-            elif bn == "obfuscated_results.zip":
-                with zipfile.ZipFile(fpath, "r") as zf:
-                    nms = zf.namelist()
-                n_orig = sum(1 for n in nms if n.endswith("/original.ps1"))
-                n_deob = sum(1 for n in nms if n.endswith("_deob.ps1"))
-                desc = f"{len(nms):,} files trong zip ({n_orig:,} gốc ➔ {n_deob:,} *_deob.ps1)"
-            elif bn.endswith(".jsonl"):
-                cnt = sum(1 for ln in open(fpath, "r", encoding="utf-8", errors="ignore") if ln.strip())
-                desc = f"{cnt:,} bản ghi JSONL"
-            elif bn.endswith(".md"):
-                lines = open(fpath, "r", encoding="utf-8", errors="ignore").read().splitlines()
-                desc = f"{len(lines)} dòng báo cáo Markdown"
-        except Exception:
-            pass
-        art_tbl.add_row(rel, ftype, _fmt_sz(sz), mt, desc)
-    console.print(art_tbl)
-
-    # 2. Track A source & size characteristics (from manifest_clean.jsonl)
-    clean_mf = _first_existing(os.path.join(DATA_DIR, "manifest_clean.jsonl"), os.path.join(VM_PULLED_DIR, "manifest_clean.jsonl"))
-    if clean_mf:
-        from collections import Counter as _Ctr
-        import statistics as _stats
-        recs = [json.loads(ln) for ln in open(clean_mf, "r", encoding="utf-8") if ln.strip()]
-        by_cat = _Ctr(r.get("category", "benign") for r in recs)
-        mal_repos = _Ctr(
-            (r["repo"].split("/")[0] + "/" + r["repo"].split("/")[1]) if "/" in str(r.get("repo", "")) else str(r.get("repo", "unknown"))
-            for r in recs if r.get("category") == "malicious"
-        )
-        ben_repos = _Ctr(str(r.get("repo", "unknown")) for r in recs if r.get("category") == "benign")
-        sizes = sorted(int(r.get("bytes", 0)) for r in recs if int(r.get("bytes", 0)) > 0)
-
-        t_a = Table(title="[bold cyan]2. ĐẶC TÍNH DỮ LIỆU TRACK A (TỪ MANIFEST_CLEAN.JSONL)[/]", box=box.ROUNDED, expand=True)
-        t_a.add_column("Hạng mục", style="bold cyan", width=26)
-        t_a.add_column("Chi tiết phân bố & Nguồn repo", style="white")
-        t_a.add_row(
-            "Kho Track A (.ps1 CCS '19)",
-            f"Tổng sạch: {len(recs):,} (.ps1)  |  Benign: {by_cat['benign']:,} ({len(ben_repos)} repo)  |  Malicious: {by_cat['malicious']:,} ({len(mal_repos)} nguồn)",
-        )
-        if sizes:
-            p95 = sizes[min(len(sizes) - 1, int(0.95 * (len(sizes) - 1)))]
-            t_a.add_row(
-                "Kích thước script (bytes)",
-                f"min={sizes[0]:,} B | median={int(_stats.median(sizes)):,} B | mean={int(_stats.mean(sizes)):,} B | p95={p95:,} B | max={sizes[-1]:,} B",
-            )
-        t_a.add_row(
-            f"Top nguồn Benign ({len(ben_repos)} repo)",
-            ", ".join(f"{k} ({v})" for k, v in ben_repos.most_common(5)),
-        )
-        t_a.add_row(
-            f"Top nguồn Malicious ({len(mal_repos)} nguồn)",
-            ", ".join(f"{k} ({v})" for k, v in mal_repos.most_common(7)),
-        )
-        console.print(t_a)
-
-    # 3. Track B Fileless / Non-Staged characteristics
-    tel_p = os.path.join(DATA_DIR, "telemetry_corpus.jsonl")
-    tx_p = _first_existing(os.path.join(VM_PULLED_DIR, "transactions.json"), os.path.join(DATA_DIR, "transactions.json"))
-    if os.path.isfile(tel_p):
-        from collections import Counter as _Ctr
-        t_recs = [json.loads(ln) for ln in open(tel_p, "r", encoding="utf-8") if ln.strip()]
-        sf_c = _Ctr((r.get("surface", "?"), r.get("category", "?")) for r in t_recs)
-        dv_c = _Ctr((r.get("delivery", "?"), r.get("category", "?")) for r in t_recs)
-        fl_c = _Ctr(f for r in t_recs for f in (r.get("cli_flags") or []))
-        t_b = Table(title="[bold magenta]3. ĐẶC TÍNH TRACK B · FILELESS & NON-STAGED (TELEMETRY_CORPUS.JSONL)[/]", box=box.ROUNDED, expand=True)
-        t_b.add_column("Chiều phân tích", style="bold magenta", width=26)
-        t_b.add_column("Phân bố thực tế (Benign / Malicious)", style="white")
-        t_b.add_row(
-            "Theo Bề mặt (Surface)",
-            " | ".join(f"{s}/{c}: {n}" for (s, c), n in sorted(sf_c.items())),
-        )
-        t_b.add_row(
-            "Theo Cơ chế (Delivery)",
-            " | ".join(f"{d}/{c}: {n}" for (d, c), n in sorted(dv_c.items())),
-        )
-        t_b.add_row(
-            "Cờ CLI né tránh (4688)",
-            ", ".join(f"-{k}: {v}" for k, v in fl_c.most_common()) or "(Chưa có cờ)",
-        )
-        console.print(t_b)
-    elif tx_p:
-        try:
-            from collections import Counter as _Ctr
-            tx_b = [r for r in json.load(open(tx_p, "r", encoding="utf-8")) if r.get("track") == "fileless_telemetry" and r.get("stage_state") == "raw"]
-            if tx_b:
-                sf_c = _Ctr((r.get("surface", "?"), r.get("category", "?")) for r in tx_b)
-                dv_c = _Ctr((r.get("delivery", "?"), r.get("category", "?")) for r in tx_b)
-                console.print(Panel(
-                    f"[bold magenta]Track B trong transactions.json (đã loại payload thô khi kéo từ VM):[/] {len(tx_b)} mẫu\n"
-                    f"• Bề mặt: {', '.join(f'{s}/{c}={n}' for (s,c),n in sorted(sf_c.items()))}\n"
-                    f"• Cơ chế: {', '.join(f'{d}/{c}={n}' for (d,c),n in sorted(dv_c.items()))}",
-                    border_style="magenta",
-                ))
-        except Exception:
-            pass
-
+    from src.data_profile import render_data_profile
+    render_data_profile(
+        console=console,
+        base_dir=BASE_DIR,
+        data_dir=DATA_DIR,
+        vm_pulled_dir=VM_PULLED_DIR,
+        vm_bridge_dir=VM_BRIDGE_DIR,
+        eval_dir=EVAL_DIR,
+        runs_dir=RUNS_DIR,
+    )
     if sys.stdin.isatty():
         Prompt.ask("\n[dim]Nhấn Enter để quay lại...[/]", default="")
 
@@ -7468,36 +7679,217 @@ def cmd_flow():
     render_flow_diagram(console)
 
 
+def _compute_next_step_hint(cfg: Optional[dict] = None) -> Tuple[str, str, str, str]:
+    """Return (title, message, next_cmd, border_style) matching llmxcpg/Next-Gen live guidance."""
+    cfg = load_config() if cfg is None else cfg
+    pipe_state = _inspect_active_pipeline_state(cfg)
+    snaps = _discover_run_snapshots(auto_seed_legacy=True)
+    from src.data_hygiene import inspect_data_hygiene
+    hygiene = inspect_data_hygiene(
+        base_dir=BASE_DIR,
+        data_dir=DATA_DIR,
+        splits_dir=SPLITS_DIR,
+        eval_dir=EVAL_DIR,
+        kaggle_res_dir=KAGGLE_RES_DIR,
+        runs_dir=RUNS_DIR,
+        vm_bridge_dir=VM_BRIDGE_DIR,
+        vm_pulled_dir=VM_PULLED_DIR,
+        pipe_state=pipe_state,
+        snaps=snaps,
+        cfg=cfg,
+    )
+    issue_codes = hygiene.get("issue_codes") or set()
+
+    n_raw = _count_raw_scripts()
+    raw_zip = os.path.exists(os.path.join(DATA_DIR, "benign_raw.zip"))
+    n_clean = count_files(CLEAN_DIR) or _inspect_manifest_count("manifest_clean.jsonl")
+    n_train = count_files(os.path.join(SPLITS_DIR, "train")) or _inspect_manifest_count("manifest_train.jsonl")
+    n_pilot = count_files(PILOT_DIR) or _inspect_manifest_count("manifest_pilot.jsonl")
+    n_feat_rows, _ = _inspect_features_stats()
+    vm_pack = _first_existing(os.path.join(VM_BRIDGE_DIR, "vm_pilot_package.zip"), os.path.join(RESULTS_DIR, "vm_pilot_package.zip"))
+    obf_zip_path = os.path.join(DATA_DIR, "obfuscated_results.zip")
+    has_obf_zip = os.path.exists(obf_zip_path)
+    obf_pairs = count_files(os.path.join(DATA_DIR, "obfuscated"))
+    has_stage2_data = obf_pairs > 0 or has_obf_zip or n_feat_rows > 0
+    has_tel_jsonl = os.path.isfile(os.path.join(DATA_DIR, "telemetry_corpus.jsonl"))
+
+    if "split_repo_overlap" in issue_codes:
+        return (
+            "⚠ Cảnh báo rò rỉ dữ liệu Split (LEAK)",
+            f"Phát hiện rò rỉ giữa Train/Val/Test ({hygiene.get('leak_overlap_count', 0)} mục trùng).\n"
+            "Gõ [bold yellow]3c[/] ([bold]split[/]) hoặc [bold green]r[/] để chia lại chống rò rỉ, hoặc [bold red]reset stale[/] để dọn bản cũ.",
+            "split",
+            "red",
+        )
+    if issue_codes & {"orphan_stage2", "orphan_eval", "orphan_tx_track_b", "orphan_vm_bridge", "orphan_kaggle_copy", "orphan_tx_track_a", "legacy_seeded_eval"}:
+        return (
+            "⚠ Phát hiện dữ liệu mồ côi / sót từ đợt cũ",
+            "Workspace còn artifact mồ côi không khớp dữ liệu hiện tại.\n"
+            "Gõ [bold yellow]reset stale[/] (hoặc [bold green]r[/]) để dọn sạch phần cũ rồi chạy tiếp an toàn.",
+            "reset_stale",
+            "yellow",
+        )
+    if issue_codes & {"duplicate_clean_sha", "duplicate_telemetry_sha", "stale_top_split_manifests", "stale_kaggle_copy", "duplicate_vm_pulled", "duplicate_snapshots", "partial_snapshots"}:
+        return (
+            "⚠ Phát hiện dữ liệu trùng lặp / bản sao lệch",
+            "Gõ [bold yellow]reset stale[/] (hoặc [bold green]r[/]) để dọn bản trùng/lệch trước khi chạy bước tiếp theo, hoặc gõ [bold cyan]2 (status)[/] để xem chi tiết.",
+            "reset_stale",
+            "yellow",
+        )
+    if not hygiene.get("has_track_a_data") and not hygiene.get("has_track_b_data"):
+        return (
+            "Sẵn sàng khởi chạy Pipeline mới (Workspace đang sạch)",
+            "• [bold cyan]Track A (CCS '19)[/]: Gõ [bold yellow]3a[/] ([bold]collect[/], hoặc [bold green]r[/]) ➔ [bold white]3b (clean)[/] ➔ [bold white]3c (split)[/] ➔ [bold white]4 (pack-vm)[/] ➔ [bold white]5 (serve)[/] ➔ [bold white]6 (train)[/] ➔ [bold white]7 (detect)[/].\n"
+            "• [bold magenta]Track B (Fileless)[/]: Gõ [bold yellow]t[/] ([bold]telemetry[/]) ➔ [bold yellow]7 (detect)[/].",
+            "collect",
+            "cyan",
+        )
+    if pipe_state["raw_pending_clean"] or ((n_raw > 0 or raw_zip) and n_clean == 0):
+        return (
+            f"Tiếp nối: Đã có dữ liệu thô ({n_raw:,} .ps1) ➔ Chờ lọc AST",
+            "Gõ [bold yellow]3b[/] ([bold]clean[/]) hoặc [bold green]r[/] ([bold]resume[/]) để lọc 6 tầng AST tĩnh và khử trùng lặp SHA-256.",
+            "clean",
+            "yellow",
+        )
+    if pipe_state["clean_pending_split"] or (n_clean > 0 and n_train == 0):
+        return (
+            f"Tiếp nối: Đã có dữ liệu sạch ({n_clean:,} .ps1) ➔ Chờ chia tập",
+            "Gõ [bold yellow]3c[/] ([bold]split[/]) hoặc [bold green]r[/] ([bold]resume[/]) để chia Train/Val/Test/Pilot chống rò rỉ theo repo và đồng bộ tỷ lệ Track B.",
+            "split",
+            "yellow",
+        )
+    if pipe_state["split_pending_pack"] or (n_pilot > 0 and not vm_pack and not has_stage2_data):
+        return (
+            f"Tiếp nối: Đã chia tập ({n_pilot} pilot) ➔ Chờ đóng gói VMware",
+            "Gõ [bold yellow]4[/] ([bold]pack-vm[/]) hoặc [bold green]r[/] ([bold]resume[/]) để đóng gói pilot + C# engine sang `results/vm_bridge/vm_pilot_package.zip`.",
+            "pack-vm",
+            "yellow",
+        )
+    if pipe_state["stage2_stale"] or pipe_state["stage2_waiting_new_pack"] or (vm_pack and not has_stage2_data):
+        return (
+            "Tiếp nối: Đã đóng gói VM ➔ Chờ chạy Stage 2 trong VMware",
+            "Gõ [bold yellow]5[/] ([bold]serve[/]) hoặc [bold green]r[/] ([bold]resume[/]) để mở HTTP Server cho Win10-Lab làm rối S1–S4, giải rối C# và đẩy `features.csv` về Host.",
+            "serve",
+            "yellow",
+        )
+    if pipe_state.get("track_b_needs_tx"):
+        return (
+            "Tiếp nối: Track B JSONL mới ➔ Chờ trích xuất transactions",
+            "Gõ [bold yellow]t[/] ([bold]telemetry[/]) hoặc [bold green]r[/] ([bold]resume[/]) để cập nhật `transactions_track_b.json` & `transactions.json`.",
+            "telemetry",
+            "yellow",
+        )
+    if pipe_state["stage3_stale"] or (has_stage2_data and not (pipe_state["has_t4"] or pipe_state["has_weights"])):
+        return (
+            f"Tiếp nối: Đã có Stage 2 ({n_feat_rows:,} AST vectors) ➔ Chờ Stage 3 (train)",
+            "Gõ [bold yellow]6[/] ([bold]train[/]) hoặc [bold green]r[/] ([bold]resume[/]) để huấn luyện Logistic Regression (Table 4) trên Kaggle Cloud hoặc cục bộ.",
+            "train",
+            "yellow",
+        )
+    if pipe_state["stage4_stale"] or pipe_state["has_partial_downstream"] or ((has_stage2_data or has_tel_jsonl) and not (pipe_state["has_t5"] and pipe_state["has_t6"])):
+        return (
+            "Tiếp nối: Chờ đánh giá & phát hiện tấn công (Stage 4: detect)",
+            "Gõ [bold yellow]7[/] ([bold]detect[/]) hoặc [bold green]r[/] ([bold]resume[/]) để tính Table 5, Table 6A/6C (Track A + Track B) và lưu Archive Snapshot.",
+            "detect",
+            "yellow",
+        )
+    if "ratio_drift" in issue_codes:
+        return (
+            "⚠ Cấu hình tỷ lệ config.json khác dữ liệu đã chia",
+            "Gõ [bold yellow]split[/] / [bold yellow]t[/] ([bold]telemetry[/]) để đồng bộ tỷ lệ mới, hoặc [bold cyan]2 (status)[/] để kiểm tra chi tiết.",
+            "split",
+            "yellow",
+        )
+    return (
+        "✔ Pipeline đã hoàn tất & đồng bộ",
+        "Toàn bộ dữ liệu và kết quả đang đồng bộ tới Stage 4. Gõ [bold yellow]10[/] ([bold]report[/]) để xem 4 bảng số liệu, [bold yellow]p[/] ([bold]profile[/]) để soi dữ liệu, hoặc [bold yellow]2[/] ([bold]status[/]).",
+        "report",
+        "green",
+    )
+
+
+def _render_next_step_hint_panel(cfg: Optional[dict] = None) -> None:
+    """Render live Next-Step Hint box on main interactive menu."""
+    title, body, _, bstyle = _compute_next_step_hint(cfg)
+    console.print(Panel(body, title=f"[bold {bstyle}]{title}[/]", border_style=bstyle, box=box.ROUNDED))
+
+
+def cmd_resume(auto_confirm: bool = False):
+    """Diagnose current pipeline & hygiene state and continue from the exact next step."""
+    render_header()
+    title, body, next_cmd, bstyle = _compute_next_step_hint()
+    console.print(Panel(
+        f"{body}\n\n[dim]Bước đề xuất tiếp theo:[/] [bold cyan]{next_cmd}[/]",
+        title=f"[bold {bstyle}]CHẨN ĐOÁN TIẾP NỐI (RESUME): {title}[/]",
+        border_style=bstyle,
+        box=box.ROUNDED,
+    ))
+    if not auto_confirm and sys.stdin.isatty():
+        if not Confirm.ask(f"Thực thi bước đề xuất [bold cyan]{next_cmd}[/] ngay bây giờ?", default=True):
+            return
+
+    if next_cmd == "reset_stale":
+        cmd_reset_data("stale")
+    elif next_cmd == "collect":
+        cmd_collect()
+    elif next_cmd == "clean":
+        cmd_clean()
+    elif next_cmd == "split":
+        cfg = load_config()
+        ds_cfg = cfg.get("dataset") or {}
+        cmd_split(seed=int(ds_cfg.get("seed", 42)), pilot_size=int(ds_cfg.get("pilot_size", 200)))
+    elif next_cmd == "pack-vm":
+        cmd_pack_vm()
+    elif next_cmd == "serve":
+        cmd_serve()
+    elif next_cmd == "telemetry":
+        cmd_telemetry()
+    elif next_cmd == "train":
+        cmd_train()
+    elif next_cmd == "detect":
+        cmd_detect()
+    elif next_cmd == "report":
+        generate_experiment_report(render_ui=True)
+
+
 def cmd_interactive():
-    """Launch interactive REPL session (Antigravity / Claude Code style matching Next-Gen)."""
+    """Launch interactive REPL session (Antigravity / Claude Code style matching Next-Gen & llmxcpg)."""
     launch_cwd, launch_args = capture_cli_launch_command()
     render_header()
     check_and_offer_dependencies(startup=True, interactive=True, always_show=False)
     startup_status = check_remote_updates(interactive=True, show_uptodate=True)
+    _render_next_step_hint_panel()
     menu_text = (
-        "[bold cyan]BƯỚC 1: THIẾT LẬP & ĐỒNG BỘ MÃ NGUỒN[/]\n"
-        "  [bold yellow]1[/] hoặc [bold white]config[/]        : Cấu hình Kaggle Credentials, GitHub Token & VMware\n"
-        "  [bold yellow]2[/] hoặc [bold white]status[/]        : Xem Dashboard Track A + Track B, dataset & Git\n"
-        "  [bold yellow]3[/] hoặc [bold white]git-sync[/]      : Đồng bộ an toàn mã nguồn lên GitHub (loại trừ .md & data)\n"
-        "  [bold yellow]f[/] hoặc [bold white]flow[/]          : [bold magenta]Sơ đồ 2 Track (Track A CCS '19 + Track B Fileless), VMware & chú giải[/]\n\n"
-        "[bold cyan]BƯỚC 2: CẦU NỐI VMWARE (CHẠY TRACK A & TRACK B AN TOÀN TRONG VM)[/]\n"
-        "  [bold yellow]4[/] hoặc [bold white]pack-vm[/]       : Đóng gói toolkit Track A+B, script & C# engine (--stdin) sang VM\n"
-        "  [bold yellow]5[/] hoặc [bold white]serve[/]         : [bold green]Bật Server 2 chiều cho VMware — nhấn Enter kéo file sạch về Host[/]\n"
-        "  [bold yellow]v[/] hoặc [bold white]vmware[/]        : Kiểm tra hạ tầng VMware Win10-Lab & hướng dẫn cài đặt / kết nối\n\n"
-        "[bold cyan]BƯỚC 3: KAGGLE CLOUD & ĐÁNH GIÁ (TABLE 4, 5, 6A/6C)[/]\n"
-        "  [bold yellow]6[/] hoặc [bold white]train[/]         : Đẩy Dataset + Notebook lên Kaggle Cloud (hoặc train Table 4 cục bộ)\n"
-        "  [bold yellow]7[/] hoặc [bold white]detect[/]        : Đánh giá Table 5 (Health Gate) & Table 6A/6C (Track A + Track B OOA)\n\n"
-        "[bold cyan]TIỆN ÍCH DỮ LIỆU & KẾT QUẢ[/]\n"
-        "  [bold yellow]8[/] hoặc [bold white]tree[/]          : [bold green]Xem cây thư mục dữ liệu & results/ (gồm Archive Snapshots)[/]\n"
-        "  [bold yellow]9[/] hoặc [bold white]clean-results[/] : [bold yellow]Quản lý / khôi phục / dọn dẹp phiên bản kết quả trên Host[/]\n"
-        "  [bold yellow]10[/] hoặc [bold white]report[/]       : [bold cyan]Xem trọn bộ Bảng số liệu (Track A + Track B), lỗi FN & Snapshot[/]\n"
-        "  [bold yellow]p[/]  hoặc [bold white]profile[/]      : [bold cyan]Xem Hồ sơ Dữ liệu đã lấy về (Kiểu file, nguồn repo, đặc tính)[/]\n"
-        "  [bold yellow]t[/]  hoặc [bold white]telemetry[/]    : [bold magenta]Tạo Track B Fileless tĩnh trên Host (khuyến nghị chạy trong VMware)[/]\n\n"
-        "[dim]TIỆN ÍCH:[/] [cyan]remote[/] (pull Git) | [cyan]watch[/] (theo dõi code/data 2.5s) | [cyan]check[/] (tiền điều kiện) | [cyan]deps[/] | [cyan]reload[/] | [cyan]menu[/] | [cyan]exit[/]"
+        "[bold cyan]1. THIẾT LẬP, KIỂM TRA & HẠ TẦNG[/]\n"
+        "  [bold yellow]1[/]  hoặc [bold white]config[/]        : Cấu hình Kaggle, GitHub Token, Tỷ lệ (M:B) & VMware\n"
+        "  [bold yellow]2[/]  hoặc [bold white]status[/]        : Dashboard đồng bộ data, Leak/Duplicate & Stage 1–4\n"
+        "  [bold yellow]f[/]  hoặc [bold white]flow[/]          : [bold magenta]Sơ đồ 2 Track (Track A CCS '19 + Track B Fileless) & chú giải[/]\n"
+        "  [bold yellow]p[/]  hoặc [bold white]profile[/]       : [bold cyan]Hồ sơ Dữ liệu (Track A Splits, S1–S4, Track B & VMware)[/]\n"
+        "  [bold yellow]v[/]  hoặc [bold white]vmware[/]        : Kiểm tra hạ tầng VMware Win10-Lab & hướng dẫn kết nối\n\n"
+        "[bold cyan]2. CHẠY PIPELINE NGHIÊN CỨU (STAGE 1 ➔ 4)[/]\n"
+        "  [bold yellow]3a[/] hoặc [bold white]collect[/]       : [Stage 1.1] Thu thập script GitHub (Benign / Malicious)\n"
+        "  [bold yellow]3b[/] hoặc [bold white]clean[/]         : [Stage 1.2] Lọc 6 tầng AST tĩnh & khử trùng lặp SHA-256/AST\n"
+        "  [bold yellow]3c[/] hoặc [bold white]split[/]         : [Stage 1.3] Chia tập Train/Val/Test/Pilot leak-free & đồng bộ tỷ lệ\n"
+        "  [bold yellow]t[/]  hoặc [bold white]telemetry[/]     : [bold magenta][Track B][/]   Tạo dữ liệu Fileless (4688/4104) đồng bộ tỷ lệ\n"
+        "  [bold yellow]4[/]  hoặc [bold white]pack-vm[/]       : [Stage 2.1] Đóng gói pilot + C# engine (--stdin) sang VMware\n"
+        "  [bold yellow]5[/]  hoặc [bold white]serve[/]         : [Stage 2.2] [bold green]Bật Server 2 chiều ➔ nhấn Enter kéo file về Host[/]\n"
+        "  [bold yellow]6[/]  hoặc [bold white]train[/]         : [Stage 3]   Huấn luyện Classifier (Kaggle Cloud hoặc Local T4)\n"
+        "  [bold yellow]7[/]  hoặc [bold white]detect[/]        : [Stage 4]   Đo AST Sim (T5) & OOA Track A+B (T6A/T6C)\n"
+        "  [bold yellow]r[/]  hoặc [bold white]resume[/]        : [bold green]Chẩn đoán tiến độ & chạy nối tiếp đúng bước tiếp theo[/]\n\n"
+        "[bold cyan]3. KẾT QUẢ, SOI MẪU & QUẢN LÝ DỮ LIỆU[/]\n"
+        "  [bold yellow]8[/]  hoặc [bold white]tree[/]          : [bold green]Cây thư mục dữ liệu & results/ (gồm Archive Snapshots)[/]\n"
+        "  [bold yellow]9[/]  hoặc [bold white]clean-results[/] : [bold yellow]Quản lý / khôi phục / xóa Snapshot kết quả trên Host[/]\n"
+        "  [bold yellow]10[/] hoặc [bold white]report[/]        : [bold cyan]Xem trọn bộ 4 Bảng số liệu (Track A + B), lỗi FN & Snapshot[/]\n"
+        "  [bold yellow]i[/]  hoặc [bold white]inspect[/]       : Soi giải mã AST từng mẫu (S1–S4 hoặc file .ps1)\n"
+        "  [bold yellow]data[/]                  : Mở Data Management Center (menu con Stage 1)\n"
+        "  [bold yellow]reset[/]                 : [bold red]Dọn dữ liệu cũ / trùng / leak theo status (stale, track_a, track_b, all)[/]\n\n"
+        "[bold cyan]4. GIT & TIỆN ÍCH HỆ THỐNG[/]\n"
+        "  [bold yellow]11[/] hoặc [bold white]git-sync[/]      : Đồng bộ an toàn mã nguồn lên GitHub (loại trừ .md & data)\n"
+        "  [dim]TIỆN ÍCH:[/] [cyan]remote[/] (pull Git) | [cyan]watch[/] (2.5s) | [cyan]check[/] (pre-flight) | [cyan]deps[/] | [cyan]reload[/] | [cyan]menu[/] | [cyan]exit[/]"
     )
     console.print(Panel(
         menu_text,
-        title="[bold cyan]LIGHT-WEIGHT HOST CLI — Chọn số 1-10, f (flow), t (telemetry) hoặc gõ lệnh[/]",
+        title="[bold cyan]LIGHT-WEIGHT HOST CLI — Chọn 1–11, 3a–3c, f, p, v, t, r, i hoặc gõ tên lệnh[/]",
         box=box.ROUNDED,
         border_style="cyan"
     ))
@@ -7546,12 +7938,16 @@ def cmd_interactive():
                 elif base_cmd in ["back", "b"]:
                     console.print("[yellow]Already at the main menu. Type 'exit' to quit.[/]")
                 elif base_cmd in ["menu", "help", "h"]:
+                    _render_next_step_hint_panel()
                     console.print(Panel(
                         menu_text,
-                        title="[bold cyan]LIGHT-WEIGHT HOST CLI — Chọn số 1-10, f (flow), t (telemetry) hoặc gõ lệnh[/]",
+                        title="[bold cyan]LIGHT-WEIGHT HOST CLI — Chọn 1–11, 3a–3c, f, p, v, t, r, i hoặc gõ tên lệnh[/]",
                         box=box.ROUNDED,
                         border_style="cyan"
                     ))
+                elif base_cmd in ["r", "resume"]:
+                    cmd_resume()
+                    watcher.refresh_data_baseline()
                 elif base_cmd == "clear":
                     os.system("cls" if os.name == "nt" else "clear")
                     render_header()
@@ -7567,7 +7963,7 @@ def cmd_interactive():
                     cmd_status()
                 elif base_cmd in ["check", "verify", "preflight", "validate", "val"]:
                     cmd_check()
-                elif base_cmd in ["3", "git-sync", "sync", "push"]:
+                elif base_cmd in ["3", "11", "git-sync", "sync", "push"]:
                     msg = " ".join(parts[1:]) if len(parts) > 1 else None
                     cmd_push(msg)
                     watcher.refresh_baseline()
@@ -7616,19 +8012,19 @@ def cmd_interactive():
                 elif base_cmd in ["data", "dataset"]:
                     cmd_data()
                     watcher.refresh_data_baseline()
-                elif base_cmd in ["collect", "crawl"]:
+                elif base_cmd in ["3a", "collect", "crawl"]:
                     cmd_collect()
                     watcher.refresh_data_baseline()
-                elif base_cmd in ["clean", "filter"]:
+                elif base_cmd in ["3b", "clean", "filter"]:
                     cmd_clean()
                     watcher.refresh_data_baseline()
-                elif base_cmd in ["split"]:
+                elif base_cmd in ["3c", "split"]:
                     cmd_split()
                     watcher.refresh_data_baseline()
                 elif base_cmd in ["t", "telemetry", "build-telemetry", "fileless"]:
                     cmd_telemetry()
                     watcher.refresh_data_baseline()
-                elif base_cmd in ["inspect", "demo", "deobf", "ast"]:
+                elif base_cmd in ["i", "inspect", "demo", "deobf", "ast"]:
                     target_sample = parts[1] if len(parts) > 1 else None
                     cmd_inspect(target_sample)
                 elif base_cmd in ["restart", "reboot", "clean-restart"]:
@@ -7636,7 +8032,8 @@ def cmd_interactive():
                 elif base_cmd in ["builder", "fill", "build-cmd", "slot"]:
                     cmd_interactive_command_builder()
                 elif base_cmd in ["reset"]:
-                    cmd_reset_data()
+                    scope_arg = parts[1].lower() if len(parts) > 1 else "interactive"
+                    cmd_reset_data(scope_arg)
                 elif base_cmd in ["cleanup"]:
                     cmd_cleanup()
                 else:
@@ -7662,6 +8059,10 @@ def main():
 
     # status
     subparsers.add_parser("status", help="Hiển thị Dashboard tiến độ toàn bộ 4 giai đoạn")
+
+    # resume
+    res_p = subparsers.add_parser("resume", help="Chẩn đoán trạng thái hiện tại và chạy tiếp bước tiếp theo")
+    res_p.add_argument("-y", "--yes", action="store_true", help="Tự động xác nhận thực thi bước tiếp theo")
 
     # flow
     subparsers.add_parser("flow", aliases=["so-do"], help="Xem sơ đồ luồng dữ liệu 2D, cơ chế S1–S4 & chú giải CCS '19")
@@ -7699,8 +8100,8 @@ def main():
 
     # split
     split_p = subparsers.add_parser("split", help="Chia tập train/val/test/pilot chống rò rỉ theo Repo & tỷ lệ đồng bộ")
-    split_p.add_argument("--seed", type=int, default=42, help="Random seed")
-    split_p.add_argument("--pilot", type=int, default=200, help="Số lượng script pilot")
+    split_p.add_argument("--seed", type=int, default=None, help="Random seed (mặc định đọc từ config.json)")
+    split_p.add_argument("--pilot", type=int, default=None, help="Số lượng script pilot (mặc định đọc từ config.json)")
     split_p.add_argument("--train-balance", type=float, default=None, help="Tỷ lệ Benign trên 1 Malicious cho Train/Val (vd 4.0 = 1:4, 0 = giữ hết)")
     split_p.add_argument("--test-balance", type=float, default=None, help="Tỷ lệ Benign trên 1 Malicious cho Test (mặc định 1.0 = 1:1)")
 
@@ -7713,8 +8114,12 @@ def main():
     tel_p.add_argument("--test-balance", type=float, default=None, help="Tỷ lệ Benign/Malicious đồng bộ cho Track B Test (mặc định 1.0)")
 
     # reset
-    reset_p = subparsers.add_parser("reset", help="Xóa / Reset dữ liệu")
-    reset_p.add_argument("--target", choices=["all", "raw", "clean", "splits"], default="all")
+    reset_p = subparsers.add_parser("reset", help="Xóa / Reset dữ liệu theo status (stale, track_a, track_b, stage2, all...)")
+    reset_p.add_argument(
+        "--target",
+        choices=["interactive", "stale", "track_a", "track_b", "stage2", "all", "raw", "clean", "splits"],
+        default="interactive",
+    )
 
     # pack-vm
     subparsers.add_parser("pack-vm", help="Đóng gói pilot 200 script và script tự động cho VMware")
@@ -7745,7 +8150,7 @@ def main():
     subparsers.add_parser("tree", aliases=["output-tree", "explorer"], help="Khám phá Cây thư mục Output 5 tầng phân cấp")
 
     # profile / data-info
-    subparsers.add_parser("profile", aliases=["data-info", "eda"], help="Xem Hồ sơ Dữ liệu đã lấy về (kiểu file, nguồn repo, đặc tính Track A+B)")
+    subparsers.add_parser("profile", aliases=["data-info", "eda"], help="Xem Hồ sơ Dữ liệu hiện có (Track A Splits, S1–S4, Track B & VMware)")
 
     # clean-results
     subparsers.add_parser("clean-results", aliases=["results-clean", "reset-results", "sessions"], help="Quản lý các phiên bản lưu theo Ngày-Giờ, xóa đích danh hoặc khôi phục phiên bản chọn")
@@ -7767,6 +8172,8 @@ def main():
         cmd_interactive()
     elif args.subcommand == "status":
         cmd_status()
+    elif args.subcommand == "resume":
+        cmd_resume(auto_confirm=getattr(args, "yes", False))
     elif args.subcommand in ["flow", "so-do"]:
         cmd_flow()
     elif args.subcommand in ["vmware", "vm", "vm-guide"]:

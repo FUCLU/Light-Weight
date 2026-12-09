@@ -217,6 +217,9 @@ def main() -> None:
     args = parser.parse_args()
 
     data_dir = Path(args.data_dir)
+    legacy_clean = data_dir / "benign_clean"
+    if legacy_clean.exists():
+        shutil.rmtree(legacy_clean, ignore_errors=True)
     all_records: list[str] = []
     summary_sections: list[str] = []
 

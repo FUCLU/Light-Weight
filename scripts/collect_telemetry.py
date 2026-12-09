@@ -443,6 +443,7 @@ def build_telemetry_corpus(
     evtx_jsonl: str = "",
     train_balance: Optional[float] = None,
     test_balance: Optional[float] = None,
+    append: bool = False,
 ) -> dict:
     """Build Track B realistic fileless/non-staged corpus JSONL and TELEMETRY_CARD.md."""
     rng = random.Random(seed)
@@ -450,6 +451,16 @@ def build_telemetry_corpus(
     split_recs = _load_split_records(data_dir)
 
     raw_pool: List[Dict] = []
+    if append and out_jsonl.exists():
+        for ln in out_jsonl.read_text(encoding="utf-8", errors="ignore").splitlines():
+            if not ln.strip():
+                continue
+            try:
+                old_rec = json.loads(ln)
+            except Exception:
+                continue
+            if isinstance(old_rec, dict) and old_rec.get("raw_text"):
+                raw_pool.append(old_rec)
     # 1. Include legitimate CI/admin inline baseline balanced across train/val/test
     for idx, (repo_tag, cmd_line) in enumerate(_BENIGN_INLINE_SEEDS):
         mod = idx % 5
@@ -626,6 +637,7 @@ def main() -> None:
     parser.add_argument("--evtx-jsonl", default="", help="Optional exported Windows Event 4104/4688 JSONL")
     parser.add_argument("--train-balance", type=float, default=None, help="Benign per 1 Malicious for train/val (auto-synced from split_ratios.json if omitted)")
     parser.add_argument("--test-balance", type=float, default=None, help="Benign per 1 Malicious for test (default 1.0 = 1:1)")
+    parser.add_argument("--append", action="store_true", help="Merge existing telemetry_corpus.jsonl and deduplicate by SHA-256")
     args = parser.parse_args()
 
     res = build_telemetry_corpus(
@@ -637,6 +649,7 @@ def main() -> None:
         evtx_jsonl=args.evtx_jsonl,
         train_balance=args.train_balance,
         test_balance=args.test_balance,
+        append=args.append,
     )
     print(f"[+] Built Track B telemetry corpus: {res['total']} records (Train/Val 1:{res['train_balance']:g}, Test 1:{res['test_balance']:g}) -> {res['out_jsonl']}")
     print(f"    Card: {res['card_path']}")

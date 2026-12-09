@@ -143,6 +143,20 @@ def main() -> None:
     if done_path.exists():
         done_repos = {line.strip() for line in done_path.read_text(encoding="utf-8").splitlines() if line.strip()}
 
+    seen_shas: set[str] = set()
+    if manifest_path.exists():
+        for ln in manifest_path.read_text(encoding="utf-8", errors="ignore").splitlines():
+            if not ln.strip():
+                continue
+            try:
+                obj = json.loads(ln)
+                if obj.get("sha256"):
+                    seen_shas.add(obj["sha256"])
+                if obj.get("repo"):
+                    done_repos.add(obj["repo"])
+            except Exception:
+                continue
+
     headers = build_headers()
     has_token = "Authorization" in headers
     print(f"[*] Searching top {args.max_repos} PowerShell repos on GitHub (token={'yes' if has_token else 'no'})...")
@@ -165,9 +179,14 @@ def main() -> None:
             try:
                 recs = download_repo_ps1(repo, out_dir, args.min_bytes, args.max_bytes, headers)
                 for rec in recs:
+                    sha = rec.get("sha256", "")
+                    if sha and sha in seen_shas:
+                        continue
+                    if sha:
+                        seen_shas.add(sha)
                     mf.write(json.dumps(rec, ensure_ascii=False) + "\n")
+                    total_files += 1
                 mf.flush()
-                total_files += len(recs)
             except Exception as exc:
                 errors += 1
                 tqdm.write(f"[error] {full_name}: {exc}")

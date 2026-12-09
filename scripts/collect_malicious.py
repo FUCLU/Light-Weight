@@ -143,6 +143,12 @@ def download_repo_malicious(
         return []
 
     repo_dir = out_dir / safe_name(full_name)
+    if repo_dir.exists():
+        for old_f in repo_dir.glob("*.ps1"):
+            try:
+                old_f.unlink()
+            except OSError:
+                pass
     repo_dir.mkdir(parents=True, exist_ok=True)
     records = []
 
@@ -297,12 +303,22 @@ def main() -> None:
         all_records.extend(extra_recs)
         print(f"  [+] local_extra: {len(extra_recs)} .ps1 files")
 
+    seen_shas: set[str] = set()
+    dedup_records: list[dict] = []
+    for rec in all_records:
+        sha = rec.get("sha256", "")
+        if sha and sha in seen_shas:
+            continue
+        if sha:
+            seen_shas.add(sha)
+        dedup_records.append(rec)
+
     manifest_path = out_dir / "manifest.jsonl"
     with manifest_path.open("w", encoding="utf-8") as fp:
-        for rec in all_records:
+        for rec in dedup_records:
             fp.write(json.dumps(rec, ensure_ascii=False) + "\n")
 
-    print(f"[+] Collected {len(all_records)} malicious .ps1 scripts -> {manifest_path}")
+    print(f"[+] Collected {len(dedup_records)} unique malicious .ps1 scripts (filtered {len(all_records) - len(dedup_records)} dup SHA-256) -> {manifest_path}")
 
 
 if __name__ == "__main__":

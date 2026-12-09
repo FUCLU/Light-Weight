@@ -223,6 +223,18 @@ def main() -> None:
         raise SystemExit("Tap du lieu sach dang rong.")
 
     splits_dir = Path(args.splits_dir)
+    for stale_top in (
+        data_dir / "manifest_train.jsonl",
+        data_dir / "manifest_val.jsonl",
+        data_dir / "manifest_test.jsonl",
+        data_dir / "manifest_pilot.jsonl",
+        data_dir / "SPLIT_SUMMARY.md",
+    ):
+        if stale_top.exists():
+            try:
+                stale_top.unlink()
+            except OSError:
+                pass
     for split_name in ["train", "val", "test", "pilot"]:
         out_dir = splits_dir / split_name
         if out_dir.exists():
