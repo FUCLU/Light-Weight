@@ -59,58 +59,79 @@ def get_report_legend_sections() -> List[Tuple[str, List[Tuple[str, str]], str]]
 
 
 def get_flow_detail_sections() -> List[Tuple[str, List[Tuple[str, str]], str]]:
-    """Return deep paper-mechanism sections displayed below the 2D Light-Weight dataflow diagram."""
+    """Return paper-aligned deep mechanism & concrete walkthrough sections below the 2D Light-Weight diagram."""
     return [
         (
-            "1. Ma trận 2×2 & 4 kịch bản làm rối Invoke-Obfuscation (Stage 1 ➔ Stage 2)",
+            "1. Trong từng Stage: AI / Công cụ đổi CÁI GÌ ➔ Ra file GÌ?",
             [
                 (
-                    "Lành vs Độc & Full Script vs One-liner",
-                    "Dữ liệu được chuẩn hóa thành 2×2 nhánh trong data/{benign,malicious}/{full_scripts,execution_oneliners} sau lọc 6 tầng AST tĩnh & loại trùng SHA-256/AST.",
+                    "Stage 1 (Host — collect ➔ clean ➔ split)",
+                    "Ai chạy: Script Python + PowerShell 5.1 AST parser cục bộ.\n"
+                    "Xử lý gì: Cào repo benign & malware corpus (PowerSploit, Empire, Nishang...), lọc 6 tầng cú pháp & khử trùng lặp SHA-256/AST.\n"
+                    "Sinh ra gì: Kho 2×2 (Lành/Độc × Full Script/One-liner) + chia GroupKFold theo Repo (train/val/test/pilot) trong data/splits/.",
                 ),
                 (
-                    "S1_token (Token-level)",
-                    "Chèn ký tự thoát backtick (`), ghép chuỗi và đổi hoa-thường tên lệnh/tham số.",
+                    "Stage 2 (VMware Win10-Lab — pack-vm ➔ serve ➔ vm_cli)",
+                    "Ai chạy: Máy ảo Windows 10 (Invoke-Obfuscation + PowershellDeobfuscation.exe C# Bottom-Up).\n"
+                    "Xử lý gì: Giữ nhánh gốc S0 đối chứng; biến hình tập pilot qua 4 kịch bản làm rối (S1 Token, S2 Encoding, S3 Launcher, S4 Multi-Layer) rồi dùng C# gỡ ngược AST thành *_deob.ps1.\n"
+                    "Sinh ra gì: Nén mã độc an toàn vào data/obfuscated_results.zip + xuất 2 bảng sạch là data/features.csv (71 đặc trưng AST) và results/vm_pulled/transactions.json (chuỗi lệnh AST).",
                 ),
                 (
-                    "S2_encoding (Encoding)",
-                    "Biến đổi chuỗi lệnh qua toán tử format (-f), mảng [char], Base64 hoặc XOR/ASCII.",
+                    "Stage 3 (Host/Kaggle — train ➔ Table 4 Classifier)",
+                    "Ai chạy: Logistic Regression (+ Random Forest) trên 71 đặc trưng AST trong features.csv.\n"
+                    "Mục tiêu: PHÂN BIỆT RỐI VS SẠCH (nhãn 1=Rối, 0=Sạch) — KHÔNG phải phát hiện mã độc. Đóng vai trò cổng lọc nhanh để chỉ đưa script rối sang giải mã C#, tiết kiệm chi phí.\n"
+                    "Sinh ra gì: table4_results.json và trọng số bộ phân loại lr_weights.json.",
                 ),
                 (
-                    "S3_launcher (Launcher / Wrapping)",
-                    "Bọc payload bằng Invoke-Expression (IEX), đọc biến môi trường/Get-Variable (gV) hoặc pipe cmd/stdin.",
+                    "Stage 4a (Host — detect ➔ Table 5 Algorithm 1)",
+                    "Ai chạy: Trình phân tích AST Algorithm 1 đọc trực tiếp cặp (original.ps1, *_deob.ps1) TRONG RAM từ obfuscated_results.zip.\n"
+                    "Mục tiêu: Đo mức khôi phục cấu trúc cây AST (%) trước khi gỡ vs sau khi C# gỡ trên từng lớp S1–S4 và tỷ lệ Parse Valid.\n"
+                    "Sinh ra gì: table5_similarity.json.",
                 ),
                 (
-                    "S4_multilayer (Đa tầng lồng nhau)",
-                    "Kết hợp nhiều lớp S1–S3 chồng lên nhau; C# Engine phải giải nén từng lớp theo thứ tự Bottom-Up trên cây AST.",
+                    "Stage 4b (Host — detect ➔ Table 6 FP-Growth OOA)",
+                    "Ai chạy: Thuật toán khai phá luật kết hợp FP-Growth (ngưỡng confidence ≥ 0.90) trên transactions.json.\n"
+                    "Mục tiêu: PHÁT HIỆN MÃ ĐỘC thực sự dựa trên tổ hợp lệnh đặc trưng (Order-Of-Action); train luật trên tập train/val tách kho rồi kiểm thử độc lập trên nhánh test gốc + biến thể S1–S4 đã giải rối.\n"
+                    "Sinh ra gì: table6_rules.json, detection_report.json và lưu Archive Snapshot vào results/runs/<ngày-giờ>/.",
                 ),
             ],
             "bold bright_green",
         ),
         (
-            "2. Cầu nối Host ⇄ VMware Win10-Lab (Tại sao Stage 2 chạy trong máy ảo?)",
+            "2. Ví dụ 1 script đi trọn pipeline (Từ làm rối ➔ gỡ rối ➔ bắt mã độc)",
             [
                 (
-                    "Cách ly an toàn mã độc PowerShell",
-                    "Stage 2 chạy Invoke-Obfuscation & PowerShell 5.1 AST trên cả script độc hại (PowerSploit, Empire, Nishang...). Thực thi trong Win10-Lab qua HTTP bridge (pack-vm ➔ serve) giúp bảo vệ tuyệt đối máy Host.",
+                    "Bước 1 — Script gốc [S0] & Làm rối [S2/S4]",
+                    "Script độc gốc (original.ps1): chứa lệnh tải payload 'IEX (New-Object Net.WebClient).DownloadString(...)'.\n"
+                    "Sang Stage 2 (VMware): Invoke-Obfuscation bọc thành S2 ('-f' ghép chuỗi & [char]) hoặc S4 đa tầng ➔ chữ ký tĩnh thông thường bị mù hoàn toàn.",
                 ),
                 (
-                    "Đóng gói an toàn khi kéo về Host",
-                    "Các file đã làm rối/giải rối được nén nguyên trong data/obfuscated_results.zip (khi chạy Table 5 trên Host chỉ đọc trực tiếp trong RAM mà không bung file độc ra ổ đĩa), kèm 2 file sạch là features.csv và transactions.json.",
+                    "Bước 2 — Cổng gác Stage 3 (LR Table 4) & Gỡ AST C#",
+                    "Trích 71 đặc trưng AST (mật độ ngoặc, backtick, string concat, entropy...): Stage 3 chấm script rối = 1 ➔ chuyển vào PowershellDeobfuscation.exe.\n"
+                    "Bộ gỡ C# rút gọn biểu thức từ nhánh lá lên gốc (Bottom-Up AST), khôi phục lại lời gọi Invoke-Expression & URL rõ nghĩa trong *_deob.ps1.",
+                ),
+                (
+                    "Bước 3 — Chấm phục hồi (T5) & Bắt mã độc OOA (T6)",
+                    "Algorithm 1 (Table 5) đối chiếu AST sau gỡ với original.ps1 (vd S1 phục hồi >90%, S2–S4 phục hồi cấu trúc lệnh cốt lõi).\n"
+                    "FP-Growth (Table 6) trích các lệnh AST từ bản sau gỡ; chỉ cần khớp một luật OOA nhạy cao (vd {WebClient, DownloadString, IEX} ➔ Malicious) là kết luận ĐỘC HẠI.",
                 ),
             ],
             "bold bright_yellow",
         ),
         (
-            "3. Huấn luyện Stage 3 (Host hoặc Kaggle Cloud) & Đánh giá Stage 4",
+            "3. Tại sao phải tách Host ⇄ VMware & chú ý bảo toàn dữ liệu",
             [
                 (
-                    "Kaggle Cloud Bridge (manage_kaggle.py)",
-                    "Khi đẩy lên Kaggle bằng '6 train', hệ thống tự tách metadata cá nhân sang notebooks/.kaggle_build/ và notebooks/kernel-metadata.json (đã ignore Git), đồng thời lưu fingerprint features.csv để biết lúc nào dữ liệu thay đổi cần push/train lại.",
+                    "An toàn tuyệt đối cho máy Host",
+                    "Toàn bộ quá trình tạo & giải rối mã độc chạy trong VMware Win10-Lab (pack-vm ➔ serve qua 192.168.200.1:8080); khi về Host, Table 5 đọc zip trực tiếp trên RAM nên Windows Defender không xóa nhầm mẫu.",
                 ),
                 (
-                    "Kiểm soát chạy dở & trùng lặp Snapshot",
-                    "Khi bắt đầu đợt chạy mới (collect/clean/split/pack-vm/restart) mà active workspace đang có kết quả dở/cũ (STALE/PARTIAL), CLI hỏi hoàn tất nốt hay dọn workspace dở mà vẫn bảo toàn các bản hoàn chỉnh trong results/runs/.",
+                    "Đối chiếu Toàn tập vs Tập con cân bằng 1:1 (Table 6)",
+                    "Vì kho test thực tế thường có số mẫu Lành nhiều hơn Độc, report in song song 2 dòng: Toàn tập tách kho & Tập con cân bằng 1:1 (theo chuẩn 75/75 bài báo) để đánh giá công bằng không bị nhiễu Accuracy.",
+                ),
+                (
+                    "Chống trùng & giữ lịch sử Snapshot",
+                    "Nếu đổi dữ liệu Stage 1–2 hoặc config mới, status/check tự động gắn STALE từ giai đoạn tương ứng trở xuống; các lần chạy hoàn chỉnh được lưu riêng trong results/runs/.",
                 ),
             ],
             "bold bright_cyan",
@@ -171,39 +192,46 @@ def render_flow_diagram(console) -> int:
     from rich.panel import Panel
 
     diagram_lines = [
-        "[bright_white]┌──────────────────────────────────────────────────────────────────────┐[/]",
-        "[bright_white]│ MỤC TIÊU (CCS '19): Gỡ rối AST nhẹ + Phân loại + Luật OOA PowerShell │[/]",
-        "[bright_white]└──┬───────────────────────────────────────────────────────────────────┘[/]",
-        "   [dim]│ (Dữ liệu 2×2: Benign + Malicious × Full Scripts + One-liners)[/]",
+        "[bright_white]┌────────────────────────────────────────────────────────────────────────┐[/]",
+        "[bright_white]│ MỤC TIÊU (CCS '19): Gỡ rối nhẹ AST PowerShell ➔ Phân loại ➔ Luật OOA   │[/]",
+        "[bright_white]│ • Lành & Độc (Full/One-liner) ➔ Làm rối S1–S4 ➔ Gỡ C# ➔ Bắt mã độc     │[/]",
+        "[bright_white]└──┬─────────────────────────────────────────────────────────────────────┘[/]",
+        "   [dim]│ (Host: collect ➔ clean 6 tầng AST ➔ split GroupKFold theo Repo)[/]",
         "   [dim]▼[/]",
-        "[cyan]┌──────────────────────────────────────────────────────────────────────┐[/]",
-        "[cyan]│ STAGE 1 · THU THẬP, LỌC AST 6 TẦNG & CHIA TẬP (collect➔clean➔split)  │[/]",
-        "[cyan]│ • GroupKFold theo Repo: train (70%) / val (15%) / test (15%) + pilot │[/]",
-        "[cyan]│ • Out: data/{benign,malicious}/, manifest_*.jsonl, data/splits/      │[/]",
-        "[cyan]└────────────────────────────┬─────────────────────────────────────────┘[/]",
-        "                             [dim]│ pack-vm (vm_pilot_package.zip) ➔ serve[/]",
-        "                             [dim]▼[/]",
-        "[yellow]┌──────────────────────────────────────────────────────────────────────┐[/]",
-        "[yellow]│ STAGE 2 · VMWARE WIN10-LAB: LÀM RỐI S1–S4 & GIẢI RỐI C# (vm_cli)     │[/]",
-        "[yellow]│ • Làm rối: Invoke-Obfuscation (S1_token, S2_encoding, S3, S4)        │[/]",
-        "[yellow]│ • Giải rối: PowershellDeobfuscation.exe (Bottom-Up AST)              │[/]",
-        "[yellow]│ • Kéo về Host: obfuscated_results.zip + features.csv + transactions  │[/]",
-        "[yellow]└────────────┬───────────────────────────────────────┬─────────────────┘[/]",
-        "             [dim]│ features.csv (76 AST)                 │ zip + transactions[/]",
-        "             [dim]▼                                       ▼[/]",
-        "[magenta]┌───────────────────────────────────┐[/]  [green]┌───────────────────────────────┐[/]",
-        "[magenta]│ STAGE 3 · PHÂN LOẠI (train)       │[/]  [green]│ STAGE 4 · PHÁT HIỆN (detect)  │[/]",
-        "[magenta]│ • Kaggle Cloud hoặc Host Local    │[/]  [green]│ • T5: Algorithm 1 AST Sim     │[/]",
-        "[magenta]│ • Logistic Regression (T4) + RF   │[/][dim]─▶[/][green]│ • T6: FP-Growth OOA Rules     │[/]",
-        "[magenta]│ • Out: table4_results, lr_weights │[/]  [green]│ • Out: T5/T6 + Archive Run    │[/]",
-        "[magenta]└───────────────────────────────────┘[/]  [green]└──────────────┬────────────────┘[/]",
-        "                                                      [dim]▼[/]",
-        "                [bold green]results/evaluation/ (Active)  ⇄  results/runs/<stamp>/[/]",
+        "[cyan]┌────────────────────────────────────────────────────────────────────────┐[/]",
+        "[cyan]│ STAGE 1 · CHUẨN HÓA DỮ LIỆU 2×2 TRÊN HOST (data/ + data/splits/)       │[/]",
+        "[cyan]│ • Input : GitHub Benign + Malicious Corpus (PowerSploit, Empire...)    │[/]",
+        "[cyan]│ • Output: manifest_clean.jsonl ➔ train / val / test / pilot (.ps1)     │[/]",
+        "[cyan]└──────────────────────────┬─────────────────────────────────────────────┘[/]",
+        "                           [dim]│ pack-vm (vm_pilot_package.zip) ➔ serve[/]",
+        "                           [dim]▼[/]",
+        "[yellow]┌────────────────────────────────────────────────────────────────────────┐[/]",
+        "[yellow]│ STAGE 2 · VMWARE WIN10-LAB CÁCH LY (vm_cli.ps1 — An toàn cho Host)     │[/]",
+        "[yellow]│ ┌─────────────────────┐   ┌──────────────────┐   ┌───────────────────┐ │[/]",
+        "[yellow]│ │[S0] Pilot gốc       │──▶│[S1..S4] Làm rối  │──▶│C# Deob (BottomUp) │ │[/]",
+        "[yellow]│ │(original.ps1 Lành/Đ)│   │Invoke-Obfuscation│   │ra *_deob.ps1      │ │[/]",
+        "[yellow]│ └──────────┬──────────┘   └──────────────────┘   └─────────┬─────────┘ │[/]",
+        "[yellow]│            └────────────────────────┬──────────────────────┘           │[/]",
+        "[yellow]│ • POST /upload Host: zip + features.csv (71 AST) + transactions.json   │[/]",
+        "[yellow]└─────────┬────────────────────────┬─────────────────────────┬───────────┘[/]",
+        "          [dim]│ [Nhánh A]              │ [Nhánh B]               │ [Nhánh C][/]",
+        "          [dim]│ features.csv(71 AST) │ obfuscated_results.zip  │ transactions[/]",
+        "          [dim]│ (Kaggle Cloud/Host)  │ (đọc thẳng trong RAM)   │ (tr/te/S*)[/]",
+        "          [dim]▼                        ▼                         ▼[/]",
+        "[magenta]┌────────────────────┐[/]  [bright_cyan]┌──────────────────────┐[/]  [green]┌──────────────────────┐[/]",
+        "[magenta]│STAGE 3·PHÂN LOẠI T4│[/]  [bright_cyan]│STAGE 4a·AST SIM (T5) │[/]  [green]│STAGE 4b·OOA (T6)     │[/]",
+        "[magenta]│• LR (+RF) KFold    │[/][dim]─▶[/][bright_cyan]│• Algorithm 1 so khớp │[/]  [green]│• FP-Growth (conf≥.9) │[/]",
+        "[magenta]│• Lọc Rối(1)/Sạch(0)│[/]  [bright_cyan]│  original vs *_deob  │[/]  [green]│• Train luật➔Test độc │[/]",
+        "[magenta]│• lr_weights.json   │[/]  [bright_cyan]│• table5_sim.json     │[/]  [green]│• table6_rules.json   │[/]",
+        "[magenta]└─────────┬──────────┘[/]  [bright_cyan]└──────────┬───────────┘[/]  [green]└──────────┬───────────┘[/]",
+        "          [dim]└────────────────────────┴─────────────────────────┘[/]",
+        "                                   [dim]▼[/]",
+        "        [bold green]results/evaluation/ (Active)  ⇄  results/runs/<ngày-giờ>/[/]",
     ]
     notes = [
-        "• Không lẫn bài toán: Table 4 lọc script bị làm rối; Table 5 đo phục hồi AST; Table 6 mới là phát hiện mã độc.",
-        "• Cách ly an toàn: Mã độc chỉ chạy trong VMware; trên Host đọc thẳng obfuscated_results.zip trong RAM.",
-        "• GitHub ⇄ Kaggle sạch: config.json, notebooks/kernel-metadata.json & .kaggle_build/ đều bị ignore khỏi Git.",
+        "• Vai trò 3 bảng: Table 4 = lọc nhánh Rối/Sạch (trước khi gỡ); Table 5 = đo % phục hồi cây AST; Table 6 = bắt Mã độc OOA.",
+        "• Hai luồng test ở Table 6: nhánh script gốc (test_clean) + nhánh biến thể S1–S4 đã giải rối (deob_unseen) — cả 2 tách kho.",
+        "• Cách ly bảo mật: Mã độc PowerShell chỉ thực thi trong VMware Win10-Lab; trên Host chỉ đọc zip trong RAM, không giải nén ra đĩa.",
     ]
 
     body = "\n".join(diagram_lines) + "\n\n[dim]" + "\n".join(notes) + "[/]"
