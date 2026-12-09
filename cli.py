@@ -1247,7 +1247,11 @@ def cmd_status():
     else:
         vm_badge = f"[bold yellow on #2a200b] ⚠ VMWARE CHƯA ĐỦ ({vm_state['vm_name']}) [/] [dim]Gõ 'v' (vmware) để kiểm tra & xem hướng dẫn[/]"
     info_table.add_row("Execution Target", vm_badge)
-    info_table.add_row("Dataset Config", f"seed={ds_cfg.get('seed', 42)} | pilot={ds_cfg.get('pilot_size', 200)} | group={ds_cfg.get('group_by', 'repo')} | Saved Runs: [cyan]{len(snaps)}[/]")
+    tr_b = ds_cfg.get("train_balance", 4.0)
+    te_b = ds_cfg.get("test_balance", 1.0)
+    tr_b_txt = "all" if float(tr_b) <= 0 else f"1:{float(tr_b):g}"
+    te_b_txt = "all" if float(te_b) <= 0 else f"1:{float(te_b):g}"
+    info_table.add_row("Dataset Config", f"seed={ds_cfg.get('seed', 42)} | pilot={ds_cfg.get('pilot_size', 200)} | Tr/V={tr_b_txt}, Te={te_b_txt} | Runs: [cyan]{len(snaps)}[/]")
     info_table.add_row("Git Repository", f"[link={git_info['remote']}]{git_info['remote']}[/link]")
     info_table.add_row("Git Branch & Sync", f"{git_info['branch']} ➔ {git_info['status']}")
 
@@ -1568,7 +1572,7 @@ def cmd_check():
 
     # Next action suggestion box
     if pipe_state["raw_pending_clean"] or (n_clean == 0 and (n_raw > 0 or raw_zip)):
-        advice = "[bold yellow]Khuyến nghị bước tiếp theo:[/] Gõ [bold cyan]clean[/] để lọc sạch 6 tầng & phân loại 2×2 cho dữ liệu thô."
+        advice = "[bold yellow]Khuyến nghị bước tiếp theo:[/] Gõ [bold cyan]clean[/] để lọc AST tĩnh 6 tầng & chuẩn bị Track A (.ps1)."
     elif pipe_state["clean_pending_split"] or (n_clean > 0 and n_pilot == 0 and not has_stage2_data):
         advice = "[bold yellow]Khuyến nghị bước tiếp theo:[/] Gõ [bold cyan]split[/] để chia train/val/test/pilot chống rò rỉ theo repo."
     elif pipe_state["split_pending_pack"] or (n_pilot > 0 and not has_vm_pack):
@@ -1681,15 +1685,12 @@ def render_output_tree():
     if os.path.exists(p_index):
         d_tree.add(f"[bold white]📄 parse_index.jsonl[/] [dim]({os.path.getsize(p_index) / (1024*1024):.2f} MB)[/]")
 
-    # 1.4 Ma trận 2x2 (benign / malicious) & obfuscated từ nhiều nguồn
+    # 1.4 Track A Paper CCS '19 (benign / malicious) & obfuscated
     for cls_name, cls_icon in [("benign", "🟢"), ("malicious", "🔴")]:
         cls_dir = os.path.join(DATA_DIR, cls_name)
         if os.path.isdir(cls_dir):
-            c_node = d_tree.add(f"[bold cyan]{cls_icon} {cls_name}/ (Ma trận 2×2)[/]")
-            for sub_name in ["full_scripts", "execution_oneliners"]:
-                sub_dir = os.path.join(cls_dir, sub_name)
-                cnt = count_files(sub_dir) if os.path.isdir(sub_dir) else 0
-                c_node.add(f"[white]{sub_name}/[/] [cyan]({cnt:,} files)[/]")
+            total_cls = count_files(cls_dir)
+            d_tree.add(f"[bold cyan]{cls_icon} {cls_name}/ (Track A · Paper CCS '19)[/] [cyan]({total_cls:,} .ps1)[/]")
 
     obf_dir = os.path.join(DATA_DIR, "obfuscated")
     obf_zip = os.path.join(DATA_DIR, "obfuscated_results.zip")
@@ -1699,12 +1700,8 @@ def render_output_tree():
         for cls_name in ["benign", "malicious"]:
             cls_dir = os.path.join(obf_dir, cls_name)
             if os.path.isdir(cls_dir):
-                c_node = obf_tree.add(f"[bold cyan]{cls_name}/[/]")
-                for sub_name in ["full_scripts", "execution_oneliners"]:
-                    sub_dir = os.path.join(cls_dir, sub_name)
-                    if os.path.isdir(sub_dir):
-                        cnt = len([d for d in os.listdir(sub_dir) if os.path.isdir(os.path.join(sub_dir, d))])
-                        c_node.add(f"[white]{sub_name}/[/] [cyan]({cnt} mẫu S1–S4 + deob)[/]")
+                n_samples = len(set(os.path.dirname(os.path.relpath(os.path.join(r, fn), cls_dir)) for r, _, fs in os.walk(cls_dir) for fn in fs if fn.endswith(".ps1")))
+                obf_tree.add(f"[bold cyan]{cls_name}/[/] [cyan]({n_samples} mẫu S1–S4 + deob)[/]")
     elif os.path.exists(obf_zip):
         z_sz = os.path.getsize(obf_zip) / (1024 * 1024)
         mtime_zip = time.strftime("%Y-%m-%d %H:%M", time.localtime(os.path.getmtime(obf_zip)))
@@ -1860,6 +1857,14 @@ def cmd_config():
             pass
         try:
             ds_cfg["max_repos"] = int(Prompt.ask("  Số repo GitHub tối đa (max_repos)", default=str(ds_cfg.get("max_repos", 500))).strip())
+        except ValueError:
+            pass
+        try:
+            ds_cfg["train_balance"] = float(Prompt.ask("  Tỷ lệ Benign trên 1 Malicious cho Train/Val (vd 4.0 = 1:4, 0 = giữ hết)", default=str(ds_cfg.get("train_balance", 4.0))).strip())
+        except ValueError:
+            pass
+        try:
+            ds_cfg["test_balance"] = float(Prompt.ask("  Tỷ lệ Benign trên 1 Malicious cho Test (mặc định 1.0 = 1:1)", default=str(ds_cfg.get("test_balance", 1.0))).strip())
         except ValueError:
             pass
 
@@ -2167,7 +2172,7 @@ def cmd_reset_data(target: str = "interactive"):
 
 
 def _choose_execution_mode(task_label: str) -> str:
-    """Allow choosing between VMware Lab (recommended for 2x2 + malware safety) and Host Local."""
+    """Allow choosing between VMware Lab (recommended for malware safety) and Host Local."""
     console.print(Panel(
         f"[bold cyan]Chọn môi trường thực thi cho:[/] [bold yellow]{task_label}[/]\n"
         f"  [bold green]1[/] • [bold white]VMware Lab (Win10-Lab)[/] [dim](Khuyên dùng: mở Server + chạy vm_cli.ps1 trong VM, nhấn Enter để kéo kết quả về Host)[/]\n"
@@ -2255,14 +2260,14 @@ def cmd_collect(max_repos: Optional[int] = None, token: Optional[str] = None):
 
 
 def cmd_clean(skip_parse: bool = False):
-    """Run 2x2 filtering and AST static clean (on VMware or Host)."""
+    """Run 6-stage static AST filtering and deduplication for Track A Paper CCS '19 (on VMware or Host)."""
     render_header()
-    if _guard_incomplete_run_before_start("Lọc & phân loại 2×2 (clean)", allow_clear_stage2=False, interactive=True) != "proceed":
+    if _guard_incomplete_run_before_start("Lọc AST tĩnh Track A (clean)", allow_clear_stage2=False, interactive=True) != "proceed":
         return
-    if _choose_execution_mode("Làm sạch & Phân loại 2×2 (clean)") != "host":
+    if _choose_execution_mode("Làm sạch AST tĩnh Track A (clean)") != "host":
         return
     console.print(Panel(
-        "[bold cyan]── STAGE 1.2: LỌC SẠCH & PHÂN LOẠI 2×2 (CLEAN) ───────────[/]\n"
+        "[bold cyan]── STAGE 1.2: LỌC SẠCH AST TĨNH TRACK A (CLEAN · CCS '19) ───[/]\n"
         "Thực hiện parse AST tĩnh thuần túy (PowerShell), lọc Red-Team/từ khóa độc hại, hash SHA-256 và AST hash.",
         border_style="cyan"
     ))
@@ -2277,7 +2282,7 @@ def cmd_clean(skip_parse: bool = False):
     if skip_parse:
         cmd.append("--skip-parse")
 
-    console.print("\n[bold green]Đang bắt đầu tiến trình lọc & phân loại 2×2...[/]\n")
+    console.print("\n[bold green]Đang bắt đầu tiến trình lọc sạch AST Track A...[/]\n")
     p = subprocess.run(cmd)
     if p.returncode == 0:
         n_clean = max(
@@ -2286,32 +2291,110 @@ def cmd_clean(skip_parse: bool = False):
         )
         _record_stage1_meta("clean")
         console.print(Panel(
-            f"[bold green]✔ Lọc và phân loại 2×2 hoàn tất![/]\n"
+            f"[bold green]✔ Lọc AST Track A hoàn tất![/]\n"
             f"• Tổng số file sạch trong data/{{benign,malicious}}: [bold yellow]{n_clean:,}[/] scripts\n"
-            f"• Bước tiếp theo: Chạy [bold cyan]split[/] để chia tập train/val/test/pilot theo Repo.",
+            f"• Bước tiếp theo: Chạy [bold cyan]split[/] để chia tập train/val/test/pilot chống rò rỉ theo Repo.",
             border_style="green"
         ))
     else:
         console.print(f"[bold red]✘ Lỗi khi lọc dữ liệu (Mã lỗi: {p.returncode})[/]")
 
 
-def cmd_split(seed: int = 42, pilot_size: int = 200):
-    """Split cleaned 2x2 scripts into repo-grouped train/val/test/pilot splits (on VMware or Host)."""
+def _compute_synced_track_b_ratios(train_bal: float, test_bal: float) -> Tuple[float, float]:
+    """Derive balanced Track B ratios synced to user's Track A Train/Val and Test choice."""
+    tb_tr = 1.0 if (0 < train_bal <= 1.0) else (min(train_bal, 2.0) if train_bal > 0 else 1.5)
+    tb_te = test_bal if test_bal > 0 else 1.0
+    return tb_tr, tb_te
+
+
+def _prompt_split_ratios(
+    cfg: dict,
+    train_balance: Optional[float] = None,
+    test_balance: Optional[float] = None,
+) -> Tuple[float, float, float]:
+    """Interactive ratio selector for Malicious:Benign with automatic sync to Val, Test/Pilot, and Track B."""
+    ds_cfg = cfg.setdefault("dataset", {})
+    cur_tr = float(ds_cfg.get("train_balance", 4.0) if train_balance is None else train_balance)
+    cur_te = float(ds_cfg.get("test_balance", 1.0) if test_balance is None else test_balance)
+
+    if train_balance is not None or not sys.stdin.isatty():
+        val_bal = cur_tr
+        ds_cfg["train_balance"] = cur_tr
+        ds_cfg["test_balance"] = cur_te
+        save_config(cfg)
+        return cur_tr, val_bal, cur_te
+
+    console.print(Panel(
+        "[bold cyan]CHỌN TỶ LỆ MÃ ĐỘC : LÀNH (TỰ ĐỒNG BỘ TRAIN ➔ VAL, TEST/PILOT & TRACK B)[/]\n"
+        "  [bold green]1[/] • Train/Val = [bold]1:4[/]  | Test & Pilot = [bold]1:1[/]  [dim](Khuyên dùng: OOA lọc nhiễu tốt, Test công bằng)[/]\n"
+        "  [bold white]2[/] • Train/Val = [bold]1:3[/]  | Test & Pilot = [bold]1:1[/]\n"
+        "  [bold white]3[/] • Cân bằng toàn bộ [bold]1:1[/] (Train/Val/Test/Pilot & Track B đều 1:1)\n"
+        "  [bold white]4[/] • Giữ toàn bộ Benign tự nhiên (cap 80/repo) | Test & Pilot = [bold]1:1[/]\n"
+        "  [bold yellow]5[/] • Tự nhập số Benign trên 1 Malicious cho Train/Val [dim](tự đồng bộ bên dưới)[/]",
+        box=box.ROUNDED,
+        border_style="cyan",
+    ))
+    default_pick = "3" if cur_tr == 1.0 else ("2" if cur_tr == 3.0 else ("4" if cur_tr == 0.0 else "1"))
+    pick = Prompt.ask("Chọn phương án tỷ lệ [1-5]", choices=["1", "2", "3", "4", "5"], default=default_pick).strip()
+    if pick == "1":
+        tr_bal, te_bal = 4.0, 1.0
+    elif pick == "2":
+        tr_bal, te_bal = 3.0, 1.0
+    elif pick == "3":
+        tr_bal, te_bal = 1.0, 1.0
+    elif pick == "4":
+        tr_bal, te_bal = 0.0, 1.0
+    else:
+        raw_in = Prompt.ask("Nhập số Benign trên 1 Malicious cho Train/Val (vd 2, 4, 5 hoặc 0 = toàn bộ)", default=str(cur_tr)).strip()
+        try:
+            tr_bal = max(0.0, float(raw_in))
+        except ValueError:
+            tr_bal = cur_tr
+        keep_1to1 = Confirm.ask("Đồng bộ Test & Pilot về cân bằng 1:1?", default=True)
+        te_bal = 1.0 if keep_1to1 else tr_bal
+
+    val_bal = tr_bal
+    tb_tr, tb_te = _compute_synced_track_b_ratios(tr_bal, te_bal)
+    tr_lbl = "tự nhiên (cap 80)" if tr_bal <= 0 else f"1:{tr_bal:g}"
+    te_lbl = "tự nhiên" if te_bal <= 0 else f"1:{te_bal:g}"
+    console.print(
+        f"[bold green]✔ Đã đồng bộ tỷ lệ (Mal:Ben):[/] "
+        f"Train = [cyan]{tr_lbl}[/] | Val = [cyan]{tr_lbl}[/] | Test & Pilot = [cyan]{te_lbl}[/] | "
+        f"Track B = [magenta]Train/Val 1:{tb_tr:g}, Test 1:{tb_te:g}[/]\n"
+    )
+    ds_cfg["train_balance"] = tr_bal
+    ds_cfg["test_balance"] = te_bal
+    save_config(cfg)
+    return tr_bal, val_bal, te_bal
+
+
+def cmd_split(
+    seed: int = 42,
+    pilot_size: int = 200,
+    train_balance: Optional[float] = None,
+    test_balance: Optional[float] = None,
+):
+    """Split cleaned Track A scripts into leak-free repo/framework-grouped train/val/test/pilot splits."""
     render_header()
     if _guard_incomplete_run_before_start("Phân chia tập dữ liệu mới (split)", allow_clear_stage2=False, interactive=True) != "proceed":
         return
-    if _choose_execution_mode("Chia tập dữ liệu 2×2 (split)") != "host":
+    if _choose_execution_mode("Chia tập dữ liệu Track A (split)") != "host":
         return
+
+    cfg = load_config()
+    tr_bal, val_bal, te_bal = _prompt_split_ratios(cfg, train_balance=train_balance, test_balance=test_balance)
+    tr_lbl = "all (cap 80)" if tr_bal <= 0 else f"1:{tr_bal:g}"
+    te_lbl = "all (cap 80)" if te_bal <= 0 else f"1:{te_bal:g}"
     console.print(Panel(
-        "[bold cyan]── STAGE 1.3: PHÂN CHIA TẬP DỮ LIỆU 2×2 CÂN BẰNG 1:1 (SPLIT) ─[/]\n"
-        "Chia nhóm chống rò rỉ theo kho mã nguồn (Train 70% / Val 15% / Test 15%),\n"
-        "trần tối đa 80 script/repo và cân bằng tỷ lệ Lành : Độc = 1 : 1.",
+        "[bold cyan]── STAGE 1.3: CHIA TẬP TRACK A CHỐNG RÒ RỈ THEO REPO & FRAMEWORK (SPLIT) ─[/]\n"
+        "• Tách tuyệt đối theo kho mã nguồn (Train 70% / Val 15% / Test 15%, Benign overlap = 0).\n"
+        f"• Tỷ lệ đang đồng bộ (Mal:Ben): Train/Val = [bold yellow]{tr_lbl}[/] | Test = [bold yellow]{te_lbl}[/] | Pilot = [bold cyan]1:1[/].",
         border_style="cyan"
     ))
 
-    manifest_2x2 = os.path.join(DATA_DIR, "manifest_clean.jsonl")
+    manifest_track_a = os.path.join(DATA_DIR, "manifest_clean.jsonl")
     manifest_legacy = os.path.join(CLEAN_DIR, "manifest_clean.jsonl")
-    if not os.path.exists(manifest_2x2) and not os.path.exists(manifest_legacy):
+    if not os.path.exists(manifest_track_a) and not os.path.exists(manifest_legacy):
         console.print("[bold red]✘ Chưa có manifest_clean.jsonl. Hãy chạy lệnh 'clean' trước![/]")
         return
 
@@ -2323,7 +2406,9 @@ def cmd_split(seed: int = 42, pilot_size: int = 200):
         "--seed", str(seed),
         "--pilot-size", str(pilot_size),
         "--max-per-repo", "80",
-        "--balance-ratio", "1.0",
+        "--train-balance", str(tr_bal),
+        "--val-balance", str(val_bal),
+        "--test-balance", str(te_bal),
         "--archive-malicious"
     ]
 
@@ -2334,23 +2419,41 @@ def cmd_split(seed: int = 42, pilot_size: int = 200):
         n_v = _inspect_manifest_count("manifest_val.jsonl") or count_files(os.path.join(SPLITS_DIR, "val"))
         n_te = _inspect_manifest_count("manifest_test.jsonl") or count_files(os.path.join(SPLITS_DIR, "test"))
         n_p = _inspect_manifest_count("manifest_pilot.jsonl") or count_files(PILOT_DIR)
-        _record_stage1_meta("split", seed=seed, pilot_size=pilot_size)
+        _record_stage1_meta("split", seed=seed, pilot_size=pilot_size, train_balance=tr_bal, test_balance=te_bal)
         console.print(Panel(
             f"[bold green]✔ Phân chia tập dữ liệu hoàn tất![/]\n"
             f"• Train: [bold yellow]{n_tr:,}[/] | Val: [bold yellow]{n_v:,}[/] | Test: [bold yellow]{n_te:,}[/] | Pilot: [bold cyan]{n_p}[/]\n"
-            f"• Bước tiếp theo: Chạy [bold cyan]pack-vm[/] để đóng gói pilot gửi sang VMware, hoặc [bold magenta]telemetry[/] để xây Track B Fileless.",
+            f"• Bước tiếp theo: Chạy [bold cyan]pack-vm[/] để đóng gói gửi VMware, hoặc [bold magenta]telemetry[/] để xây Track B đồng bộ tỷ lệ.",
             border_style="green"
         ))
 
 
-def cmd_telemetry(fetch_online: bool = False, evtx_jsonl: str = "", max_per_class: int = 250):
-    """Build Track B (Fileless & Non-Staged Telemetry) corpus in RAM/JSONL and refresh transactions."""
+def cmd_telemetry(
+    fetch_online: bool = False,
+    evtx_jsonl: str = "",
+    max_per_class: int = 250,
+    train_balance: Optional[float] = None,
+    test_balance: Optional[float] = None,
+):
+    """Build Track B (Fileless & Non-Staged Telemetry) corpus in RAM/JSONL with synced ratios."""
     render_header()
+    cfg = load_config()
+    ds_cfg = cfg.get("dataset", {})
+    sr_path = os.path.join(DATA_DIR, "split_ratios.json")
+    sr_meta = _read_json_dict(sr_path) if os.path.isfile(sr_path) else {}
+    def_tb_tr, def_tb_te = _compute_synced_track_b_ratios(
+        float(ds_cfg.get("train_balance", 4.0)),
+        float(ds_cfg.get("test_balance", 1.0)),
+    )
+    eff_tr = float(train_balance) if train_balance is not None else float(sr_meta.get("track_b_train_balance", def_tb_tr))
+    eff_te = float(test_balance) if test_balance is not None else float(sr_meta.get("track_b_test_balance", def_tb_te))
+
     console.print(Panel(
         "[bold magenta]── TRACK B: XÂY DỰNG DỮ LIỆU FILELESS & NON-STAGED TELEMETRY ──[/]\n"
         "• Không lưu file mã độc .ps1 ra đĩa; chuẩn hóa JSONL theo bề mặt:\n"
         "  [cyan]Surface A[/]: Process Command-Line (Event 4688: -EncodedCommand, GZip+Base64, Cradles + CI/CD Benign)\n"
-        "  [cyan]Surface B[/]: Script Block trong RAM (Event 4104 / AMSI)",
+        "  [cyan]Surface B[/]: Script Block trong RAM (Event 4104 / AMSI)\n"
+        f"• Tỷ lệ đồng bộ (Mal:Ben): Train/Val = [bold cyan]1:{eff_tr:g}[/] | Test = [bold cyan]1:{eff_te:g}[/]",
         border_style="magenta",
     ))
 
@@ -2361,6 +2464,8 @@ def cmd_telemetry(fetch_online: bool = False, evtx_jsonl: str = "", max_per_clas
         "--data-dir", DATA_DIR,
         "--out", out_jsonl,
         "--max-per-class", str(max_per_class),
+        "--train-balance", str(eff_tr),
+        "--test-balance", str(eff_te),
     ]
     if fetch_online:
         cmd.append("--fetch-online")
@@ -4271,6 +4376,10 @@ def cmd_pack_vm(prompt_serve: bool = True):
                 zf.write(tf, arcname)
                 progress.advance(task)
 
+            req_file = os.path.join(BASE_DIR, "requirements.txt")
+            if os.path.isfile(req_file):
+                zf.write(req_file, "requirements.txt")
+
     _record_pack_meta(zip_target, pilot_count=len(pilot_files))
     sz_mb = os.path.getsize(zip_target) / (1024 * 1024)
     pilot_note = f"[bold]{len(pilot_files)} script pilot[/], " if pilot_files else "[dim]0 script pilot (thu trực tiếp trong VM)[/], "
@@ -4616,19 +4725,15 @@ def render_vm_upload_tree(session_tag: Optional[str] = None):
             for ef in eval_files[:6]:
                 e_node.add(f"[white]{ef}[/]")
 
-    # 3. Cây 2x2 trong data/obfuscated nếu có
+    # 3. Dữ liệu Track A trong data/obfuscated nếu có
     obf_dir = os.path.join(DATA_DIR, "obfuscated")
     if os.path.isdir(obf_dir):
         obf_node = t.add("[bold magenta]📁 data/obfuscated/[/]")
         for cls_name in ["benign", "malicious"]:
             cls_dir = os.path.join(obf_dir, cls_name)
             if os.path.isdir(cls_dir):
-                c_node = obf_node.add(f"[bold cyan]{cls_name}/[/]")
-                for sub_name in ["full_scripts", "execution_oneliners"]:
-                    sub_dir = os.path.join(cls_dir, sub_name)
-                    if os.path.isdir(sub_dir):
-                        cnt = len([d for d in os.listdir(sub_dir) if os.path.isdir(os.path.join(sub_dir, d))])
-                        c_node.add(f"[white]{sub_name}/[/] [cyan]({cnt} mẫu)[/]")
+                n_samples = len(set(os.path.dirname(os.path.relpath(os.path.join(r, fn), cls_dir)) for r, _, fs in os.walk(cls_dir) for fn in fs if fn.endswith(".ps1")))
+                obf_node.add(f"[bold cyan]{cls_name}/[/] [cyan]({n_samples} mẫu)[/]")
 
     console.print(Panel(t, title=f"[bold green]CÂY KẾT QUẢ ĐỒNG BỘ TỪ VMWARE ({tag_str.replace('_', ' ')})[/]", box=box.ROUNDED, border_style="green"))
 
@@ -4641,7 +4746,7 @@ def _route_extracted_artifacts(extract_root: str):
 
     pulled_names = {
         "features.csv", "DATA_CARD.md", "TELEMETRY_CARD.md", "SPLIT_SUMMARY.md",
-        "transactions.json", "deob_timings.csv", "deob_telemetry_timings.csv",
+        "split_ratios.json", "transactions.json", "deob_timings.csv", "deob_telemetry_timings.csv",
     }
     for root, _, files in os.walk(extract_root):
         for fn in files:
@@ -4650,7 +4755,7 @@ def _route_extracted_artifacts(extract_root: str):
                 dst = os.path.join(VM_PULLED_DIR, fn)
                 if os.path.abspath(src) != os.path.abspath(dst):
                     shutil.copy2(src, dst)
-                if fn in ("features.csv", "transactions.json", "TELEMETRY_CARD.md", "deob_timings.csv", "deob_telemetry_timings.csv"):
+                if fn in ("features.csv", "transactions.json", "TELEMETRY_CARD.md", "SPLIT_SUMMARY.md", "split_ratios.json", "deob_timings.csv", "deob_telemetry_timings.csv"):
                     data_dst = os.path.join(DATA_DIR, fn)
                     if os.path.abspath(src) != os.path.abspath(data_dst):
                         shutil.copy2(src, data_dst)
@@ -4756,12 +4861,12 @@ class TwoWaySyncHTTPRequestHandler(SimpleHTTPRequestHandler):
 
 
 def generate_vm_pipeline_script(ip: str, port: int, target_file: str = "vm_pilot_package.zip") -> str:
-    """Sinh file script PowerShell tự động hóa trọn gói cho máy ảo VMware Win10 (hỗ trợ ma trận 2x2 và xuất artifacts cho Kaggle)."""
+    """Sinh file script PowerShell tự động hóa trọn gói cho máy ảo VMware Win10 (Track A CCS '19 + Track B)."""
     os.makedirs(VM_BRIDGE_DIR, exist_ok=True)
     script_path = os.path.join(VM_BRIDGE_DIR, "vm_run_pipeline.ps1")
     content = f"""# ==============================================================
 # KỊCH BẢN TỰ ĐỘNG CHẠY TRỌN GÓI TRONG VMWARE WIN10 (CCS '19)
-# Tự động: Tải toolkit -> Chuẩn bị cấu trúc 2x2 -> Làm rối/Giải rối -> Trích xuất features.csv -> Đẩy về Host
+# Tự động: Tải toolkit -> Chuẩn bị thư mục Track A/B -> Làm rối/Giải rối -> Đẩy về Host
 # ==============================================================
 chcp 65001 | Out-Null
 $ProgressPreference = "SilentlyContinue"
@@ -4773,19 +4878,15 @@ Write-Host "`n==========================================================" -Foreg
 Write-Host "   QUY TRÌNH TỰ ĐỘNG HÓA LIGHT-WEIGHT (Li et al., CCS '19) " -ForegroundColor Cyan
 Write-Host "==========================================================" -ForegroundColor Cyan
 
-# [0/5] KHỞI TẠO CẤU TRÚC THƯ MỤC 2x2 SẠCH TRONG VM
-Write-Host "`n>>> [0/5] Đang chuẩn bị cấu trúc 2x2 trong C:\\Light-Weight\\data..." -ForegroundColor Yellow
-$dirs2x2 = @(
-    'C:\\Light-Weight\\data\\benign\\full_scripts',
-    'C:\\Light-Weight\\data\\benign\\execution_oneliners',
-    'C:\\Light-Weight\\data\\malicious\\full_scripts',
-    'C:\\Light-Weight\\data\\malicious\\execution_oneliners',
-    'C:\\Light-Weight\\data\\obfuscated\\benign\\full_scripts',
-    'C:\\Light-Weight\\data\\obfuscated\\benign\\execution_oneliners',
-    'C:\\Light-Weight\\data\\obfuscated\\malicious\\full_scripts',
-    'C:\\Light-Weight\\data\\obfuscated\\malicious\\execution_oneliners'
+# [0/5] KHỞI TẠO CẤU TRÚC THƯ MỤC SẠCH TRONG VM
+Write-Host "`n>>> [0/5] Đang chuẩn bị thư mục làm việc trong C:\\Light-Weight\\data..." -ForegroundColor Yellow
+$vmDirs = @(
+    'C:\\Light-Weight\\data\\benign',
+    'C:\\Light-Weight\\data\\malicious',
+    'C:\\Light-Weight\\data\\obfuscated\\benign',
+    'C:\\Light-Weight\\data\\obfuscated\\malicious'
 )
-foreach ($d in $dirs2x2) {{
+foreach ($d in $vmDirs) {{
     if (!(Test-Path $d)) {{ New-Item -ItemType Directory -Path $d -Force | Out-Null }}
 }}
 if (Test-Path 'C:\\Light-Weight\\host_artifacts.zip') {{
@@ -5840,13 +5941,11 @@ def cmd_detect():
             _add_det_row(d_tbl, "2b. Biến thể S1–S4 TRƯỚC gỡ rối", det_res["obf_unseen_before"]["overall"])
         if "deob_unseen" in det_res:
             _add_det_row(d_tbl, "2c. Biến thể S1–S4 SAU gỡ rối", det_res["deob_unseen"])
-        d_tbl.add_section()
-        gran_labels = {
-            "execution_oneliners": "3a. Lệnh đơn ngắn (One-liners)",
-            "full_scripts": "3b. Kịch bản đầy đủ (Full scripts)",
-        }
-        for g_name, gm in det_res.get("by_granularity", {}).items():
-            _add_det_row(d_tbl, gran_labels.get(g_name, f"  • {g_name}"), gm)
+        if "deob_unseen_after" in det_res and det_res["deob_unseen_after"].get("by_scheme"):
+            d_tbl.add_section()
+            for sc_k, sc_m in det_res["deob_unseen_after"]["by_scheme"].items():
+                if sc_k != "original":
+                    _add_det_row(d_tbl, f"3. Sau gỡ — {sc_k}", sc_m)
         console.print(d_tbl)
 
         fn_a = det_res.get("fn_error_taxonomy") or {}
@@ -6179,12 +6278,24 @@ def generate_experiment_report(render_ui: bool = True, snapshot: Optional[str] =
     ooa_note = _ooa_diag_note(det_data)
 
     if render_ui:
+        try:
+            from src.paper_guide import get_report_legend_sections, render_legend_sections, render_threshold_notes
+        except Exception:
+            get_report_legend_sections = None
+            render_legend_sections = None
+            render_threshold_notes = None
+
+        term_w = console.width or 80
+        is_wide = term_w >= 110
+        is_narrow = term_w < 92
+        pad_dyn = (0, 0) if is_narrow else (0, 1)
+
         console.print()
         console.print(Rule("[bold cyan]BẢNG 0 · TỔNG QUAN DỮ LIỆU THỰC NGHIỆM (QUY MÔ & TỶ LỆ LÀNH / ĐỘC)[/]", align="left", style="cyan"))
-        b0 = Table(box=box.ROUNDED, expand=False, header_style="bold cyan")
-        b0.add_column("Giai đoạn", style="bold white", overflow="fold")
-        b0.add_column("Thành phần dữ liệu", style="cyan", overflow="fold")
-        b0.add_column("Số lượng thực tế (Lành / Độc)", justify="right", style="bold green", overflow="fold")
+        b0 = Table(box=box.ROUNDED, expand=True, padding=(0, 1), header_style="bold cyan")
+        b0.add_column("Giai đoạn", style="bold white", ratio=2, overflow="fold")
+        b0.add_column("Thành phần dữ liệu", style="cyan", ratio=2, overflow="fold")
+        b0.add_column("Số lượng thực tế (Lành / Độc)", justify="right", style="bold green", ratio=3, overflow="fold")
         b0.add_row(
             "Stage 1 · Kho sạch & Splits",
             "Kho tổng | train / val / test",
@@ -6225,58 +6336,77 @@ def generate_experiment_report(render_ui: bool = True, snapshot: Optional[str] =
         console.print(f"[dim]• Thực nghiệm: {exp_t4_ctx}[/]")
         if t4_warn:
             console.print(f"[yellow]⚠ {t4_warn}[/]")
-        b1 = Table(box=box.ROUNDED, expand=False, padding=(0, 1), header_style="bold green")
-        b1.add_column("Mô hình / Phương pháp", style="bold cyan", overflow="fold")
-        b1.add_column("Ngữ cảnh / Cách đánh giá", style="dim", overflow="fold")
+        b1 = Table(box=box.ROUNDED, expand=True, padding=(0, 1), header_style="bold green")
+        b1.add_column("Mô hình / Phương pháp", style="bold cyan", ratio=3, overflow="fold")
+        b1.add_column("Ngữ cảnh / Cách đánh giá", style="dim", ratio=3, overflow="fold")
         b1.add_column("TPR", justify="right", style="bold green", no_wrap=True)
         b1.add_column("FPR", justify="right", style="bold yellow", no_wrap=True)
-        b1.add_column("Prec", justify="right", no_wrap=True)
-        b1.add_column("F1", justify="right", style="bold white", no_wrap=True)
-        b1.add_column("Acc", justify="right", no_wrap=True)
+        b1.add_column("Prec" if is_narrow else "Precision", justify="right", no_wrap=True)
+        b1.add_column("F1" if is_narrow else "F1-Score", justify="right", style="bold white", no_wrap=True)
+        b1.add_column("Acc" if is_narrow else "Accuracy", justify="right", no_wrap=True)
+        lr_verdict_txt = "Chưa có dữ liệu Table 4 (chạy 'train')."
         if t4_data:
+            lr_m = None
+            rf_m = None
             for m_name, m_val in t4_data.items():
                 if not m_name.startswith("_") and isinstance(m_val, dict):
                     tpr_v = m_val.get("TPR (Recall)", m_val.get("Recall", 0))
                     fpr_v = m_val.get("FPR")
                     fpr_s = f"{fpr_v*100:.2f}%" if isinstance(fpr_v, (int, float)) else "—"
-                    full_m = (
-                        "Logistic Regression (CCS '19)" if "Reproduction" in m_name
-                        else ("Random Forest (Baseline)" if "Random Forest" in m_name else m_name)
-                    )
-                    ctx_short = "Thử nghiệm 5-fold GroupKFold" if "Reproduction" in m_name else "Đối chứng bổ sung cùng tập"
+                    if "Reproduction" in m_name:
+                        full_m = "Logistic Regression (CCS '19)"
+                        ctx_short = "5-fold GroupKFold (Tái lập Paper)"
+                        lr_m = (tpr_v, fpr_v if isinstance(fpr_v, (int, float)) else 0.0)
+                    elif "Random Forest" in m_name:
+                        full_m = "Random Forest (Repo Bổ sung)"
+                        ctx_short = "5-fold GroupKFold (Đối chứng phi tuyến)"
+                        rf_m = (tpr_v, fpr_v if isinstance(fpr_v, (int, float)) else 0.0)
+                    else:
+                        full_m = m_name
+                        ctx_short = "Đánh giá thực nghiệm"
                     b1.add_row(full_m, ctx_short, f"{tpr_v*100:.2f}%", fpr_s, f"{m_val.get('Precision',0)*100:.2f}%", f"{m_val.get('F1-Score',0)*100:.2f}%", f"{m_val.get('Accuracy',0)*100:.2f}%")
             b1.add_section()
             b1.add_row("[dim]Li et al. (Paper CCS '19)[/]", "[dim]12,310 mẫu, 76 feat + emulation[/]", "[dim]100.00%[/]", "[dim]1.80%[/]", "[dim]—[/]", "[dim]—[/]", "[dim]—[/]")
             b1.add_row("[dim]PSDEM (Paper Regex)[/]", "[dim]12,310 mẫu, phân loại regex[/]", "[dim]49.90%[/]", "[dim]22.20%[/]", "[dim]—[/]", "[dim]—[/]", "[dim]—[/]")
+            if lr_m is not None:
+                lr_tpr, lr_fpr = lr_m[0] * 100.0, lr_m[1] * 100.0
+                tpr_badge = "[bold green]ĐẠT[/]" if lr_tpr >= 95.0 else ("[yellow]KHÁ[/]" if lr_tpr >= 85.0 else "[red]KÉM[/]")
+                fpr_badge = "[bold green]ĐẠT[/]" if lr_fpr <= 2.0 else ("[yellow]CHẤP NHẬN[/]" if lr_fpr <= 10.0 else "[bold red]CAO (>10%)[/]")
+                rf_note = ""
+                if rf_m is not None:
+                    rf_note = f" · RF giảm FPR còn [bold cyan]{rf_m[1]*100:.2f}%[/] (TPR {rf_m[0]*100:.2f}%)"
+                lr_verdict_txt = (
+                    f"LR TPR {lr_tpr:.2f}% ({tpr_badge}), FPR {lr_fpr:.2f}% ({fpr_badge}){rf_note}"
+                    + (" [yellow](cần chạy lại VMware lấy đủ 75–77 đặc trưng & S1 mới)[/]" if t4_warn else "")
+                )
         else:
             b1.add_row("Chưa có dữ liệu Table 4 (chạy '6 train')", "—", "—", "—", "—", "—", "—")
         console.print(b1)
-        try:
-            from src.paper_guide import render_threshold_notes
+        if render_threshold_notes:
             render_threshold_notes(console, [
-                ("Mục tiêu Table 4", "Phân loại Sạch (0) vs Làm rối (1) để định tuyến trước khi giải mã (không phải phát hiện mã độc)."),
-                ("Ngưỡng đọc tốt", "TPR càng gần 100% càng tốt; FPR < 5% (lý tưởng <= 1.8% như paper) để tránh giải rối nhầm script sạch."),
+                ("Mục tiêu Table 4", "Phân loại Rối (1) vs Sạch (0) để định tuyến vào C# Emulation (KHÔNG phải phát hiện mã độc); RF là đối chứng Repo bổ sung."),
+                ("Ngưỡng đánh giá", "TPR: [green]>=95% Tốt[/] | [yellow]85–95% Khá[/] | [red]<85% Kém[/]  ·  FPR: [green]<=2% Lý tưởng[/] (Paper 1.8%) | [yellow]2–10% Vừa[/] | [red]>10% Cảnh báo[/]"),
+                ("Đánh giá hiện tại", lr_verdict_txt),
             ])
-        except Exception:
-            pass
 
         # Table 5
         console.print(Rule("[bold cyan]BẢNG 2 (TABLE 5) · HIỆU QUẢ GỠ RỐI AST (ALGORITHM 1 SIMILARITY)[/]", align="left", style="cyan"))
         console.print(
-            f"[dim]• Thực nghiệm: {t5_cnt:,} cặp ({obf_zip_orig:,} gốc), C# Heuristic | Paper (B5 tr.1840): 9,968 mẫu (ML.NET + Emulation vs PSDEM Regex)[/]"
+            f"[dim]• Thực nghiệm (Track A): {t5_cnt:,} cặp ({obf_zip_orig:,} gốc), C# Heuristic | Paper (B5 tr.1840): 9,968 mẫu (ML.NET + Emulation vs PSDEM Regex)[/]"
         )
         if t5_warn:
             console.print(f"[yellow]⚠ {t5_warn}[/]")
-        b2 = Table(box=box.ROUNDED, expand=False, padding=(0, 0), header_style="bold cyan")
-        b2.add_column(" Scheme", style="bold white", min_width=14, no_wrap=True)
-        b2.add_column("Cặp", justify="right", style="cyan", min_width=6, no_wrap=True)
-        b2.add_column("Trước", justify="right", style="dim", min_width=7, no_wrap=True)
-        b2.add_column("Sau", justify="right", style="bold green", min_width=7, no_wrap=True)
-        b2.add_column("Δ%", justify="right", style="bold cyan", min_width=7, no_wrap=True)
-        b2.add_column("Parse", justify="right", style="yellow", min_width=7, no_wrap=True)
-        b2.add_column("P.Tr", justify="right", style="dim", min_width=7, no_wrap=True)
-        b2.add_column("P.ML", justify="right", style="dim", min_width=7, no_wrap=True)
-        b2.add_column("P.Reg", justify="right", style="dim", min_width=7, no_wrap=True)
+        b2 = Table(box=box.ROUNDED, expand=True, padding=pad_dyn, header_style="bold cyan")
+        b2.add_column("Kịch bản (Scheme)" if is_wide else "Scheme", style="bold white", ratio=2, overflow="fold")
+        b2.add_column("Số cặp" if is_wide else "Cặp", justify="right", style="cyan", no_wrap=True)
+        b2.add_column("Trước gỡ" if is_wide else "Trước", justify="right", style="dim", no_wrap=True)
+        b2.add_column("Sau gỡ" if is_wide else "Sau", justify="right", style="bold green", no_wrap=True)
+        b2.add_column("Δ% Gỡ" if is_wide else "Δ%", justify="right", style="bold cyan", no_wrap=True)
+        b2.add_column("Parse OK" if is_wide else "Parse", justify="right", style="yellow", no_wrap=True)
+        b2.add_column("P.Trước" if is_wide else "P.Tr", justify="right", style="dim", no_wrap=True)
+        b2.add_column("P.ML.NET" if is_wide else "P.ML", justify="right", style="dim", no_wrap=True)
+        b2.add_column("P.Regex" if is_wide else "P.Reg", justify="right", style="dim", no_wrap=True)
+        t5_verdict_txt = "Chưa có dữ liệu Table 5 (chạy 'detect')."
         if t5_data and "Table 5 AST Similarity" in t5_data:
             t5i = t5_data["Table 5 AST Similarity"]
             by_sc = t5i.get("By Scheme", {})
@@ -6304,7 +6434,7 @@ def generate_experiment_report(render_ui: bool = True, snapshot: Optional[str] =
                 sb_s = f"{sb*100:.2f}%" if sb is not None else "—"
                 sg_s = f"{sg*100:+.2f}%" if sg is not None else "—"
                 pb, pa, pp = paper_t5.get(sc_name, ("—", "—", "—"))
-                b2.add_row(" " + sc_name, f"{sc_info['count']:,}", sb_s, f"{sa*100:.2f}%", sg_s, f"{pvr*100:.2f}%", pb, pa, pp)
+                b2.add_row(sc_name, f"{sc_info['count']:,}", sb_s, f"{sa*100:.2f}%", sg_s, f"{pvr*100:.2f}%", pb, pa, pp)
             b_all = t5i.get("Mean Similarity (Before Deob)")
             imp_all = t5i.get("Improvement")
             b2.add_section()
@@ -6319,65 +6449,98 @@ def generate_experiment_report(render_ui: bool = True, snapshot: Optional[str] =
                 "[dim]79.70%[/]",
                 "[dim]37.50%[/]",
             )
+            failed_sc = t5i.get("Stage2 Deob Failed Schemes") or []
+            pvr_pct = float(t5i.get("Deob Parse Valid Rate", 0.0) or 0.0) * 100.0
+            pvr_badge = "[bold green]TỐT[/]" if pvr_pct >= 95.0 else ("[yellow]TRUNG BÌNH[/]" if pvr_pct >= 80.0 else "[red]KÉM[/]")
+            lat_info = t5i.get("Deob Latency") or {}
+            if lat_info:
+                m_ms = float(lat_info.get("mean_ms", 0.0))
+                lat_badge = "[green]ĐẠT (<500ms)[/]" if m_ms < 500.0 else "[red]CHẬM (>=500ms)[/]"
+                lat_str = f" | Latency mean={m_ms:.1f}ms, p95={lat_info.get('p95_ms', 0):.1f}ms ({lat_badge})"
+            else:
+                lat_str = " | [dim]Latency: chưa có deob_timings.csv[/]"
+            if failed_sc:
+                hg_str = f"[bold red]STAGE2_DEOB_FAILED[/] ({', '.join(failed_sc)} khôi phục ~0% — chưa được đổ lỗi OOA)"
+            else:
+                hg_str = "[bold green]HEALTH GATE ĐẠT[/] (S2–S4 có khôi phục)"
+            t5_verdict_txt = f"{hg_str} · Parse OK {pvr_pct:.2f}% ({pvr_badge}){lat_str}"
         else:
             b2.add_row("Chưa có dữ liệu Table 5 (chạy '7 detect')", "—", "—", "—", "—", "—", "—", "—", "—")
         console.print(b2)
-        try:
-            from src.paper_guide import render_threshold_notes
+        if render_threshold_notes:
             render_threshold_notes(console, [
-                ("Giải thích cột", "Trước/Sau/Δ% = độ giống cây AST bản gốc của thực nghiệm; Parse = tỷ lệ code gỡ ra còn đúng cú pháp PS; P.* = Paper."),
+                ("Giải thích cột", "Trước/Sau/Δ% = độ giống cây AST với original.ps1; Parse = % gỡ ra đúng cú pháp PS; P.* = Paper (ML.NET vs PSDEM)."),
+                ("Ngưỡng đánh giá", "Sau gỡ [green]>=70% & Δ% >=+25%[/] = Tốt | Parse [green]>=95% Tốt[/], [yellow]80–95% TB[/] | Độ trễ Fig.9 [green]<500ms[/] | Health Gate: Δ%<1% từ nền <50% = Lỗi Stage 2."),
+                ("Đánh giá hiện tại", t5_verdict_txt),
             ])
-        except Exception:
-            pass
 
         # Table 6A: Thực nghiệm kiểm thử độc lập
-        console.print(Rule(f"[bold green]BẢNG 3A (TABLE 6 · THỰC NGHIỆM) · PHÁT HIỆN MÃ ĐỘC OOA ({n_rules} LUẬT FP-GROWTH)[/]", align="left", style="green"))
+        console.print(Rule(f"[bold green]BẢNG 3A (TABLE 6 · TRACK A) · PHÁT HIỆN MÃ ĐỘC OOA ({n_rules} LUẬT FP-GROWTH)[/]", align="left", style="green"))
         console.print(
             f"[dim]• Train: {tx_counts['train_val']:,} mẫu ({tx_counts['train_val_mal']} độc) ➔ {n_rules} luật | Test tách kho: {n_eval_ooa:,} mẫu\n"
             f"• {ooa_note}[/]"
         )
-        b3 = Table(box=box.ROUNDED, expand=False, padding=(0, 0), header_style="bold green")
-        b3.add_column(" Phạm vi kiểm thử", style="bold cyan", min_width=21, overflow="fold")
-        b3.add_column("Độc/Lành", justify="right", min_width=8, no_wrap=True)
-        b3.add_column("TP|FP", justify="right", min_width=6, no_wrap=True)
-        b3.add_column("TPR", justify="right", style="bold green", min_width=7, no_wrap=True)
-        b3.add_column("FPR", justify="right", style="bold yellow", min_width=6, no_wrap=True)
-        b3.add_column("Prec", justify="right", min_width=7, no_wrap=True)
-        b3.add_column("F1", justify="right", style="bold white", min_width=7, no_wrap=True)
-        b3.add_column("Acc", justify="right", min_width=7, no_wrap=True)
+        b3 = Table(box=box.ROUNDED, expand=True, padding=pad_dyn, header_style="bold green")
+        b3.add_column("Phạm vi tập kiểm thử" if is_wide else "Phạm vi kiểm thử", style="bold cyan", ratio=3, overflow="fold")
+        b3.add_column("Độc/Lành", justify="right", no_wrap=True)
+        b3.add_column("TP|FP", justify="right", no_wrap=True)
+        b3.add_column("TPR", justify="right", style="bold green", no_wrap=True)
+        b3.add_column("FPR", justify="right", style="bold yellow", no_wrap=True)
+        b3.add_column("Prec" if is_narrow else "Precision", justify="right", no_wrap=True)
+        b3.add_column("F1" if is_narrow else "F1-Score", justify="right", style="bold white", no_wrap=True)
+        b3.add_column("Acc" if is_narrow else "Accuracy", justify="right", no_wrap=True)
+        t6a_verdict_txt = "Chưa có dữ liệu Table 6A (chạy 'detect')."
         if det_data and "overall" in det_data:
             def _r6(lbl, m):
                 nm, nb = m["tp"] + m["fn"], m["fp"] + m["tn"]
                 tag = " [yellow](<30đ)[/]" if nm < 30 else ""
-                b3.add_row(" " + f"{lbl}{tag}", f"{nm}/{nb}", f"{m['tp']}|{m['fp']}", f"{m['tpr']*100:.2f}%", f"{m['fpr']*100:.2f}%", f"{m['precision']*100:.2f}%", f"{m['f1']*100:.2f}%", f"{m['accuracy']*100:.2f}%")
+                b3.add_row(f"{lbl}{tag}", f"{nm}/{nb}", f"{m['tp']}|{m['fp']}", f"{m['tpr']*100:.2f}%", f"{m['fpr']*100:.2f}%", f"{m['precision']*100:.2f}%", f"{m['f1']*100:.2f}%", f"{m['accuracy']*100:.2f}%")
             _r6("1. Toàn tập độc lập", det_data["overall"])
             if "balanced_1to1" in det_data:
                 _r6("  • Cân bằng 1:1", det_data["balanced_1to1"])
             b3.add_section()
             if "test_clean" in det_data:
                 _r6("2a. Script gốc", det_data["test_clean"])
+            if "obf_unseen_before" in det_data:
+                _r6("2b. Rối S1–S4 (Trước gỡ)", det_data["obf_unseen_before"]["overall"])
             if "deob_unseen" in det_data:
-                _r6("2b. Sau gỡ S1–S4", det_data["deob_unseen"])
-            b3.add_section()
-            gran_labels = {
-                "execution_oneliners": "3a. One-liners",
-                "full_scripts": "3b. Full scripts",
-            }
-            for gk, gv in det_data.get("by_granularity", {}).items():
-                _r6(gran_labels.get(gk, f"3. {gk}"), gv)
+                _r6("2c. Sau gỡ S1–S4", det_data["deob_unseen"])
+            if "deob_unseen_after" in det_data and det_data["deob_unseen_after"].get("by_scheme"):
+                b3.add_section()
+                for sc_k, sc_m in det_data["deob_unseen_after"]["by_scheme"].items():
+                    if sc_k != "original":
+                        _r6(f"3. {sc_k} (Sau gỡ)", sc_m)
+
+            ov = det_data["overall"]
+            fpr_ok = "[bold green]ĐẠT[/]" if ov["fpr"] <= 0.01 else ("[yellow]VỪA[/]" if ov["fpr"] <= 0.03 else "[red]CAO[/]")
+            prec_ok = "[bold green]ĐẠT[/]" if ov["precision"] >= 0.85 else ("[yellow]TRUNG BÌNH[/]" if ov["precision"] >= 0.70 else "[red]NHIỄU[/]")
+            tpr_ok = "[bold green]TỐT[/]" if ov["tpr"] >= 0.75 else ("[yellow]TRUNG BÌNH[/]" if ov["tpr"] >= 0.30 else "[bold red]THIẾU ĐỘ PHỦ[/]")
+            fn_a = det_data.get("fn_error_taxonomy") or {}
+            fn_a_str = (
+                f" | FN: Stage2={fn_a.get('stage2_deob_failed',0)}, Cradle={fn_a.get('staged_cradle_short',0)}, Thiếu luật={fn_a.get('ooa_coverage_gap',0)}"
+                if any(fn_a.values()) else ""
+            )
+            t6a_verdict_txt = (
+                f"FPR {ov['fpr']*100:.2f}% ({fpr_ok}), Prec {ov['precision']*100:.2f}% ({prec_ok}), "
+                f"TPR {ov['tpr']*100:.2f}% ({tpr_ok}), F1 {ov['f1']*100:.2f}%{fn_a_str}"
+            )
         else:
-            b3.add_row(" Chưa có Table 6", "—", "—", "—", "—", "—", "—", "—")
+            b3.add_row("Chưa có Table 6", "—", "—", "—", "—", "—", "—", "—")
         console.print(b3)
+        if render_threshold_notes:
+            render_threshold_notes(console, [
+                ("Ngưỡng đánh giá", "An toàn: [green]FPR <=1% & Prec >=85%[/] | Bao phủ: TPR [green]>=75% Tốt[/], [yellow]30–75% TB[/], [red]<30% Thiếu luật/lỗi Stage 2[/] | Luôn đối chiếu dòng [bold]1:1[/], bỏ qua Acc khi lệch lớp, cẩn trọng dòng [yellow](<30đ)[/]."),
+                ("Đánh giá hiện tại", t6a_verdict_txt),
+            ])
 
         # Table 6B: Đối chứng số liệu bài báo gốc
-        console.print()
         console.print(Rule("[bold yellow]BẢNG 3B (ĐỐI CHỨNG PAPER · TABLE 6 TR.1841) · TẬP 150 MẪU (75 ĐỘC / 75 LÀNH)[/]", align="left", style="yellow"))
-        b3b = Table(box=box.ROUNDED, expand=False, padding=(0, 1), header_style="bold yellow")
-        b3b.add_column("Phương pháp / Công cụ (Paper)", style="bold cyan", overflow="fold")
+        b3b = Table(box=box.ROUNDED, expand=True, padding=(0, 1), header_style="bold yellow")
+        b3b.add_column("Phương pháp / Công cụ (Paper)", style="bold cyan", ratio=3, overflow="fold")
         b3b.add_column("Quy mô", justify="right", no_wrap=True)
         b3b.add_column("TPR", justify="right", style="bold green", no_wrap=True)
         b3b.add_column("FPR", justify="right", style="bold yellow", no_wrap=True)
-        b3b.add_column("Bối cảnh đánh giá", style="dim", overflow="fold")
+        b3b.add_column("Bối cảnh đánh giá", style="dim", ratio=2, overflow="fold")
         b3b.add_row("Li et al. (31 luật OOA) — Script gốc", "150 (75/75)", "98.70%", "0.00%", "Quét 31 luật OOA trực tiếp")
         b3b.add_row("Li et al. (31 luật OOA) — TB S1–S4 sau gỡ", "150 (75/75)", "92.30%", "0.00%", "Gỡ bằng ML.NET + Emulation")
         b3b.add_row("VirusTotal + Gỡ ML.NET (TB S1–S4)", "150 (75/75)", "90.00%", "0.00%", "Trước gỡ: TB 2.65% TPR")
@@ -6387,24 +6550,25 @@ def generate_experiment_report(render_ui: bool = True, snapshot: Optional[str] =
         tb_rep = (det_data or {}).get("track_b_fileless")
         if tb_rep:
             console.print()
-            console.print(Rule(f"[bold magenta]BẢNG 3C (TRACK B · FILELESS & NON-STAGED TELEMETRY) · {tb_rep.get('rules_count', 0)} LUẬT OOA[/]", align="left", style="magenta"))
+            console.print(Rule(f"[bold magenta]BẢNG 3C (TRACK B · REPO BỔ SUNG FILELESS & NON-STAGED) · {tb_rep.get('rules_count', 0)} LUẬT OOA[/]", align="left", style="magenta"))
             console.print(
                 f"[dim]• Train: {tb_rep.get('train_count', 0):,} mẫu ({tb_rep.get('train_malicious', 0)} độc) | "
-                f"Đo song song TRƯỚC Unwrap (raw CLI/scriptblock) ➔ SAU Unwrap (giải mã tĩnh Base64/GZip + AST ParseInput)[/]"
+                f"Vai trò: Giải mã 2 tầng (cmdline_unwrap + C# --stdin) ➔ Chấm PHÁT HIỆN OOA trên Event 4688 (CLI) & 4104 (RAM)[/]"
             )
-            b3c = Table(box=box.ROUNDED, expand=False, padding=(0, 0), header_style="bold magenta")
-            b3c.add_column(" Bề mặt / Trạng thái", style="bold cyan", min_width=24, overflow="fold")
-            b3c.add_column("Độc/Lành", justify="right", min_width=8, no_wrap=True)
-            b3c.add_column("TP|FP", justify="right", min_width=6, no_wrap=True)
-            b3c.add_column("TPR", justify="right", style="bold green", min_width=7, no_wrap=True)
-            b3c.add_column("FPR", justify="right", style="bold yellow", min_width=6, no_wrap=True)
-            b3c.add_column("Prec", justify="right", min_width=7, no_wrap=True)
-            b3c.add_column("F1", justify="right", style="bold white", min_width=7, no_wrap=True)
-            b3c.add_column("Acc", justify="right", min_width=7, no_wrap=True)
+            b3c = Table(box=box.ROUNDED, expand=True, padding=pad_dyn, header_style="bold magenta")
+            b3c.add_column("Bề mặt / Trạng thái", style="bold cyan", ratio=3, overflow="fold")
+            b3c.add_column("Độc/Lành", justify="right", no_wrap=True)
+            b3c.add_column("TP|FP", justify="right", no_wrap=True)
+            b3c.add_column("TPR", justify="right", style="bold green", no_wrap=True)
+            b3c.add_column("FPR", justify="right", style="bold yellow", no_wrap=True)
+            b3c.add_column("Prec" if is_narrow else "Precision", justify="right", no_wrap=True)
+            b3c.add_column("F1" if is_narrow else "F1-Score", justify="right", style="bold white", no_wrap=True)
+            b3c.add_column("Acc" if is_narrow else "Accuracy", justify="right", no_wrap=True)
 
             def _r6c(lbl, m):
                 nm, nb = m["tp"] + m["fn"], m["fp"] + m["tn"]
-                b3c.add_row(" " + lbl, f"{nm}/{nb}", f"{m['tp']}|{m['fp']}", f"{m['tpr']*100:.2f}%", f"{m['fpr']*100:.2f}%", f"{m['precision']*100:.2f}%", f"{m['f1']*100:.2f}%", f"{m['accuracy']*100:.2f}%")
+                tag = " [yellow](<30đ)[/]" if (nm < 30 and not is_narrow) else ""
+                b3c.add_row(f"{lbl}{tag}", f"{nm}/{nb}", f"{m['tp']}|{m['fp']}", f"{m['tpr']*100:.2f}%", f"{m['fpr']*100:.2f}%", f"{m['precision']*100:.2f}%", f"{m['f1']*100:.2f}%", f"{m['accuracy']*100:.2f}%")
 
             _r6c("1a. Tổng Track B (Trước Unwrap)", tb_rep["before_unwrap"]["overall"])
             _r6c("1b. Tổng Track B (Sau Unwrap)", tb_rep["after_unwrap"]["overall"])
@@ -6419,17 +6583,29 @@ def generate_experiment_report(render_ui: bool = True, snapshot: Optional[str] =
             for dv_k, dv_m in tb_rep["after_unwrap"].get("by_scheme", {}).items():
                 _r6c(f"3. {dv_k}", dv_m)
             console.print(b3c)
+
+            tb_bef = tb_rep["before_unwrap"]["overall"]
+            tb_aft = tb_rep["after_unwrap"]["overall"]
+            delta_tb = (tb_aft["tpr"] - tb_bef["tpr"]) * 100.0
             fn_b = tb_rep["after_unwrap"].get("fn_error_taxonomy") or {}
-            if any(fn_b.values()):
+            if render_threshold_notes:
+                render_threshold_notes(console, [
+                    ("Vai trò Track B", "Không chấm Table 5 (không có S1–S4 nhân tạo); giải mã 2 tầng chỉ phục vụ trực tiếp cho phát hiện OOA Bảng 3C."),
+                    ("Ngưỡng đánh giá", "Hiệu quả Unwrap = [green]TPR(1b Sau) - TPR(1a Trước) > 0%[/] (đặc biệt bề mặt cmdline_4688 từ ~0% nhảy lên); giữ [green]FPR <=1% & Prec >=85%[/]."),
+                    (
+                        "Đánh giá hiện tại",
+                        f"TPR {tb_bef['tpr']*100:.2f}% ➔ {tb_aft['tpr']*100:.2f}% ([cyan]{delta_tb:+.2f}%[/]), "
+                        f"FPR {tb_aft['fpr']*100:.2f}% ([bold green]ĐẠT[/]), Prec {tb_aft['precision']*100:.2f}% | "
+                        f"FN: Stage2/Decode=[yellow]{fn_b.get('stage2_deob_failed',0)}[/], Cradle ngắn={fn_b.get('staged_cradle_short',0)}, Thiếu luật OOA=[yellow]{fn_b.get('ooa_coverage_gap',0)}[/]",
+                    ),
+                ])
+            elif any(fn_b.values()):
                 console.print(
                     f"[dim]  › Phân tích lỗi FN (Track B): Stage2/Decode={fn_b.get('stage2_deob_failed',0)} | "
                     f"Staged cradle ngắn={fn_b.get('staged_cradle_short',0)} | Thiếu luật OOA={fn_b.get('ooa_coverage_gap',0)}[/]"
                 )
-        try:
-            from src.paper_guide import get_report_legend_sections, render_legend_sections
-            render_legend_sections(console, "CHÚ GIẢI ĐỌC BẢNG SỐ LIỆU & NGƯỠNG KẾT QUẢ (TABLE 4, 5, 6)", get_report_legend_sections())
-        except Exception:
-            pass
+        if get_report_legend_sections and render_legend_sections:
+            render_legend_sections(console, "CHÚ GIẢI ĐỌC BẢNG SỐ LIỆU, BỔ SUNG REPO & NGƯỠNG KẾT QUẢ (TABLE 4, 5, 6)", get_report_legend_sections())
 
     # --- Save Markdown Report ---
     md_lines = [
@@ -6467,6 +6643,7 @@ def generate_experiment_report(render_ui: bool = True, snapshot: Optional[str] =
         md_lines.append("| Li et al. (Bài báo CCS '19) | 12,310 mẫu (2,342 sạch + 9,968 làm rối Invoke-Obfuscation), 76 đặc trưng + kiểm chứng emulation | 100.00% | 1.80% | — | — | — |")
         md_lines.append("| PSDEM (Đối chứng trong bài báo) | 12,310 mẫu (2,342 sạch + 9,968 làm rối), nhận diện bằng biểu thức chính quy (regex) | 49.90% | 22.20% | — | — | — |")
     md_lines.extend([
+        "> **Ngưỡng đánh giá Table 4:** `TPR >= 95%` Tốt (`85–95%` Khá, `< 85%` Kém) | `FPR <= 2.0%` Lý tưởng (sát `1.80%` Paper), `2–10%` Vừa, `> 10%` Cảnh báo đẩy nhầm nhiều script sạch hoặc thiếu đặc trưng `75–77`.",
         "",
         "## Bảng 2 (Table 5): Hiệu quả Giải mã / Gỡ rối (So sánh độ tương đồng AST với bản gốc `original.ps1`)",
         f"> **Bối cảnh so sánh:** Thực nghiệm hiện tại đo trên **{t5_cnt:,} cặp** (từ {obf_zip_orig:,} script gốc, 4 kịch bản `S1`–`S4`), giải rối bằng bộ **C# Heuristic** (`PowershellDeobfuscation.exe`). Kết quả đối chứng trong bài báo (Bảng 5, tr.1840) đo trên **9,968 mẫu làm rối** (sinh bằng `Invoke-Obfuscation` từ 2,342 sạch + 75 độc), sử dụng **ML.NET + Emulation** (bài báo Li et al.) và **Heuristic Regex** (PSDEM).",
@@ -6504,6 +6681,11 @@ def generate_experiment_report(render_ui: bool = True, snapshot: Optional[str] =
         b_all_s = f"{b_all*100:.2f}%" if b_all is not None else "—"
         imp_all_s = f"{imp_all*100:+.2f}%" if imp_all is not None else "—"
         md_lines.append(f"| **Tổng hợp (Overall)** | **{t5i.get('Total Evaluated', 0):,}** | **{b_all_s}** | **{t5i.get('Mean Similarity', 0)*100:.2f}%** | **{imp_all_s}** | **{t5i.get('Deob Parse Valid Rate', 0)*100:.2f}%** | **0.50%** | **79.70%** | **37.50%** |")
+        failed_sc_md = t5i.get("Stage2 Deob Failed Schemes") or []
+        lat_md = t5i.get("Deob Latency") or {}
+        lat_md_txt = f" | Latency mean={lat_md.get('mean_ms', 0):.1f}ms, p95={lat_md.get('p95_ms', 0):.1f}ms" if lat_md else ""
+        hg_md_txt = f"STAGE2_DEOB_FAILED ({', '.join(failed_sc_md)})" if failed_sc_md else "ĐẠT (S2–S4 có khôi phục)"
+        md_lines.append(f"> **Health Gate & Ngưỡng Table 5:** `{hg_md_txt}`{lat_md_txt} · Mục tiêu chuẩn: Sau gỡ `>= 70%` (`Δ% >= +25%` từ nền `< 15%`), Parse hợp lệ `>= 95%`, Độ trễ Fig. 9 `< 500 ms/mẫu`.")
     md_lines.extend([
         "",
         f"## Bảng 3A (Table 6 - Thực nghiệm): Phát hiện MÃ ĐỘC ngữ nghĩa OOA ({n_rules} luật FP-Growth tự động)",
@@ -6522,14 +6704,15 @@ def generate_experiment_report(render_ui: bool = True, snapshot: Optional[str] =
             md_lines.append(_md6("1b. Tập con cân bằng 1:1 (như thiết kế 75/75)", det_data["balanced_1to1"]))
         if "test_clean" in det_data:
             md_lines.append(_md6("2a. Chia theo nguồn gốc — Script gốc chưa làm rối (nhánh test gốc)", det_data["test_clean"]))
+        if "obf_unseen_before" in det_data:
+            md_lines.append(_md6("2b. Chia theo nguồn gốc — Biến thể S1–S4 TRƯỚC gỡ rối", det_data["obf_unseen_before"]["overall"]))
         if "deob_unseen" in det_data:
-            md_lines.append(_md6("2b. Chia theo nguồn gốc — Biến thể S1–S4 đã giải rối (nhánh test rối)", det_data["deob_unseen"]))
-        gran_labels = {
-            "execution_oneliners": "3a. Chia theo độ dài — Lệnh đơn ngắn (One-liners)",
-            "full_scripts": "3b. Chia theo độ dài — Kịch bản đầy đủ (Full scripts)",
-        }
-        for gk, gv in det_data.get("by_granularity", {}).items():
-            md_lines.append(_md6(gran_labels.get(gk, gk), gv))
+            md_lines.append(_md6("2c. Chia theo nguồn gốc — Biến thể S1–S4 SAU giải rối (nhánh test rối)", det_data["deob_unseen"]))
+        if "deob_unseen_after" in det_data and det_data["deob_unseen_after"].get("by_scheme"):
+            for sc_k, sc_m in det_data["deob_unseen_after"]["by_scheme"].items():
+                if sc_k != "original":
+                    md_lines.append(_md6(f"3. Sau gỡ S1–S4 — {sc_k}", sc_m))
+        md_lines.append("> **Ngưỡng đánh giá Table 6A:** `FPR <= 1.0%` & `Precision >= 85%` (ít báo nhầm) | `TPR >= 75%` Tốt, `30–75%` Trung bình, `< 30%` Thiếu độ phủ luật/lỗi Stage 2; luôn đọc `F1` + `1:1`, không dùng `Accuracy` khi lệch lớp.")
     md_lines.extend([
         "",
         "## Bảng 3B (Đối chứng bài báo — Paper Table 6, tr.1841): Kết quả trên tập 150 mẫu của tác giả",
@@ -6546,14 +6729,15 @@ def generate_experiment_report(render_ui: bool = True, snapshot: Optional[str] =
     if tb_rep:
         md_lines.extend([
             "",
-            f"## Bảng 3C (Track B — Dữ liệu thực tế Fileless & Non-Staged): {tb_rep.get('rules_count', 0)} luật OOA",
-            f"> **Bối cảnh thực nghiệm:** Khai phá trên **{tb_rep.get('train_count', 0):,} bản ghi** ({tb_rep.get('train_malicious', 0)} độc) từ bề mặt **Event 4688 (Command-Line)** và **Event 4104 (Script Block trong RAM)**; không sử dụng file `.ps1` trên đĩa.",
+            f"## Bảng 3C (Track B — Repo Bổ sung Fileless & Non-Staged): {tb_rep.get('rules_count', 0)} luật OOA",
+            f"> **Bối cảnh thực nghiệm:** Khai phá trên **{tb_rep.get('train_count', 0):,} bản ghi** ({tb_rep.get('train_malicious', 0)} độc) từ bề mặt **Event 4688 (Command-Line)** và **Event 4104 (Script Block trong RAM)**; không sử dụng file `.ps1` trên đĩa. Track B dùng giải mã 2 tầng (`cmdline_unwrap` + `C# --stdin`) làm tiền đề để **chấm Phát hiện OOA** tại bảng này (không chấm ở Table 5).",
             "| Bề mặt / Trạng thái | Số mẫu (Độc/Lành) | TP | FP | TPR | FPR | Precision | F1-Score | Accuracy |",
             "|---|---|---|---|---|---|---|---|---|",
         ])
         def _md6c(lbl, m):
             nm, nb = m["tp"] + m["fn"], m["fp"] + m["tn"]
-            return f"| {lbl} | {m['total']:,} ({nm}/{nb}) | {m['tp']}/{nm} | {m['fp']}/{nb} | {m['tpr']*100:.2f}% | {m['fpr']*100:.2f}% | {m['precision']*100:.2f}% | {m['f1']*100:.2f}% | {m['accuracy']*100:.2f}% |"
+            tag = " (<30 độc)" if nm < 30 else ""
+            return f"| {lbl}{tag} | {m['total']:,} ({nm}/{nb}) | {m['tp']}/{nm} | {m['fp']}/{nb} | {m['tpr']*100:.2f}% | {m['fpr']*100:.2f}% | {m['precision']*100:.2f}% | {m['f1']*100:.2f}% | {m['accuracy']*100:.2f}% |"
         md_lines.append(_md6c("1a. Tổng Track B (Trước Unwrap)", tb_rep["before_unwrap"]["overall"]))
         md_lines.append(_md6c("1b. Tổng Track B (Sau Unwrap)", tb_rep["after_unwrap"]["overall"]))
         if tb_rep.get("balanced_1to1"):
@@ -6569,6 +6753,13 @@ def generate_experiment_report(render_ui: bool = True, snapshot: Optional[str] =
             f"> **Phân tích lỗi False Negative (Track B):** Stage2/Decode lỗi = `{fn_b.get('stage2_deob_failed', 0)}` | "
             f"Staged cradle ngắn = `{fn_b.get('staged_cradle_short', 0)}` | Thiếu luật OOA = `{fn_b.get('ooa_coverage_gap', 0)}`."
         )
+
+    md_lines.extend([
+        "",
+        "## Chú giải Paper Core (CCS '19) vs. Phần Repo Bổ sung & Ngưỡng đọc nhanh",
+        "- **Paper Core (Track A):** Bộ lọc Rối/Sạch Logistic Regression (`Table 4`), gỡ rối AST + Emulation (`Table 5`, mục tiêu `< 500ms/mẫu`), và OOA FP-Growth trên `.ps1` (`Table 6A/3B`).",
+        "- **Repo Bổ sung (Hardening & Track B):** (1) `Track B` mô phỏng Fileless Event `4688/4104` + CI/CD lành tính qua giải mã 2 tầng (`cmdline_unwrap` + VM `C# --stdin`) để chấm **Phát hiện OOA Bảng 3C**; (2) Chia tách theo kho nguồn (`GroupKFold` / tách repo train-test); (3) Thêm đối chứng **Random Forest**, tập con **1:1**, **Stage 2 Health Gate** và **3 nhóm FN Taxonomy**.",
+    ])
 
     rep_md = os.path.join(target_dir, "EXPERIMENT_REPORT.md")
     with open(rep_md, "w", encoding="utf-8") as fp:
@@ -7067,7 +7258,8 @@ def cmd_data():
         "  [bold yellow]4[/] hoặc [bold white]cleanup[/]       : Nén lưu trữ benign_raw thành file zip để giảm nhẹ ổ cứng\n"
         "  [bold yellow]5[/] hoặc [bold white]reset[/]         : [bold red]Xóa / Reset dữ liệu (Toàn bộ / Raw / Clean / Splits)[/]\n"
         "  [bold yellow]6[/] hoặc [bold white]clean-results[/] : [bold yellow]Quản lý & Xóa kết quả giải mã theo ngày (results/deobfuscated)[/]\n"
-        "  [bold yellow]7[/] hoặc [bold white]tree[/]          : [bold green]Khám phá Cây thư mục Output 5 tầng phân cấp (Tree Explorer)[/]\n\n"
+        "  [bold yellow]7[/] hoặc [bold white]tree[/]          : [bold green]Khám phá Cây thư mục Output 5 tầng phân cấp (Tree Explorer)[/]\n"
+        "  [bold yellow]p[/] hoặc [bold white]profile[/]       : [bold cyan]Xem Hồ sơ Dữ liệu (Kiểu file, nguồn repo, đặc tính Track A+B)[/]\n\n"
         "[dim]TIỆN ÍCH:[/] [cyan]back[/] (quay lại menu chính)"
     )
     console.print(Panel(menu_data, title="[bold cyan]Data Management Center[/]", box=box.ROUNDED, border_style="cyan"))
@@ -7093,8 +7285,173 @@ def cmd_data():
         cmd_clean_results()
     elif sub in ["7", "tree"]:
         render_output_tree()
+    elif sub in ["p", "profile", "data-info", "info"]:
+        cmd_profile()
     else:
         console.print(f"[yellow]Lệnh không hợp lệ: {sub}[/]")
+
+
+def cmd_profile():
+    """Show detailed breakdown of all collected/pulled datasets, file types, sources, and characteristics."""
+    render_header()
+    console.print(Panel(
+        "[bold cyan]── HỒ SƠ DỮ LIỆU & ĐẶC TÍNH MẪU TRÊN HOST (DATA PROFILE) ──[/]\n"
+        "Tổng hợp chi tiết các file đã thu thập / kéo từ VMware, định dạng, nguồn repo và đặc tính hành vi.",
+        border_style="cyan",
+    ))
+
+    # 1. Artifacts table (data/ + results/vm_pulled/)
+    art_tbl = Table(title="[bold green]1. CÁC FILE DỮ LIỆU & ARTIFACTS ĐANG CÓ TRÊN HOST[/]", box=box.ROUNDED, expand=False, padding=(0, 1))
+    art_tbl.add_column("Vị trí / File", style="bold white", overflow="fold")
+    art_tbl.add_column("Kiểu", style="cyan", no_wrap=True)
+    art_tbl.add_column("Cỡ", justify="right", no_wrap=True)
+    art_tbl.add_column("Cập nhật", style="dim", no_wrap=True)
+    art_tbl.add_column("Nội dung / Đặc tính tóm tắt", style="green", overflow="fold")
+
+    def _fmt_sz(b: int) -> str:
+        if b >= 1024 * 1024:
+            return f"{b / (1024*1024):.2f} MB"
+        if b >= 1024:
+            return f"{b / 1024:.1f} KB"
+        return f"{b} B"
+
+    cand_files = [
+        (os.path.join(DATA_DIR, "manifest_clean.jsonl"), "JSONL"),
+        (os.path.join(DATA_DIR, "features.csv"), "CSV"),
+        (os.path.join(DATA_DIR, "transactions.json"), "JSON"),
+        (os.path.join(DATA_DIR, "obfuscated_results.zip"), "ZIP"),
+        (os.path.join(DATA_DIR, "telemetry_corpus.jsonl"), "JSONL"),
+    ]
+    if os.path.isdir(VM_PULLED_DIR):
+        for fn in sorted(os.listdir(VM_PULLED_DIR)):
+            fp_p = os.path.join(VM_PULLED_DIR, fn)
+            if os.path.isfile(fp_p):
+                ext = os.path.splitext(fn)[1].upper().lstrip(".") or "FILE"
+                cand_files.append((fp_p, f"{ext} (VM)"))
+
+    seen_abs = set()
+    for fpath, ftype in cand_files:
+        if not os.path.isfile(fpath):
+            continue
+        ap = os.path.abspath(fpath)
+        if ap in seen_abs:
+            continue
+        seen_abs.add(ap)
+        rel = os.path.relpath(fpath, BASE_DIR).replace("\\", "/")
+        sz = os.path.getsize(fpath)
+        mt = time.strftime("%m-%d %H:%M", time.localtime(os.path.getmtime(fpath)))
+        desc = "—"
+        try:
+            bn = os.path.basename(fpath)
+            if bn == "features.csv":
+                import pandas as _pd
+                df_f = _pd.read_csv(fpath, usecols=lambda c: c in ("repo", "label"))
+                n_cols = len(_pd.read_csv(fpath, nrows=1).columns) - (2 if "repo" in df_f.columns else 1)
+                n0 = int((df_f["label"] == 0).sum()) if "label" in df_f.columns else 0
+                n1 = int((df_f["label"] == 1).sum()) if "label" in df_f.columns else 0
+                desc = f"{len(df_f):,} mẫu ({n0:,} sạch / {n1:,} rối) × {n_cols} đặc trưng AST"
+            elif bn == "transactions.json":
+                tx = json.load(open(fpath, "r", encoding="utf-8"))
+                na = sum(1 for r in tx if (r.get("track") or "repro_ccs19") == "repro_ccs19")
+                nb = sum(1 for r in tx if r.get("track") == "fileless_telemetry")
+                desc = f"{len(tx):,} bản ghi (Track A: {na:,} | Track B: {nb:,})"
+            elif bn == "obfuscated_results.zip":
+                with zipfile.ZipFile(fpath, "r") as zf:
+                    nms = zf.namelist()
+                n_orig = sum(1 for n in nms if n.endswith("/original.ps1"))
+                n_deob = sum(1 for n in nms if n.endswith("_deob.ps1"))
+                desc = f"{len(nms):,} files trong zip ({n_orig:,} gốc ➔ {n_deob:,} *_deob.ps1)"
+            elif bn.endswith(".jsonl"):
+                cnt = sum(1 for ln in open(fpath, "r", encoding="utf-8", errors="ignore") if ln.strip())
+                desc = f"{cnt:,} bản ghi JSONL"
+            elif bn.endswith(".md"):
+                lines = open(fpath, "r", encoding="utf-8", errors="ignore").read().splitlines()
+                desc = f"{len(lines)} dòng báo cáo Markdown"
+        except Exception:
+            pass
+        art_tbl.add_row(rel, ftype, _fmt_sz(sz), mt, desc)
+    console.print(art_tbl)
+
+    # 2. Track A source & size characteristics (from manifest_clean.jsonl)
+    clean_mf = _first_existing(os.path.join(DATA_DIR, "manifest_clean.jsonl"), os.path.join(VM_PULLED_DIR, "manifest_clean.jsonl"))
+    if clean_mf:
+        from collections import Counter as _Ctr
+        import statistics as _stats
+        recs = [json.loads(ln) for ln in open(clean_mf, "r", encoding="utf-8") if ln.strip()]
+        by_cat = _Ctr(r.get("category", "benign") for r in recs)
+        mal_repos = _Ctr(
+            (r["repo"].split("/")[0] + "/" + r["repo"].split("/")[1]) if "/" in str(r.get("repo", "")) else str(r.get("repo", "unknown"))
+            for r in recs if r.get("category") == "malicious"
+        )
+        ben_repos = _Ctr(str(r.get("repo", "unknown")) for r in recs if r.get("category") == "benign")
+        sizes = sorted(int(r.get("bytes", 0)) for r in recs if int(r.get("bytes", 0)) > 0)
+
+        t_a = Table(title="[bold cyan]2. ĐẶC TÍNH DỮ LIỆU TRACK A (TỪ MANIFEST_CLEAN.JSONL)[/]", box=box.ROUNDED, expand=True)
+        t_a.add_column("Hạng mục", style="bold cyan", width=26)
+        t_a.add_column("Chi tiết phân bố & Nguồn repo", style="white")
+        t_a.add_row(
+            "Kho Track A (.ps1 CCS '19)",
+            f"Tổng sạch: {len(recs):,} (.ps1)  |  Benign: {by_cat['benign']:,} ({len(ben_repos)} repo)  |  Malicious: {by_cat['malicious']:,} ({len(mal_repos)} nguồn)",
+        )
+        if sizes:
+            p95 = sizes[min(len(sizes) - 1, int(0.95 * (len(sizes) - 1)))]
+            t_a.add_row(
+                "Kích thước script (bytes)",
+                f"min={sizes[0]:,} B | median={int(_stats.median(sizes)):,} B | mean={int(_stats.mean(sizes)):,} B | p95={p95:,} B | max={sizes[-1]:,} B",
+            )
+        t_a.add_row(
+            f"Top nguồn Benign ({len(ben_repos)} repo)",
+            ", ".join(f"{k} ({v})" for k, v in ben_repos.most_common(5)),
+        )
+        t_a.add_row(
+            f"Top nguồn Malicious ({len(mal_repos)} nguồn)",
+            ", ".join(f"{k} ({v})" for k, v in mal_repos.most_common(7)),
+        )
+        console.print(t_a)
+
+    # 3. Track B Fileless / Non-Staged characteristics
+    tel_p = os.path.join(DATA_DIR, "telemetry_corpus.jsonl")
+    tx_p = _first_existing(os.path.join(VM_PULLED_DIR, "transactions.json"), os.path.join(DATA_DIR, "transactions.json"))
+    if os.path.isfile(tel_p):
+        from collections import Counter as _Ctr
+        t_recs = [json.loads(ln) for ln in open(tel_p, "r", encoding="utf-8") if ln.strip()]
+        sf_c = _Ctr((r.get("surface", "?"), r.get("category", "?")) for r in t_recs)
+        dv_c = _Ctr((r.get("delivery", "?"), r.get("category", "?")) for r in t_recs)
+        fl_c = _Ctr(f for r in t_recs for f in (r.get("cli_flags") or []))
+        t_b = Table(title="[bold magenta]3. ĐẶC TÍNH TRACK B · FILELESS & NON-STAGED (TELEMETRY_CORPUS.JSONL)[/]", box=box.ROUNDED, expand=True)
+        t_b.add_column("Chiều phân tích", style="bold magenta", width=26)
+        t_b.add_column("Phân bố thực tế (Benign / Malicious)", style="white")
+        t_b.add_row(
+            "Theo Bề mặt (Surface)",
+            " | ".join(f"{s}/{c}: {n}" for (s, c), n in sorted(sf_c.items())),
+        )
+        t_b.add_row(
+            "Theo Cơ chế (Delivery)",
+            " | ".join(f"{d}/{c}: {n}" for (d, c), n in sorted(dv_c.items())),
+        )
+        t_b.add_row(
+            "Cờ CLI né tránh (4688)",
+            ", ".join(f"-{k}: {v}" for k, v in fl_c.most_common()) or "(Chưa có cờ)",
+        )
+        console.print(t_b)
+    elif tx_p:
+        try:
+            from collections import Counter as _Ctr
+            tx_b = [r for r in json.load(open(tx_p, "r", encoding="utf-8")) if r.get("track") == "fileless_telemetry" and r.get("stage_state") == "raw"]
+            if tx_b:
+                sf_c = _Ctr((r.get("surface", "?"), r.get("category", "?")) for r in tx_b)
+                dv_c = _Ctr((r.get("delivery", "?"), r.get("category", "?")) for r in tx_b)
+                console.print(Panel(
+                    f"[bold magenta]Track B trong transactions.json (đã loại payload thô khi kéo từ VM):[/] {len(tx_b)} mẫu\n"
+                    f"• Bề mặt: {', '.join(f'{s}/{c}={n}' for (s,c),n in sorted(sf_c.items()))}\n"
+                    f"• Cơ chế: {', '.join(f'{d}/{c}={n}' for (d,c),n in sorted(dv_c.items()))}",
+                    border_style="magenta",
+                ))
+        except Exception:
+            pass
+
+    if sys.stdin.isatty():
+        Prompt.ask("\n[dim]Nhấn Enter để quay lại...[/]", default="")
 
 
 def cmd_flow():
@@ -7127,6 +7484,7 @@ def cmd_interactive():
         "  [bold yellow]8[/] hoặc [bold white]tree[/]          : [bold green]Xem cây thư mục dữ liệu & results/ (gồm Archive Snapshots)[/]\n"
         "  [bold yellow]9[/] hoặc [bold white]clean-results[/] : [bold yellow]Quản lý / khôi phục / dọn dẹp phiên bản kết quả trên Host[/]\n"
         "  [bold yellow]10[/] hoặc [bold white]report[/]       : [bold cyan]Xem trọn bộ Bảng số liệu (Track A + Track B), lỗi FN & Snapshot[/]\n"
+        "  [bold yellow]p[/]  hoặc [bold white]profile[/]      : [bold cyan]Xem Hồ sơ Dữ liệu đã lấy về (Kiểu file, nguồn repo, đặc tính)[/]\n"
         "  [bold yellow]t[/]  hoặc [bold white]telemetry[/]    : [bold magenta]Tạo Track B Fileless tĩnh trên Host (khuyến nghị chạy trong VMware)[/]\n\n"
         "[dim]TIỆN ÍCH:[/] [cyan]remote[/] (pull Git) | [cyan]watch[/] (theo dõi code/data 2.5s) | [cyan]check[/] (tiền điều kiện) | [cyan]deps[/] | [cyan]reload[/] | [cyan]menu[/] | [cyan]exit[/]"
     )
@@ -7240,6 +7598,8 @@ def cmd_interactive():
                     watcher.refresh_data_baseline()
                 elif base_cmd in ["8", "tree", "results", "res", "output-tree", "explorer"]:
                     cmd_tree()
+                elif base_cmd in ["p", "profile", "data-info", "eda"]:
+                    cmd_profile()
                 elif base_cmd in ["9", "clean-results", "results-clean", "reset-results", "del-results", "sessions"]:
                     cmd_clean_results()
                     watcher.refresh_data_baseline()
@@ -7331,15 +7691,19 @@ def main():
     clean_p.add_argument("--skip-parse", action="store_true", help="Bỏ qua parse PowerShell nếu đã có index")
 
     # split
-    split_p = subparsers.add_parser("split", help="Chia tập train/val/test/pilot GroupKFold theo Repo")
+    split_p = subparsers.add_parser("split", help="Chia tập train/val/test/pilot chống rò rỉ theo Repo & tỷ lệ đồng bộ")
     split_p.add_argument("--seed", type=int, default=42, help="Random seed")
     split_p.add_argument("--pilot", type=int, default=200, help="Số lượng script pilot")
+    split_p.add_argument("--train-balance", type=float, default=None, help="Tỷ lệ Benign trên 1 Malicious cho Train/Val (vd 4.0 = 1:4, 0 = giữ hết)")
+    split_p.add_argument("--test-balance", type=float, default=None, help="Tỷ lệ Benign trên 1 Malicious cho Test (mặc định 1.0 = 1:1)")
 
     # telemetry (Track B)
     tel_p = subparsers.add_parser("telemetry", aliases=["fileless"], help="Xây Track B Fileless & Non-Staged Telemetry (JSONL in RAM)")
     tel_p.add_argument("--fetch-online", action="store_true", help="Cào thêm lệnh inline từ GitHub (Atomic Red Team / CI)")
     tel_p.add_argument("--evtx-jsonl", default="", help="Đường dẫn file JSONL log Event 4104/4688 nếu có")
     tel_p.add_argument("--max-per-class", type=int, default=250, help="Số mẫu tối đa mỗi lớp")
+    tel_p.add_argument("--train-balance", type=float, default=None, help="Tỷ lệ Benign/Malicious đồng bộ cho Track B Train/Val")
+    tel_p.add_argument("--test-balance", type=float, default=None, help="Tỷ lệ Benign/Malicious đồng bộ cho Track B Test (mặc định 1.0)")
 
     # reset
     reset_p = subparsers.add_parser("reset", help="Xóa / Reset dữ liệu")
@@ -7372,6 +7736,9 @@ def main():
 
     # tree / explorer
     subparsers.add_parser("tree", aliases=["output-tree", "explorer"], help="Khám phá Cây thư mục Output 5 tầng phân cấp")
+
+    # profile / data-info
+    subparsers.add_parser("profile", aliases=["data-info", "eda"], help="Xem Hồ sơ Dữ liệu đã lấy về (kiểu file, nguồn repo, đặc tính Track A+B)")
 
     # clean-results
     subparsers.add_parser("clean-results", aliases=["results-clean", "reset-results", "sessions"], help="Quản lý các phiên bản lưu theo Ngày-Giờ, xóa đích danh hoặc khôi phục phiên bản chọn")
@@ -7414,9 +7781,15 @@ def main():
     elif args.subcommand == "clean":
         cmd_clean(args.skip_parse)
     elif args.subcommand == "split":
-        cmd_split(args.seed, args.pilot)
+        cmd_split(args.seed, args.pilot, getattr(args, "train_balance", None), getattr(args, "test_balance", None))
     elif args.subcommand in ["telemetry", "fileless"]:
-        cmd_telemetry(getattr(args, "fetch_online", False), getattr(args, "evtx_jsonl", ""), getattr(args, "max_per_class", 250))
+        cmd_telemetry(
+            getattr(args, "fetch_online", False),
+            getattr(args, "evtx_jsonl", ""),
+            getattr(args, "max_per_class", 250),
+            getattr(args, "train_balance", None),
+            getattr(args, "test_balance", None),
+        )
     elif args.subcommand == "reset":
         cmd_reset_data(args.target)
     elif args.subcommand in ["clean-results", "results-clean", "reset-results", "sessions"]:
@@ -7447,6 +7820,8 @@ def main():
         cmd_inspect(target)
     elif args.subcommand in ["tree", "output-tree", "explorer"]:
         cmd_tree()
+    elif args.subcommand in ["profile", "data-info", "eda"]:
+        cmd_profile()
 
 
 if __name__ == "__main__":

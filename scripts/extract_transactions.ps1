@@ -82,30 +82,30 @@ $records = New-Object 'System.Collections.Generic.List[object]'
 $hasTrackASource = $false
 
 if (-not $TrackBOnly) {
-# 1. Track A: Thu từ data/splits/{train,val,test}/{benign,malicious}/{full_scripts,execution_oneliners}
+# 1. Track A: Thu từ data/splits/{train,val,test}/{benign,malicious} (hỗ trợ cả layout phẳng CCS '19 lẫn thư mục con cũ)
 $splitsDir = Join-Path $DataDir "splits"
 if (Test-Path $splitsDir) {
     $hasTrackASource = $true
     foreach ($sp in @("train", "val", "test")) {
         foreach ($cat in @("benign", "malicious")) {
-            foreach ($gran in @("full_scripts", "execution_oneliners")) {
-                $dirPath = Join-Path $splitsDir "$sp\$cat\$gran"
-                if (Test-Path $dirPath) {
-                    foreach ($f in (Get-ChildItem -Path $dirPath -Filter "*.ps1" -File)) {
-                        $cmds = Get-AstCommandSet $f.FullName
-                        if ($cmds.Count -gt 0) {
-                            $records.Add([ordered]@{
-                                id          = $f.BaseName
-                                track       = "repro_ccs19"
-                                surface     = "disk_script"
-                                scheme      = "original"
-                                stage_state = "clean"
-                                category    = $cat
-                                granularity = $gran
-                                split       = $sp
-                                commands    = $cmds
-                            })
-                        }
+            $catDir = Join-Path $splitsDir "$sp\$cat"
+            if (Test-Path $catDir) {
+                foreach ($f in (Get-ChildItem -Path $catDir -Recurse -Filter "*.ps1" -File)) {
+                    $parentNm = $f.Directory.Name
+                    $gran = if ($parentNm -in @("full_scripts", "execution_oneliners")) { $parentNm } else { "paper_ps1" }
+                    $cmds = Get-AstCommandSet $f.FullName
+                    if ($cmds.Count -gt 0) {
+                        $records.Add([ordered]@{
+                            id          = $f.BaseName
+                            track       = "repro_ccs19"
+                            surface     = "disk_script"
+                            scheme      = "original"
+                            stage_state = "clean"
+                            category    = $cat
+                            granularity = $gran
+                            split       = $sp
+                            commands    = $cmds
+                        })
                     }
                 }
             }
@@ -117,25 +117,23 @@ if (Test-Path $splitsDir) {
 $obfDir = Join-Path $DataDir "obfuscated"
 if (Test-Path $obfDir) {
     foreach ($cat in @("benign", "malicious")) {
-        foreach ($gran in @("full_scripts", "execution_oneliners")) {
-            $dirPath = Join-Path $obfDir "$cat\$gran"
-            if (Test-Path $dirPath) {
-                foreach ($f in (Get-ChildItem -Path $dirPath -Recurse -Filter "S*.ps1" -File)) {
-                    $isDeob = $f.Name -like "*_deob.ps1"
-                    $schemeName = if ($isDeob) { $f.BaseName -replace '_deob$', '' } else { $f.BaseName }
-                    $cmds = Get-AstCommandSet $f.FullName
-                    $records.Add([ordered]@{
-                        id          = $f.Directory.Name + "_" + $schemeName
-                        track       = "repro_ccs19"
-                        surface     = "disk_script"
-                        scheme      = $schemeName
-                        stage_state = if ($isDeob) { "deobfuscated" } else { "obfuscated" }
-                        category    = $cat
-                        granularity = $gran
-                        split       = if ($isDeob) { "deob_test" } else { "obf_test" }
-                        commands    = $cmds
-                    })
-                }
+        $catDir = Join-Path $obfDir $cat
+        if (Test-Path $catDir) {
+            foreach ($f in (Get-ChildItem -Path $catDir -Recurse -Filter "S*.ps1" -File)) {
+                $isDeob = $f.Name -like "*_deob.ps1"
+                $schemeName = if ($isDeob) { $f.BaseName -replace '_deob$', '' } else { $f.BaseName }
+                $cmds = Get-AstCommandSet $f.FullName
+                $records.Add([ordered]@{
+                    id          = $f.Directory.Name + "_" + $schemeName
+                    track       = "repro_ccs19"
+                    surface     = "disk_script"
+                    scheme      = $schemeName
+                    stage_state = if ($isDeob) { "deobfuscated" } else { "obfuscated" }
+                    category    = $cat
+                    granularity = "paper_ps1"
+                    split       = if ($isDeob) { "deob_test" } else { "obf_test" }
+                    commands    = $cmds
+                })
             }
         }
     }

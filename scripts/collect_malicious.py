@@ -22,6 +22,7 @@ from tqdm import tqdm
 
 
 DEFAULT_SOURCES = [
+    # Nguồn chính theo Li et al. (CCS '19) & các kho .ps1 tấn công/malware kinh điển (Track A)
     {"repo": "PowerShellMafia/PowerSploit", "branch": "master", "tag": "framework", "group_by_subdir": True},
     {"repo": "EmpireProject/Empire", "branch": "master", "tag": "framework", "group_by_subdir": True},
     {"repo": "BC-SECURITY/Empire", "branch": "main", "tag": "framework", "group_by_subdir": True},
@@ -32,8 +33,7 @@ DEFAULT_SOURCES = [
     {"repo": "InQuest/malware-samples", "branch": "master", "tag": "real_world"},
     {"repo": "das-lab/mpsd", "branch": "master", "tag": "benchmark_mpsd", "include_prefixes": ["malicious_pure/"], "bucket_size": 25},
     {"repo": "Fa2y/Malicious-PowerShell-Dataset", "branch": "main", "tag": "benchmark_fa2y", "exclude_keywords": ["benign"], "bucket_size": 25},
-    {"repo": "redcanaryco/atomic-red-team", "branch": "master", "tag": "atomic_oneliner", "extract_oneliners": True, "bucket_size": 25},
-    {"repo": "swisskyrepo/PayloadsAllTheThings", "branch": "master", "tag": "payload_oneliner", "extract_oneliners": True, "bucket_size": 25},
+    # Lưu ý: Atomic Red Team YAML & PayloadsAllTheThings one-liners đã tách sang Track B (scripts/collect_telemetry.py).
 ]
 
 ONELINER_RE = re.compile(

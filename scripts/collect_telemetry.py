@@ -156,12 +156,15 @@ def _read_record_text(
             pass
 
     if stem:
-        obf_orig = data_dir / "obfuscated" / cat / gran / stem / "original.ps1"
-        try:
-            if obf_orig.exists():
-                return obf_orig.read_text(encoding="utf-8", errors="ignore").strip(), obf_orig.name
-        except OSError:
-            pass
+        for obf_orig in (
+            data_dir / "obfuscated" / cat / stem / "original.ps1",
+            data_dir / "obfuscated" / cat / gran / stem / "original.ps1",
+        ):
+            try:
+                if obf_orig.exists():
+                    return obf_orig.read_text(encoding="utf-8", errors="ignore").strip(), obf_orig.name
+            except OSError:
+                pass
     return "", ""
 
 
@@ -201,21 +204,35 @@ def _ingest_evtx_jsonl(evtx_path: Path) -> List[Dict]:
     return out
 
 
-def _fetch_online_telemetry(max_benign_repos: int = 15) -> List[Dict]:
-    """Fetch realistic inline PowerShell commands from GitHub CI workflows & Atomic Red Team."""
+TRACK_B_ONLINE_MALICIOUS_SOURCES = [
+    {"repo": "redcanaryco/atomic-red-team", "branch": "master", "tag": "atomic_oneliner"},
+    {"repo": "swisskyrepo/PayloadsAllTheThings", "branch": "master", "tag": "payload_oneliner"},
+]
+
+
+def _split_from_index(idx: int) -> str:
+    """Deterministic 70% train / 15% val / 15% test split assignment."""
+    mod = idx % 20
+    if mod < 14:
+        return "train"
+    if mod < 17:
+        return "val"
+    return "test"
+
+
+def _fetch_online_telemetry(max_benign_repos: int = 20, max_per_source: int = 250) -> List[Dict]:
+    """Fetch balanced inline PowerShell commands from GitHub CI workflows & Atomic Red Team."""
     import requests
-    from scripts.collect_malicious import DEFAULT_SOURCES, extract_atomic_powershell_commands, MD_PS_BLOCK_RE
+    from scripts.collect_malicious import extract_atomic_powershell_commands, MD_PS_BLOCK_RE
 
     headers = {"Accept": "application/vnd.github+json", "User-Agent": "ps-telemetry-collector"}
     token = os.environ.get("GITHUB_TOKEN", "").strip()
     if token:
         headers["Authorization"] = f"Bearer {token}"
 
-    collected: List[Dict] = []
+    collected_mal: List[Dict] = []
     # 1. Malicious / offensive inline commands from Atomic Red Team + PayloadsAllTheThings
-    for src in DEFAULT_SOURCES:
-        if not src.get("extract_oneliners"):
-            continue
+    for src in TRACK_B_ONLINE_MALICIOUS_SOURCES:
         full_name = src["repo"]
         branch = src.get("branch", "master")
         url = f"https://codeload.github.com/{full_name}/zip/refs/heads/{branch}"
@@ -231,6 +248,8 @@ def _fetch_online_telemetry(max_benign_repos: int = 15) -> List[Dict]:
         with zipfile.ZipFile(io.BytesIO(resp.content)) as zf:
             idx = 0
             for info in zf.infolist():
+                if idx >= max_per_source:
+                    break
                 if info.is_dir() or info.file_size > 262144:
                     continue
                 low = info.filename.lower()
@@ -244,17 +263,32 @@ def _fetch_online_telemetry(max_benign_repos: int = 15) -> List[Dict]:
                     c = c.strip()
                     if 25 <= len(c) <= 4096:
                         idx += 1
-                        collected.append({
+                        sp = _split_from_index(idx)
+                        bucket_repo = f"{full_name}#b{(idx - 1) // 25}"
+                        collected_mal.append({
                             "id": f"online_mal_{full_name.replace('/', '_')}_{idx:04d}",
                             "category": "malicious",
                             "surface": "cmdline_4688" if "powershell" in c.lower() else "scriptblock_4104",
-                            "split": "train" if (idx % 10) < 7 else ("val" if (idx % 10) == 7 else "test"),
-                            "repo": f"{full_name}#b{(idx - 1) // 25}",
+                            "split": sp,
+                            "repo": bucket_repo,
                             "raw_text": c,
                             "source_origin": full_name,
                         })
+                        if idx % 3 == 0 and len(c) <= 3000:
+                            collected_mal.append({
+                                "id": f"online_mal_{full_name.replace('/', '_')}_{idx:04d}_enc",
+                                "category": "malicious",
+                                "surface": "cmdline_4688",
+                                "split": sp,
+                                "repo": bucket_repo,
+                                "raw_text": _make_encoded_cmdline(c, stealth_flags=(idx % 2 == 0)),
+                                "source_origin": full_name,
+                            })
+                        if idx >= max_per_source:
+                            break
 
-    # 2. Benign CI/CD inline PowerShell from GitHub Actions & Dockerfiles
+    # 2. Benign CI/CD inline PowerShell from GitHub Actions workflows (repo-grouped)
+    collected_ben: List[Dict] = []
     try:
         s_resp = requests.get(
             "https://api.github.com/search/repositories",
@@ -270,6 +304,7 @@ def _fetch_online_telemetry(max_benign_repos: int = 15) -> List[Dict]:
     for r_idx, repo in enumerate(repos):
         fn = repo["full_name"]
         br = repo.get("default_branch", "main")
+        sp = _split_from_index(r_idx)
         try:
             zr = requests.get(f"https://codeload.github.com/{fn}/zip/refs/heads/{br}", headers=headers, timeout=45)
             if zr.status_code != 200:
@@ -302,18 +337,101 @@ def _fetch_online_telemetry(max_benign_repos: int = 15) -> List[Dict]:
                             cmd_txt = "\n".join(blk).strip()
                             if 25 <= len(cmd_txt) <= 3000:
                                 b_idx += 1
-                                collected.append({
+                                collected_ben.append({
                                     "id": f"online_ben_ci_{r_idx:03d}_{b_idx:04d}",
                                     "category": "benign",
                                     "surface": "scriptblock_4104",
-                                    "split": "train" if (r_idx % 10) < 7 else ("val" if (r_idx % 10) == 7 else "test"),
+                                    "split": sp,
                                     "repo": fn,
                                     "raw_text": cmd_txt,
                                     "source_origin": f"{fn}/.github/workflows",
                                 })
+                                if b_idx % 3 == 0:
+                                    collected_ben.append({
+                                        "id": f"online_ben_ci_{r_idx:03d}_{b_idx:04d}_enc",
+                                        "category": "benign",
+                                        "surface": "cmdline_4688",
+                                        "split": sp,
+                                        "repo": fn,
+                                        "raw_text": _make_encoded_cmdline(cmd_txt, stealth_flags=False),
+                                        "source_origin": f"{fn}/.github/workflows",
+                                    })
                             continue
                         i += 1
-    return collected
+
+    # Balance online malicious and benign counts per split if both were fetched
+    if collected_mal and collected_ben:
+        balanced: List[Dict] = []
+        for sp_name in ("train", "val", "test"):
+            m_sp = [x for x in collected_mal if x["split"] == sp_name]
+            b_sp = [x for x in collected_ben if x["split"] == sp_name]
+            cap_sp = min(max(len(m_sp), len(b_sp)), int(min(len(m_sp), len(b_sp)) * 1.5) if (m_sp and b_sp) else max(len(m_sp), len(b_sp)))
+            balanced.extend(m_sp[:cap_sp] if len(m_sp) > cap_sp else m_sp)
+            balanced.extend(b_sp[:cap_sp] if len(b_sp) > cap_sp else b_sp)
+        return balanced
+    return collected_mal + collected_ben
+
+
+def _resolve_synced_ratios(
+    data_dir: Path,
+    train_balance: Optional[float],
+    test_balance: Optional[float],
+) -> tuple[float, float]:
+    """Resolve synced Track B benign:malicious ratios from args or data/split_ratios.json."""
+    sr_path = data_dir / "split_ratios.json"
+    sr: Dict = {}
+    if sr_path.exists():
+        try:
+            sr = json.loads(sr_path.read_text(encoding="utf-8"))
+        except Exception:
+            sr = {}
+    tb_tr = train_balance if train_balance is not None else float(sr.get("track_b_train_balance", 1.5))
+    tb_te = test_balance if test_balance is not None else float(sr.get("track_b_test_balance", 1.0))
+    return tb_tr, tb_te
+
+
+def _balance_telemetry_records(
+    records: List[Dict],
+    train_val_ratio: float,
+    test_ratio: float,
+    seed: int = 42,
+) -> List[Dict]:
+    """Sync Track B benign:malicious balance per split while keeping surface diversity."""
+    rng = random.Random(seed)
+    out: List[Dict] = []
+    for sp in ("train", "val", "test"):
+        sp_recs = [r for r in records if r.get("split") == sp]
+        if not sp_recs:
+            continue
+        mal = [r for r in sp_recs if r.get("category") == "malicious"]
+        ben = [r for r in sp_recs if r.get("category") != "malicious"]
+        ratio = train_val_ratio if sp in ("train", "val") else test_ratio
+        if ratio > 0 and mal and ben:
+            max_ben = max(1, int(round(len(mal) * ratio)))
+            if len(ben) > max_ben:
+                # Keep surface balance + curated/online seeds first
+                rng.shuffle(ben)
+                ben.sort(key=lambda r: (0 if r.get("source_origin") == "curated_benign_cli" else 1, r.get("surface", "")))
+                c4688 = [r for r in ben if r.get("surface") == "cmdline_4688"]
+                c4104 = [r for r in ben if r.get("surface") != "cmdline_4688"]
+                keep_4688 = min(len(c4688), max(1, max_ben // 2))
+                keep_4104 = min(len(c4104), max_ben - keep_4688)
+                picked_ben = c4688[:keep_4688] + c4104[:keep_4104]
+                if len(picked_ben) < max_ben:
+                    picked_ids = {id(x) for x in picked_ben}
+                    rem = [r for r in ben if id(r) not in picked_ids]
+                    picked_ben.extend(rem[: max_ben - len(picked_ben)])
+                ben = picked_ben
+            # Also prevent extreme malicious dominance (e.g. when offline benign zip is absent)
+            max_mal = max(len(ben), int(round(len(ben) * 1.5)))
+            if len(mal) > max_mal:
+                rng.shuffle(mal)
+                mal = mal[: max_mal]
+        out.extend(ben)
+        out.extend(mal)
+    others = [r for r in records if r.get("split") not in ("train", "val", "test")]
+    out.extend(others)
+    return out
 
 
 def build_telemetry_corpus(
@@ -323,15 +441,19 @@ def build_telemetry_corpus(
     seed: int = 42,
     fetch_online: bool = False,
     evtx_jsonl: str = "",
+    train_balance: Optional[float] = None,
+    test_balance: Optional[float] = None,
 ) -> dict:
     """Build Track B realistic fileless/non-staged corpus JSONL and TELEMETRY_CARD.md."""
     rng = random.Random(seed)
+    tb_train_bal, tb_test_bal = _resolve_synced_ratios(data_dir, train_balance, test_balance)
     split_recs = _load_split_records(data_dir)
 
     raw_pool: List[Dict] = []
-    # 1. Include legitimate CI/admin inline baseline across train/val/test
+    # 1. Include legitimate CI/admin inline baseline balanced across train/val/test
     for idx, (repo_tag, cmd_line) in enumerate(_BENIGN_INLINE_SEEDS):
-        sp = "train" if idx < 8 else ("val" if idx < 10 else "test")
+        mod = idx % 5
+        sp = "train" if mod < 3 else ("val" if mod == 3 else "test")
         raw_pool.append({
             "id": f"seed_ben_{idx:03d}",
             "category": "benign",
@@ -350,24 +472,25 @@ def build_telemetry_corpus(
             clean_ref = str(rec.get("clean_path") or rec.get("split_path") or "")
             stem = Path(clean_ref.replace("\\", "/")).stem if clean_ref else ""
             has_local = any(
-                (data_dir.parent / str(rec.get(k) or "")).exists()
+                (data_dir.parent / str(rec.get(k) or "")).exists() or Path(str(rec.get(k) or "")).exists()
                 for k in ("split_path", "clean_path") if rec.get(k)
             )
             has_obf = bool(stem) and (
-                (data_dir / "obfuscated" / rec.get("category", "benign") / rec.get("granularity", "full_scripts") / stem / "original.ps1").exists()
+                (data_dir / "obfuscated" / rec.get("category", "benign") / stem / "original.ps1").exists()
+                or (data_dir / "obfuscated" / rec.get("category", "benign") / rec.get("granularity", "full_scripts") / stem / "original.ps1").exists()
                 or stem in zip_index
             )
             if has_local or has_obf:
                 by_split_cat[(rec.get("split", "train"), rec.get("category", "benign"))].append(rec)
 
         for (sp, cat), recs in by_split_cat.items():
-            # Prioritize real execution_oneliners first, then scripts up to 32 KB (realistic 4104/GZip range)
-            oneliners = [r for r in recs if r.get("granularity") == "execution_oneliners"]
-            others = [r for r in recs if r.get("granularity") != "execution_oneliners" and int(r.get("bytes", 99999)) <= 32768]
-            rng.shuffle(oneliners)
-            rng.shuffle(others)
+            # Prioritize short payloads first (<= 2KB), then scripts up to 32 KB (realistic 4104/GZip range)
+            short_recs = [r for r in recs if int(r.get("bytes", 99999)) <= 2000]
+            medium_recs = [r for r in recs if 2000 < int(r.get("bytes", 99999)) <= 32768]
+            rng.shuffle(short_recs)
+            rng.shuffle(medium_recs)
             cap = max_per_class if sp == "train" else max(80, max_per_class // 2)
-            chosen = (oneliners + others)[:cap]
+            chosen = (short_recs + medium_recs)[:cap]
 
             for r_i, rec in enumerate(chosen):
                 text, fname = _read_record_text(rec, data_dir, zf, zip_index)
@@ -445,6 +568,9 @@ def build_telemetry_corpus(
         final_records.append(rec_out)
         stats[(rec_out["surface"], rec_out["category"], rec_out["split"])] += 1
 
+    final_records = _balance_telemetry_records(final_records, tb_train_bal, tb_test_bal, seed=seed)
+    stats = Counter((r["surface"], r["category"], r["split"]) for r in final_records)
+
     out_jsonl.parent.mkdir(parents=True, exist_ok=True)
     with out_jsonl.open("w", encoding="utf-8") as fp:
         for r in final_records:
@@ -460,10 +586,13 @@ def build_telemetry_corpus(
         f"| {d} | {c} | {cnt} |"
         for (d, c), cnt in sorted(deliv_counts.items())
     )
+    tr_b_str = "all" if tb_train_bal <= 0 else f"1:{tb_train_bal:g}"
+    te_b_str = "all" if tb_test_bal <= 0 else f"1:{tb_test_bal:g}"
     card_md = f"""# Telemetry Corpus Card (Track B: Fileless & Non-Staged)
 
 - **Generated:** {datetime.now().strftime('%Y-%m-%d %H:%M:%S')}
 - **Total records:** {len(final_records)}
+- **Synced Balance Targets (Mal:Ben):** Train/Val=`{tr_b_str}` | Test=`{te_b_str}`
 - **Storage mode:** In-memory JSONL records (`{out_jsonl.name}`), zero malicious `.ps1` written to disk
 - **Safety:** Pure static `base64`/`gzip` unwrapping + AST parsing (`Parser::ParseInput`), zero execution
 
@@ -478,7 +607,13 @@ def build_telemetry_corpus(
 {deliv_rows}
 """
     card_path.write_text(card_md, encoding="utf-8")
-    return {"total": len(final_records), "out_jsonl": str(out_jsonl), "card_path": str(card_path)}
+    return {
+        "total": len(final_records),
+        "out_jsonl": str(out_jsonl),
+        "card_path": str(card_path),
+        "train_balance": tb_train_bal,
+        "test_balance": tb_test_bal,
+    }
 
 
 def main() -> None:
@@ -489,6 +624,8 @@ def main() -> None:
     parser.add_argument("--seed", type=int, default=42)
     parser.add_argument("--fetch-online", action="store_true", help="Also pull online CI/CD + Atomic Red Team commands")
     parser.add_argument("--evtx-jsonl", default="", help="Optional exported Windows Event 4104/4688 JSONL")
+    parser.add_argument("--train-balance", type=float, default=None, help="Benign per 1 Malicious for train/val (auto-synced from split_ratios.json if omitted)")
+    parser.add_argument("--test-balance", type=float, default=None, help="Benign per 1 Malicious for test (default 1.0 = 1:1)")
     args = parser.parse_args()
 
     res = build_telemetry_corpus(
@@ -498,8 +635,10 @@ def main() -> None:
         seed=args.seed,
         fetch_online=args.fetch_online,
         evtx_jsonl=args.evtx_jsonl,
+        train_balance=args.train_balance,
+        test_balance=args.test_balance,
     )
-    print(f"[+] Built Track B telemetry corpus: {res['total']} records -> {res['out_jsonl']}")
+    print(f"[+] Built Track B telemetry corpus: {res['total']} records (Train/Val 1:{res['train_balance']:g}, Test 1:{res['test_balance']:g}) -> {res['out_jsonl']}")
     print(f"    Card: {res['card_path']}")
 
 

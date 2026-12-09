@@ -1,9 +1,8 @@
-"""Clean, filter, and deduplicate PowerShell scripts into the 2x2 matrix layout.
+"""Clean, filter, and deduplicate Track A PowerShell (.ps1) scripts per Paper CCS '19.
 
-Supports both legacy single-folder mode (--raw-dir / --clean-dir) and 2x2 matrix mode
-(--matrix), separating:
-  - benign/full_scripts, benign/execution_oneliners
-  - malicious/full_scripts, malicious/execution_oneliners
+Separates verified scripts cleanly into two class folders:
+  - benign/
+  - malicious/
 
 Calls scripts/clean_benign.ps1 for pure static AST parsing (no execution) using
 either `pwsh` or Windows PowerShell 5.1 (`powershell`).
@@ -85,7 +84,7 @@ def clean_category(
     max_bytes: int,
     skip_parse: bool,
 ) -> tuple[Counter, Counter, list[str]]:
-    """Clean one category ('benign' or 'malicious') into 2x2 granularity subfolders."""
+    """Clean and AST-deduplicate one Track A category ('benign' or 'malicious') per Paper CCS '19."""
     stats = Counter()
     license_counts = Counter()
     clean_records: list[str] = []
@@ -112,11 +111,14 @@ def clean_category(
             for p in sorted(raw_dir.rglob("*.ps1"))
         ]
 
-    for sub in ("full_scripts", "execution_oneliners"):
-        sub_dir = out_base / category / sub
-        sub_dir.mkdir(parents=True, exist_ok=True)
-        for old_ps1 in sub_dir.glob("*.ps1"):
-            old_ps1.unlink()
+    cat_dir = out_base / category
+    cat_dir.mkdir(parents=True, exist_ok=True)
+    for old_ps1 in cat_dir.glob("*.ps1"):
+        old_ps1.unlink()
+    for legacy_sub in ("full_scripts", "execution_oneliners"):
+        legacy_dir = cat_dir / legacy_sub
+        if legacy_dir.exists():
+            shutil.rmtree(legacy_dir, ignore_errors=True)
 
     seen_sha: set[str] = set()
     seen_ast: set[str] = set()
@@ -174,7 +176,7 @@ def clean_category(
         stats["kept_clean"] += 1
         idx = stats["kept_clean"]
 
-        dst = out_base / category / granularity / f"{idx:05d}_{src.name}"
+        dst = cat_dir / f"{idx:05d}_{src.name}"
         try:
             dst.write_bytes(raw_bytes)
         except OSError:
@@ -205,7 +207,7 @@ def clean_category(
 
 
 def main() -> None:
-    parser = argparse.ArgumentParser(description="Clean and deduplicate PowerShell scripts (2x2 matrix)")
+    parser = argparse.ArgumentParser(description="Clean and deduplicate Track A PowerShell scripts (Paper CCS '19)")
     parser.add_argument("--data-dir", default="data")
     parser.add_argument("--raw-dir", default="")
     parser.add_argument("--clean-dir", default="")
@@ -237,10 +239,8 @@ def main() -> None:
             f"| Size out of range ({args.min_bytes}..{args.max_bytes} B) | {stats['size_filtered']} |\n"
             f"| Exact SHA-256 duplicates | {stats['dup_sha256']} |\n"
             f"| Offensive keyword matches (benign) | {stats['offensive_hit']} |\n"
-            f"| Syntax / parse errors | {stats['parse_error']} |\n"
+            f"| Parse / syntax errors filtered | {stats['parse_error']} |\n"
             f"| Structural AST duplicates | {stats['dup_ast']} |\n"
-            f"| Kept `full_scripts` | **{stats['kept_full_scripts']}** |\n"
-            f"| Kept `execution_oneliners` | **{stats['kept_execution_oneliners']}** |\n"
             f"| **Total clean `{cat}`** | **{stats['kept_clean']}** |\n"
         )
 
@@ -253,14 +253,15 @@ def main() -> None:
 
     card_path = data_dir / "DATA_CARD.md"
     card = (
-        f"# Data Card: 2x2 PowerShell Matrix (Light-Weight)\n\n"
+        f"# Data Card: Track A Paper CCS '19 Corpus (Light-Weight)\n\n"
         f"- **Generated:** {datetime.now().strftime('%Y-%m-%d %H:%M:%S')}\n"
+        f"- **Layout:** Paper CCS '19 two-class `.ps1` corpus (`benign` vs `malicious`, static AST filtered)\n"
         f"- **Safety:** Pure static AST parsing (`Parser::ParseFile`), no scripts executed\n\n"
         + "\n".join(summary_sections)
     )
     card_path.write_text(card, encoding="utf-8")
 
-    print(f"[+] Clean 2x2 complete: {len(all_records)} clean scripts saved.")
+    print(f"[+] Clean Track A complete: {len(all_records)} clean scripts saved.")
     print(f"    Manifest  : {out_manifest}")
     print(f"    Data Card : {card_path}")
 
