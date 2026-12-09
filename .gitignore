@@ -22,6 +22,8 @@ results/
 .env
 kaggle_env.ps1
 config.json
+notebooks/kernel-metadata.json
+notebooks/.kaggle_build/
 .sync_state.json
 **/.sync_state.json
 

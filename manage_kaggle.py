@@ -39,22 +39,74 @@ console = Console()
 
 BASE_DIR = os.path.dirname(os.path.abspath(__file__))
 NOTEBOOKS_DIR = os.path.join(BASE_DIR, "notebooks")
+STAGING_DIR = os.path.join(NOTEBOOKS_DIR, ".kaggle_build")
 RESULTS_DIR = os.path.join(BASE_DIR, "results")
 KAGGLE_OUT_DIR = os.path.join(RESULTS_DIR, "kaggle")
 METADATA_PATH = os.path.join(NOTEBOOKS_DIR, "kernel-metadata.json")
+METADATA_EXAMPLE_PATH = os.path.join(NOTEBOOKS_DIR, "kernel-metadata.example.json")
 CONFIG_PATH = os.path.join(BASE_DIR, "config.json")
+CONFIG_EXAMPLE_PATH = os.path.join(BASE_DIR, "config.example.json")
 SYNC_STATE_PATH = os.path.join(NOTEBOOKS_DIR, ".sync_state.json")
 
 
+def _file_sha256(path: str) -> str:
+    """Compute SHA-256 hex digest of a file if it exists."""
+    if not path or not os.path.isfile(path):
+        return ""
+    h = hashlib.sha256()
+    with open(path, "rb") as f:
+        for chunk in iter(lambda: f.read(65536), b""):
+            h.update(chunk)
+    return h.hexdigest()
+
+
+def _find_active_features_csv(features_csv: str = None) -> str:
+    """Locate active features.csv across explicit path, results/vm_pulled, and data/."""
+    for cand in (
+        features_csv,
+        os.path.join(BASE_DIR, "results", "vm_pulled", "features.csv"),
+        os.path.join(BASE_DIR, "data", "features.csv"),
+    ):
+        if cand and os.path.isfile(cand):
+            return cand
+    return ""
+
+
+def _resolve_kaggle_username(cfg: dict = None, require: bool = False) -> str:
+    """Return configured Kaggle username (never falling back to placeholder/hardcoded owner)."""
+    cfg = load_config() if cfg is None else cfg
+    user = str((cfg.get("kaggle") or {}).get("username", "") or "").strip()
+    if user.startswith("YOUR_"):
+        user = ""
+    if require and not user:
+        raise ValueError("Chưa cấu hình Kaggle username trong config.json. Hãy chạy 'python cli.py config' hoặc 'python manage_kaggle.py auth'.")
+    return user
+
+
 def load_config() -> dict:
-    """Load configuration from config.json."""
+    """Load configuration from config.json (seeded safely with config.example.json defaults)."""
+    cfg = {}
+    if os.path.exists(CONFIG_EXAMPLE_PATH):
+        try:
+            with open(CONFIG_EXAMPLE_PATH, "r", encoding="utf-8") as f:
+                ex = json.load(f)
+                if isinstance(ex, dict):
+                    cfg.update(ex)
+        except Exception:
+            pass
     if os.path.exists(CONFIG_PATH):
         try:
             with open(CONFIG_PATH, "r", encoding="utf-8") as f:
-                return json.load(f)
+                saved = json.load(f)
+                if isinstance(saved, dict):
+                    for k, v in saved.items():
+                        if isinstance(v, dict) and isinstance(cfg.get(k), dict):
+                            cfg[k] = {**cfg[k], **v}
+                        else:
+                            cfg[k] = v
         except Exception:
             pass
-    return {}
+    return cfg
 
 
 def save_config(cfg: dict):
@@ -64,7 +116,7 @@ def save_config(cfg: dict):
 
 
 def get_notebook_hash() -> str:
-    """Tính mã băm SHA-256 của notebook và metadata để phát hiện thay đổi."""
+    """Tính mã băm SHA-256 của notebook, metadata và user Kaggle hiện tại để phát hiện thay đổi."""
     h = hashlib.sha256()
     nb_file = os.path.join(NOTEBOOKS_DIR, "kaggle_classifier.ipynb")
     if os.path.exists(nb_file):
@@ -73,6 +125,7 @@ def get_notebook_hash() -> str:
     if os.path.exists(METADATA_PATH):
         with open(METADATA_PATH, "rb") as f:
             h.update(f.read())
+    h.update(_resolve_kaggle_username().encode("utf-8"))
     return h.hexdigest()
 
 
@@ -97,16 +150,21 @@ def save_sync_state(state: dict):
 
 
 def is_notebook_changed() -> bool:
-    """Kiểm tra xem Notebook hoặc metadata có bị chỉnh sửa so với lần push gần nhất không."""
+    """Kiểm tra Notebook, metadata, hoặc features.csv có thay đổi so với lần push gần nhất không."""
     cur_hash = get_notebook_hash()
     state = get_sync_state()
-    return cur_hash != state.get("last_pushed_hash")
+    if cur_hash != state.get("last_pushed_hash"):
+        return True
+    feat_sha = _file_sha256(_find_active_features_csv())
+    if feat_sha and state.get("last_features_sha256") and feat_sha != state.get("last_features_sha256"):
+        return True
+    return False
 
 
 def check_and_auto_push(force: bool = False) -> bool:
     """Tự động kiểm tra thay đổi và chỉ push lên Kaggle nếu có sửa đổi mới (hoặc force=True)."""
     if is_notebook_changed() or force:
-        console.print("[bold yellow]⚡ Phát hiện Notebook hoặc Metadata có thay đổi mới! Đang tự động Push lên Kaggle...[/]")
+        console.print("[bold yellow]⚡ Phát hiện Notebook, Metadata hoặc dữ liệu có thay đổi mới! Đang tự động Push lên Kaggle...[/]")
         return push_notebook()
     else:
         console.print("[bold green]✔ Notebook trên Cloud đã đồng bộ mới nhất (không có thay đổi so với lần push trước).[/]")
@@ -114,10 +172,12 @@ def check_and_auto_push(force: bool = False) -> bool:
 
 
 def get_kernel_id() -> str:
-    """Read kernel id from kernel-metadata.json, dynamically synchronized with config.json."""
+    """Read kernel id from local gitignored kernel-metadata.json synced with config.json."""
     cfg = load_config()
-    cfg_user = cfg.get("kaggle", {}).get("username", "luhngfuc").strip() or "luhngfuc"
-    expected_id = f"{cfg_user}/lightweight-classifier"
+    cfg_user = _resolve_kaggle_username(cfg, require=False)
+    owner = cfg_user or "YOUR_KAGGLE_USERNAME"
+    expected_id = f"{owner}/lightweight-classifier"
+    expected_ds = f"{owner}/lightweight-features"
 
     os.makedirs(NOTEBOOKS_DIR, exist_ok=True)
     meta = {
@@ -127,7 +187,7 @@ def get_kernel_id() -> str:
         "language": "python",
         "kernel_type": "notebook",
         "is_private": True,
-        "enable_gpu": True,
+        "enable_gpu": False,
         "enable_tpu": False,
         "enable_internet": True,
         "dataset_sources": [],
@@ -135,18 +195,37 @@ def get_kernel_id() -> str:
         "kernel_sources": [],
         "model_sources": []
     }
+    if os.path.exists(METADATA_EXAMPLE_PATH):
+        try:
+            with open(METADATA_EXAMPLE_PATH, "r", encoding="utf-8") as f:
+                ex = json.load(f)
+                if isinstance(ex, dict):
+                    meta.update(ex)
+        except Exception:
+            pass
 
     if os.path.exists(METADATA_PATH):
         try:
             with open(METADATA_PATH, "r", encoding="utf-8") as f:
                 loaded = json.load(f)
-            loaded["id"] = expected_id
-            loaded["title"] = "lightweight-classifier"
-            meta.update(loaded)
+                if isinstance(loaded, dict):
+                    meta.update(loaded)
         except Exception:
             pass
 
     meta["id"] = expected_id
+    meta["title"] = "lightweight-classifier"
+    cleaned_sources = []
+    for ds in meta.get("dataset_sources") or []:
+        ds_str = str(ds).strip()
+        if not ds_str or ds_str.startswith("YOUR_"):
+            continue
+        if cfg_user and ds_str.endswith("/lightweight-features"):
+            ds_str = expected_ds
+        if ds_str not in cleaned_sources:
+            cleaned_sources.append(ds_str)
+    meta["dataset_sources"] = cleaned_sources
+
     try:
         with open(METADATA_PATH, "w", encoding="utf-8") as f:
             json.dump(meta, f, indent=2)
@@ -181,8 +260,10 @@ def get_kaggle_env(cfg: dict = None) -> dict:
     if cfg is None:
         cfg = load_config()
     env = os.environ.copy()
-    user = cfg.get("kaggle", {}).get("username", "luhngfuc")
-    key = cfg.get("kaggle", {}).get("key", "").strip()
+    user = _resolve_kaggle_username(cfg, require=False)
+    key = str(cfg.get("kaggle", {}).get("key", "")).strip()
+    if key.startswith("YOUR_"):
+        key = ""
     if key:
         env["KAGGLE_API_TOKEN"] = key
         env["KAGGLE_KEY"] = key
@@ -209,7 +290,9 @@ def get_kaggle_env(cfg: dict = None) -> dict:
 def setup_auth(key: str, username: str = None):
     """Write ~/.kaggle/kaggle.json and synchronize config.json."""
     cfg = load_config()
-    username = username or cfg.get("kaggle", {}).get("username", "luhngfuc")
+    username = (username or _resolve_kaggle_username(cfg, require=False)).strip()
+    if not username or username.startswith("YOUR_"):
+        raise ValueError("Username Kaggle không hợp lệ. Hãy truyền --username <ten_tai_khoan>.")
 
     if "kaggle" not in cfg:
         cfg["kaggle"] = {}
@@ -229,17 +312,16 @@ def setup_auth(key: str, username: str = None):
 
 
 def push_dataset(features_csv: str = None, slug: str = "lightweight-features") -> bool:
-    """Upload features.csv to Kaggle Datasets and attach it to kernel-metadata.json."""
+    """Upload features.csv to Kaggle Datasets and attach it to local kernel-metadata.json."""
     cfg = load_config()
-    user = cfg.get("kaggle", {}).get("username", "luhngfuc")
+    try:
+        user = _resolve_kaggle_username(cfg, require=True)
+    except ValueError as exc:
+        console.print(f"[bold red]✘ {exc}[/]")
+        return False
     env = get_kaggle_env(cfg)
 
-    cand_paths = [
-        features_csv,
-        os.path.join(BASE_DIR, "results", "vm_pulled", "features.csv"),
-        os.path.join(BASE_DIR, "data", "features.csv"),
-    ]
-    src_csv = next((p for p in cand_paths if p and os.path.exists(p)), None)
+    src_csv = _find_active_features_csv(features_csv)
     if not src_csv:
         console.print("[yellow]⚠ Không tìm thấy features.csv để đẩy lên Kaggle Dataset.[/]")
         return False
@@ -281,43 +363,63 @@ def push_dataset(features_csv: str = None, slug: str = "lightweight-features") -
         console.print(f"[bold red]✘ Lỗi đẩy Dataset lên Kaggle:[/] {err}")
         return False
 
+    get_kernel_id()
     if os.path.exists(METADATA_PATH):
         with open(METADATA_PATH, "r", encoding="utf-8") as f:
             kmeta = json.load(f)
-        sources = kmeta.get("dataset_sources", [])
+        sources = [
+            ds for ds in (kmeta.get("dataset_sources") or [])
+            if isinstance(ds, str) and not ds.startswith("YOUR_")
+        ]
         if dataset_id not in sources:
             sources.append(dataset_id)
-            kmeta["dataset_sources"] = sources
-            with open(METADATA_PATH, "w", encoding="utf-8") as f:
-                json.dump(kmeta, f, indent=2)
+        kmeta["dataset_sources"] = sources
+        with open(METADATA_PATH, "w", encoding="utf-8") as f:
+            json.dump(kmeta, f, indent=2)
 
-    console.print(f"[bold green]✔ Đã đồng bộ Dataset [cyan]{dataset_id}[/] và gắn vào kernel-metadata.json![/]")
+    console.print(f"[bold green]✔ Đã đồng bộ Dataset [cyan]{dataset_id}[/] và gắn vào kernel-metadata.json cục bộ![/]")
     return True
 
 
+def stage_kaggle_push_bundle(user: str = "") -> str:
+    """Stage kernel-metadata.json & notebook into gitignored notebooks/.kaggle_build/."""
+    os.makedirs(STAGING_DIR, exist_ok=True)
+    dst_meta = os.path.join(STAGING_DIR, "kernel-metadata.json")
+    dst_nb = os.path.join(STAGING_DIR, "kaggle_classifier.ipynb")
+    if os.path.exists(METADATA_PATH):
+        shutil.copy2(METADATA_PATH, dst_meta)
+    src_nb = os.path.join(NOTEBOOKS_DIR, "kaggle_classifier.ipynb")
+    if os.path.exists(src_nb):
+        txt = open(src_nb, "r", encoding="utf-8").read()
+        if user:
+            txt = txt.replace("YOUR_KAGGLE_USERNAME/lightweight-features", f"{user}/lightweight-features")
+        with open(dst_nb, "w", encoding="utf-8") as f:
+            f.write(txt)
+    return STAGING_DIR
+
+
 def push_notebook(features_csv: str = None) -> bool:
-    """Push notebook to Kaggle via Kaggle CLI (auto-syncing selected features CSV dataset)."""
-    if features_csv and os.path.exists(features_csv):
-        if not push_dataset(features_csv=features_csv):
+    """Push notebook to Kaggle via isolated gitignored staging bundle (auto-syncing features CSV)."""
+    cfg = load_config()
+    try:
+        user = _resolve_kaggle_username(cfg, require=True)
+    except ValueError as exc:
+        console.print(f"[bold red]✘ {exc}[/]")
+        return False
+
+    active_csv = _find_active_features_csv(features_csv)
+    if active_csv:
+        if not push_dataset(features_csv=active_csv):
             return False
-    else:
-        feat_candidates = [
-            os.path.join(BASE_DIR, "results", "vm_pulled", "features.csv"),
-            os.path.join(BASE_DIR, "data", "features.csv"),
-        ]
-        if any(os.path.exists(p) for p in feat_candidates):
-            if not push_dataset():
-                return False
 
     kernel_id = get_kernel_id()
-    cfg = load_config()
-    user = cfg.get("kaggle", {}).get("username", "luhngfuc")
+    push_dir = stage_kaggle_push_bundle(user=user)
     kaggle_url = f"https://www.kaggle.com/code/{kernel_id}"
 
     console.print(Panel(
         f"[bold cyan]Đang đẩy Notebook lên Kaggle Cloud...[/]\n"
         f"Target Kernel : [bold yellow]{kernel_id}[/]\n"
-        f"Thư mục nguồn : [cyan]{NOTEBOOKS_DIR}[/]\n"
+        f"Thư mục đẩy   : [cyan]{push_dir}[/] [dim](đã cách ly khỏi Git)[/]\n"
         f"Đường dẫn Web : [bold cyan link={kaggle_url}]{kaggle_url}[/]",
         title="[bold cyan]Kaggle Kernels Push[/]",
         border_style="cyan"
@@ -325,7 +427,7 @@ def push_notebook(features_csv: str = None) -> bool:
 
     with console.status("[bold green]Đang tải mã nguồn và metadata lên Kaggle...", spinner="dots"):
         res = subprocess.run(
-            get_kaggle_cmd() + ["kernels", "push", "-p", NOTEBOOKS_DIR],
+            get_kaggle_cmd() + ["kernels", "push", "-p", push_dir],
             capture_output=True,
             text=True,
             env=get_kaggle_env(cfg)
@@ -336,7 +438,8 @@ def push_notebook(features_csv: str = None) -> bool:
         save_sync_state({
             "last_pushed_hash": cur_hash,
             "last_pushed_time": time.strftime("%Y-%m-%d %H:%M:%S"),
-            "kernel_id": kernel_id
+            "last_features_sha256": _file_sha256(active_csv),
+            "kernel_id": kernel_id,
         })
         console.print(f"[bold green]✔ Notebook đã được đẩy lên Kaggle thành công![/]")
         if res.stdout.strip():
@@ -580,6 +683,32 @@ def pull_results(kernel_id: str = None, destination: str = None) -> bool:
         shutil.copy2(weights_src, os.path.join(eval_dir, "lr_weights.json"))
         console.print("[bold green]✔ Đã đồng bộ trọng số mô hình [white]lr_weights.json[/white] vào results/evaluation/![/]")
 
+    # Ghi nhận dấu vết dữ liệu Stage 3 vào results/evaluation/run_meta.json để status/report nhận diện thay đổi cấu hình/data
+    active_csv = _find_active_features_csv()
+    meta_path = os.path.join(eval_dir, "run_meta.json")
+    eval_meta = {}
+    if os.path.exists(meta_path):
+        try:
+            with open(meta_path, "r", encoding="utf-8") as mf:
+                loaded_m = json.load(mf)
+                if isinstance(loaded_m, dict):
+                    eval_meta = loaded_m
+        except Exception:
+            pass
+    eval_meta.update({
+        "stage3_source": "kaggle",
+        "kaggle_kernel_id": kernel_id,
+        "features_sha256": _file_sha256(active_csv),
+        "table4_sha256": _file_sha256(os.path.join(eval_dir, "table4_results.json")),
+        "dataset_config": dict(cfg.get("dataset") or {}),
+        "stage3_updated_at": time.strftime("%Y-%m-%d %H:%M:%S"),
+    })
+    try:
+        with open(meta_path, "w", encoding="utf-8") as mf:
+            json.dump(eval_meta, mf, indent=2, ensure_ascii=False)
+    except Exception:
+        pass
+
     # Cây cấu trúc đồ họa kết quả (Results Artifacts Tree with Timestamps & Sizes)
     from rich.tree import Tree
     now_str = time.strftime("%Y-%m-%d %H:%M:%S")
@@ -662,7 +791,7 @@ def main():
     # auth
     auth_parser = subparsers.add_parser("auth", help="Cấu hình Kaggle API Token")
     auth_parser.add_argument("--key", required=True, help="Kaggle API Key/Token")
-    auth_parser.add_argument("--username", default="luhngfuc", help="Tên đăng nhập Kaggle")
+    auth_parser.add_argument("--username", default="", help="Tên đăng nhập Kaggle")
 
     # push
     subparsers.add_parser("push", help="Đẩy Notebook và metadata lên Kaggle")

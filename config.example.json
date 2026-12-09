@@ -1,0 +1,20 @@
+{
+  "github_token": "",
+  "kaggle": {
+    "username": "YOUR_KAGGLE_USERNAME",
+    "key": "YOUR_KAGGLE_API_KEY"
+  },
+  "vmware": {
+    "vm_name": "Win10-Lab",
+    "snapshot": "clean-tools-ready",
+    "vm_path": "C:\\Light-Weight",
+    "powershell_version": "5.1"
+  },
+  "dataset": {
+    "max_repos": 500,
+    "min_stars": 10,
+    "seed": 42,
+    "pilot_size": 200,
+    "group_by": "repo"
+  }
+}
