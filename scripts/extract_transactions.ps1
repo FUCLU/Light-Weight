@@ -1,10 +1,12 @@
 ﻿# =====================================================================
 # TRÍCH XUẤT TẬP LỆNH CHUẨN HÓA AST (Li et al., CCS '19 - Section 5.1)
-# Hỗ trợ PowerShell 5.1 (VMware) & pwsh (Host). Không thực thi script!
+# Hỗ trợ cả Track A (splits + S1..S4 trước/sau gỡ) & Track B (telemetry_corpus.jsonl)
+# Dùng Parser::ParseInput thuần trong RAM — không thực thi script!
 # =====================================================================
 param(
-    [string]$DataDir = "C:\Light-Weight\data",
-    [string]$OutJson = "C:\Light-Weight\data\transactions.json"
+    [string]$DataDir = "D:\Project\Light-Weight\data",
+    [string]$OutJson = "D:\Project\Light-Weight\data\transactions.json",
+    [string]$TelemetryJsonl = ""
 )
 
 chcp 65001 | Out-Null
@@ -41,10 +43,11 @@ function Normalize-CmdToken([string]$raw) {
     return $t
 }
 
-function Get-AstCommandSet([string]$filePath) {
+function Get-AstCommandSetFromText([string]$codeText) {
+    if ([string]::IsNullOrWhiteSpace($codeText)) { return @() }
     $tokens = $null
     $errors = $null
-    $ast = [System.Management.Automation.Language.Parser]::ParseFile($filePath, [ref]$tokens, [ref]$errors)
+    $ast = [System.Management.Automation.Language.Parser]::ParseInput($codeText, [ref]$tokens, [ref]$errors)
     if ($null -eq $ast) { return @() }
 
     $cmdSet = New-Object 'System.Collections.Generic.HashSet[string]'
@@ -68,23 +71,33 @@ function Get-AstCommandSet([string]$filePath) {
     return @($cmdSet)
 }
 
-$records = New-Object 'System.Collections.Generic.List[object]'
-$seenPaths = New-Object 'System.Collections.Generic.HashSet[string]'
+function Get-AstCommandSet([string]$filePath) {
+    if (-not (Test-Path $filePath)) { return @() }
+    $text = [System.IO.File]::ReadAllText($filePath)
+    return Get-AstCommandSetFromText $text
+}
 
-# 1. Thu từ data/splits/{train,val,test}/{benign,malicious}/{full_scripts,execution_oneliners}
+$records = New-Object 'System.Collections.Generic.List[object]'
+$hasTrackASource = $false
+
+# 1. Track A: Thu từ data/splits/{train,val,test}/{benign,malicious}/{full_scripts,execution_oneliners}
 $splitsDir = Join-Path $DataDir "splits"
 if (Test-Path $splitsDir) {
+    $hasTrackASource = $true
     foreach ($sp in @("train", "val", "test")) {
         foreach ($cat in @("benign", "malicious")) {
             foreach ($gran in @("full_scripts", "execution_oneliners")) {
                 $dirPath = Join-Path $splitsDir "$sp\$cat\$gran"
                 if (Test-Path $dirPath) {
                     foreach ($f in (Get-ChildItem -Path $dirPath -Filter "*.ps1" -File)) {
-                        [void]$seenPaths.Add($f.FullName.ToLowerInvariant())
                         $cmds = Get-AstCommandSet $f.FullName
                         if ($cmds.Count -gt 0) {
                             $records.Add([ordered]@{
                                 id          = $f.BaseName
+                                track       = "repro_ccs19"
+                                surface     = "disk_script"
+                                scheme      = "original"
+                                stage_state = "clean"
                                 category    = $cat
                                 granularity = $gran
                                 split       = $sp
@@ -98,34 +111,102 @@ if (Test-Path $splitsDir) {
     }
 }
 
-# 2. Thu thêm từ các bản đã giải mã trong data/obfuscated/{benign,malicious}/{full_scripts,execution_oneliners}/*/*_deob.ps1
+# 2. Track A: Thu cả biến thể TRƯỚC gỡ (S*.ps1) và SAU gỡ (*_deob.ps1) từ data/obfuscated/
 $obfDir = Join-Path $DataDir "obfuscated"
 if (Test-Path $obfDir) {
     foreach ($cat in @("benign", "malicious")) {
         foreach ($gran in @("full_scripts", "execution_oneliners")) {
             $dirPath = Join-Path $obfDir "$cat\$gran"
             if (Test-Path $dirPath) {
-                foreach ($f in (Get-ChildItem -Path $dirPath -Recurse -Filter "*_deob.ps1" -File)) {
+                foreach ($f in (Get-ChildItem -Path $dirPath -Recurse -Filter "S*.ps1" -File)) {
+                    $isDeob = $f.Name -like "*_deob.ps1"
+                    $schemeName = if ($isDeob) { $f.BaseName -replace '_deob$', '' } else { $f.BaseName }
                     $cmds = Get-AstCommandSet $f.FullName
-                    if ($cmds.Count -gt 0) {
-                        $records.Add([ordered]@{
-                            id          = $f.Directory.Name + "_" + $f.BaseName
-                            category    = $cat
-                            granularity = $gran
-                            split       = "deob_test"
-                            commands    = $cmds
-                        })
-                    }
+                    $records.Add([ordered]@{
+                        id          = $f.Directory.Name + "_" + $schemeName
+                        track       = "repro_ccs19"
+                        surface     = "disk_script"
+                        scheme      = $schemeName
+                        stage_state = if ($isDeob) { "deobfuscated" } else { "obfuscated" }
+                        category    = $cat
+                        granularity = $gran
+                        split       = if ($isDeob) { "deob_test" } else { "obf_test" }
+                        commands    = $cmds
+                    })
                 }
             }
         }
     }
 }
 
+# Nếu đang chạy trên Host không có data/splits/ cục bộ, giữ lại các bản ghi Track A train/val/test đã kéo từ VMware
+$hasObfDir = Test-Path (Join-Path $DataDir "obfuscated")
+if (-not $hasTrackASource -and (Test-Path $OutJson)) {
+    try {
+        $existing = [System.IO.File]::ReadAllText($OutJson) | ConvertFrom-Json
+        foreach ($er in $existing) {
+            if ($er.track -ne "fileless_telemetry") {
+                if ((-not $hasObfDir) -or ($er.split -in @("train", "val", "test"))) {
+                    $records.Add($er)
+                }
+            }
+        }
+        Write-Host "[*] Giữ lại $($records.Count) bản ghi Track A sẵn có trong $OutJson" -ForegroundColor DarkGray
+    } catch {}
+}
+
+# 3. Track B: Thu in-memory từ telemetry_corpus.jsonl (fileless / non-staged)
+if ([string]::IsNullOrWhiteSpace($TelemetryJsonl)) {
+    $candTel = Join-Path $DataDir "telemetry_corpus.jsonl"
+    if (Test-Path $candTel) { $TelemetryJsonl = $candTel }
+}
+if (-not [string]::IsNullOrWhiteSpace($TelemetryJsonl) -and (Test-Path $TelemetryJsonl)) {
+    foreach ($ln in [System.IO.File]::ReadLines($TelemetryJsonl)) {
+        if ([string]::IsNullOrWhiteSpace($ln)) { continue }
+        try {
+            $obj = $ln | ConvertFrom-Json
+            $rawCmds = Get-AstCommandSetFromText ([string]$obj.raw_text)
+            $records.Add([ordered]@{
+                id          = [string]$obj.id
+                track       = "fileless_telemetry"
+                surface     = [string]$obj.surface
+                delivery    = [string]$obj.delivery
+                repo        = [string]$obj.repo
+                scheme      = [string]$obj.delivery
+                stage_state = "raw"
+                category    = [string]$obj.category
+                granularity = if ($obj.surface -eq "cmdline_4688") { "cmdline_4688" } else { "scriptblock_4104" }
+                split       = [string]$obj.split
+                cli_flags   = @($obj.cli_flags)
+                commands    = $rawCmds
+            })
+
+            $decText = [string]$obj.decoded_script
+            if (-not [string]::IsNullOrWhiteSpace($decText) -and $decText -ne [string]$obj.raw_text) {
+                $decCmds = Get-AstCommandSetFromText $decText
+                $records.Add([ordered]@{
+                    id          = [string]$obj.id
+                    track       = "fileless_telemetry"
+                    surface     = [string]$obj.surface
+                    delivery    = [string]$obj.delivery
+                    repo        = [string]$obj.repo
+                    scheme      = [string]$obj.delivery
+                    stage_state = "unwrapped"
+                    category    = [string]$obj.category
+                    granularity = if ($obj.surface -eq "cmdline_4688") { "cmdline_4688" } else { "scriptblock_4104" }
+                    split       = [string]$obj.split
+                    cli_flags   = @($obj.cli_flags)
+                    commands    = $decCmds
+                })
+            }
+        } catch {}
+    }
+}
+
 $outParent = Split-Path -Parent $OutJson
 if (-not (Test-Path $outParent)) { New-Item -ItemType Directory -Path $outParent -Force | Out-Null }
 
-$jsonText = $records | ConvertTo-Json -Depth 4
+$jsonText = $records | ConvertTo-Json -Depth 5
 if ($records.Count -eq 1) { $jsonText = "[$jsonText]" }
 if ($records.Count -eq 0) { $jsonText = "[]" }
 [System.IO.File]::WriteAllText($OutJson, $jsonText, [System.Text.UTF8Encoding]::new($false))

@@ -2320,9 +2320,60 @@ def cmd_split(seed: int = 42, pilot_size: int = 200):
         console.print(Panel(
             f"[bold green]✔ Phân chia tập dữ liệu hoàn tất![/]\n"
             f"• Train: [bold yellow]{n_tr:,}[/] | Val: [bold yellow]{n_v:,}[/] | Test: [bold yellow]{n_te:,}[/] | Pilot: [bold cyan]{n_p}[/]\n"
-            f"• Bước tiếp theo: Chạy [bold cyan]pack-vm[/] để đóng gói pilot gửi sang VMware.",
+            f"• Bước tiếp theo: Chạy [bold cyan]pack-vm[/] để đóng gói pilot gửi sang VMware, hoặc [bold magenta]telemetry[/] để xây Track B Fileless.",
             border_style="green"
         ))
+
+
+def cmd_telemetry(fetch_online: bool = False, evtx_jsonl: str = "", max_per_class: int = 250):
+    """Build Track B (Fileless & Non-Staged Telemetry) corpus in RAM/JSONL and refresh transactions."""
+    render_header()
+    console.print(Panel(
+        "[bold magenta]── TRACK B: XÂY DỰNG DỮ LIỆU FILELESS & NON-STAGED TELEMETRY ──[/]\n"
+        "• Không lưu file mã độc .ps1 ra đĩa; chuẩn hóa JSONL theo bề mặt:\n"
+        "  [cyan]Surface A[/]: Process Command-Line (Event 4688: -EncodedCommand, GZip+Base64, Cradles + CI/CD Benign)\n"
+        "  [cyan]Surface B[/]: Script Block trong RAM (Event 4104 / AMSI)",
+        border_style="magenta",
+    ))
+
+    tel_script = os.path.join(SCRIPTS_DIR, "collect_telemetry.py")
+    out_jsonl = os.path.join(DATA_DIR, "telemetry_corpus.jsonl")
+    cmd = [
+        sys.executable, tel_script,
+        "--data-dir", DATA_DIR,
+        "--out", out_jsonl,
+        "--max-per-class", str(max_per_class),
+    ]
+    if fetch_online:
+        cmd.append("--fetch-online")
+    if evtx_jsonl:
+        cmd.extend(["--evtx-jsonl", evtx_jsonl])
+
+    p = subprocess.run(cmd)
+    if p.returncode != 0:
+        console.print(f"[bold red]✘ Lỗi tạo telemetry_corpus.jsonl (mã {p.returncode})[/]")
+        return
+
+    tx_ps1 = os.path.join(SCRIPTS_DIR, "extract_transactions.ps1")
+    ps_exe = (
+        shutil.which("powershell")
+        or r"C:\Windows\System32\WindowsPowerShell\v1.0\powershell.exe"
+        or shutil.which("pwsh")
+        or "powershell"
+    )
+    out_tx = os.path.join(DATA_DIR, "transactions.json")
+    console.print("[cyan][*] Đang trích AST transactions (Parser::ParseInput trong RAM)...[/]")
+    subprocess.run(
+        [
+            ps_exe, "-NoProfile", "-ExecutionPolicy", "Bypass",
+            "-File", tx_ps1,
+            "-DataDir", DATA_DIR,
+            "-OutJson", out_tx,
+            "-TelemetryJsonl", out_jsonl,
+        ],
+        check=False,
+    )
+    console.print(f"[bold green]✔ Đã sẵn sàng Track B Telemetry tại:[/] [cyan]{out_jsonl}[/] & [cyan]{out_tx}[/]")
 
 
 def _print_git_sync_legend(context: str = "push_check") -> None:
@@ -5661,48 +5712,32 @@ def cmd_detect():
                 sb_txt = f"{sb*100:.2f}% ➔ " if sb is not None else ""
                 sg_txt = f" (Δ {sg*100:+.2f}%)" if sg is not None else ""
                 console.print(f"    • [cyan]{sc_name}[/]: {sb_txt}{sa*100:.2f}%{sg_txt} ({sc_info['count']} cặp)")
+            failed_sc = t5_info.get("Stage2 Deob Failed Schemes") or []
+            lat_info = t5_info.get("Deob Latency") or {}
+            if lat_info:
+                console.print(f"    • [dim]Độ trễ gỡ rối (Fig. 9): mean={lat_info.get('mean_ms', 0):.1f} ms | p95={lat_info.get('p95_ms', 0):.1f} ms | <500ms: {lat_info.get('under_500ms_rate', 0)*100:.1f}%[/]")
+            if failed_sc:
+                console.print(f"    [bold yellow]⚠ Stage 2 Health Gate: Các scheme {failed_sc} khôi phục ~0% (cần chạy lại Stage 2 bằng C# Deobfuscator mới trong VMware trước khi kết luận Table 6 trên nhánh rối).[/]")
             console.print("")
 
-    # 2. Table 6: OOA Rule Mining & Semantic-Aware Attack Detection (Section 5.1 & 5.2)
+    # 2. Table 6: Dual-Track OOA Rule Mining & Semantic-Aware Attack Detection
     if has_tx:
-        from src.stage4_detector.ooa_miner import mine_objective_ooa_rules, evaluate_ooa_detection
+        from src.stage4_detector.ooa_miner import evaluate_dual_track_ooa
         with open(tx_path, "r", encoding="utf-8") as fp:
             records = json.load(fp)
 
-        train_recs = [r for r in records if r.get("split") in ("train", "val")] or records
-        test_clean = [r for r in records if r.get("split") == "test"]
-        test_ids = {r.get("id") for r in test_clean if r.get("id")}
-        deob_unseen = [
-            r for r in records
-            if r.get("split") == "deob_test" and str(r.get("id", "")).rsplit("_S", 1)[0] in test_ids
-        ]
-        unseen_recs = test_clean + deob_unseen
-        eval_recs = unseen_recs if unseen_recs else ([r for r in records if r.get("split") in ("test", "deob_test")] or records)
-
-        console.print(
-            f"[bold green]✔ Đang khai phá luật OOA (FP-Growth) từ {len(train_recs):,} mẫu huấn luyện & kiểm thử tách kho mã nguồn trên {len(eval_recs):,} mẫu độc lập...[/]"
-        )
         out_t6 = os.path.join(EVAL_DIR, "table6_rules.json")
-        t6_res = mine_objective_ooa_rules(
-            train_recs,
-            min_support=None,
+        console.print(
+            f"[bold green]✔ Đang khai phá & đánh giá luật OOA (FP-Growth) cho Track A (CCS '19) & Track B (Fileless/Non-Staged) từ {len(records):,} bản ghi...[/]"
+        )
+        dual_out = evaluate_dual_track_ooa(
+            records,
+            output_rules_file=out_t6,
             min_confidence=0.90,
             min_mal_support=0.03,
-            output_file=out_t6,
         )
-        rules = t6_res.get("Rules", [])
-        det_res = evaluate_ooa_detection(eval_recs, rules)
-        if test_clean:
-            det_res["test_clean"] = evaluate_ooa_detection(test_clean, rules)["overall"]
-        if deob_unseen:
-            det_res["deob_unseen"] = evaluate_ooa_detection(deob_unseen, rules)["overall"]
-        mal_eval = [r for r in eval_recs if r.get("category") == "malicious"]
-        ben_eval = [r for r in eval_recs if r.get("category") != "malicious"]
-        if mal_eval and len(ben_eval) > int(len(mal_eval) * 1.25):
-            import random as _rnd
-            ben_sample = list(ben_eval)
-            _rnd.Random(42).shuffle(ben_sample)
-            det_res["balanced_1to1"] = evaluate_ooa_detection(mal_eval + ben_sample[:len(mal_eval)], rules)["overall"]
+        rules = dual_out["rules_a"]
+        det_res = dual_out["detection_report"]
 
         t6_csv = os.path.join(EVAL_DIR, "table6_rules.csv")
         try:
@@ -5716,8 +5751,8 @@ def cmd_detect():
         with open(det_json, "w", encoding="utf-8") as fp:
             json.dump(det_res, fp, indent=2)
 
-        # Hiển thị bảng luật OOA tiêu biểu
-        r_tbl = Table(title=f"[bold cyan]LUẬT OOA KHAI PHÁ ĐƯỢC ({len(rules)} luật)[/]", box=box.ROUNDED)
+        # Hiển thị bảng luật OOA tiêu biểu (Track A)
+        r_tbl = Table(title=f"[bold cyan]LUẬT OOA TRACK A KHAI PHÁ ĐƯỢC ({len(rules)} luật)[/]", box=box.ROUNDED)
         r_tbl.add_column("Tập lệnh (Antecedents)", style="bold white")
         r_tbl.add_column("Support", justify="right", style="cyan")
         r_tbl.add_column("Confidence", justify="right", style="green")
@@ -5726,22 +5761,23 @@ def cmd_detect():
             r_tbl.add_row(", ".join(r["antecedents"]), f"{r['support']:.3f}", f"{r['confidence']:.3f}", r.get("source", "mined"))
         console.print(r_tbl)
 
-        # Hiển thị bảng hiệu quả phát hiện tấn công (TPR, FPR, Precision, F1-Score, Accuracy)
-        d_tbl = Table(title="[bold green]BẢNG 3A (TABLE 6 - THỰC NGHIỆM): PHÁT HIỆN MÃ ĐỘC NGỮ NGHĨA OOA TRÊN TẬP KIỂM THỬ ĐỘC LẬP[/]", box=box.ROUNDED, expand=True, padding=(0, 1))
-        d_tbl.add_column("Phạm vi tập kiểm thử", style="bold cyan", min_width=22)
-        d_tbl.add_column("Số mẫu\n(Độc/Lành)", justify="right")
-        d_tbl.add_column("Bắt đúng\n(TP)", justify="right", style="green")
-        d_tbl.add_column("Báo nhầm\n(FP)", justify="right", style="yellow")
-        d_tbl.add_column("True Positive\nRate (TPR)", justify="right", style="bold green")
-        d_tbl.add_column("False Positive\nRate (FPR)", justify="right", style="bold yellow")
-        d_tbl.add_column("Precision", justify="right")
-        d_tbl.add_column("F1-Score", justify="right", style="bold white")
-        d_tbl.add_column("Accuracy", justify="right")
+        def _make_det_table(title_str: str) -> Table:
+            tbl = Table(title=title_str, box=box.ROUNDED, expand=True, padding=(0, 1))
+            tbl.add_column("Phạm vi tập kiểm thử", style="bold cyan", min_width=22)
+            tbl.add_column("Số mẫu\n(Độc/Lành)", justify="right")
+            tbl.add_column("Bắt đúng\n(TP)", justify="right", style="green")
+            tbl.add_column("Báo nhầm\n(FP)", justify="right", style="yellow")
+            tbl.add_column("TPR", justify="right", style="bold green")
+            tbl.add_column("FPR", justify="right", style="bold yellow")
+            tbl.add_column("Precision", justify="right")
+            tbl.add_column("F1-Score", justify="right", style="bold white")
+            tbl.add_column("Accuracy", justify="right")
+            return tbl
 
-        def _add_det_row(label: str, m: dict):
+        def _add_det_row(tbl: Table, label: str, m: dict):
             n_mal = m["tp"] + m["fn"]
             n_ben = m["fp"] + m["tn"]
-            d_tbl.add_row(
+            tbl.add_row(
                 label,
                 f"{m['total']:,} ({n_mal}/{n_ben})",
                 f"{m['tp']}/{n_mal}",
@@ -5753,27 +5789,58 @@ def cmd_detect():
                 f"{m['accuracy']*100:.2f}%",
             )
 
-        _add_det_row("1. Toàn tập kiểm thử độc lập (tách kho mã nguồn)", det_res["overall"])
+        d_tbl = _make_det_table("[bold green]BẢNG 3A (TRACK A · CCS '19): PHÁT HIỆN MÃ ĐỘC NGỮ NGHĨA OOA[/]")
+        _add_det_row(d_tbl, "1. Toàn tập kiểm thử độc lập (tách kho mã nguồn)", det_res["overall"])
         if "balanced_1to1" in det_res:
-            _add_det_row("   • Tập con cân bằng 1:1 (như thiết kế 75/75 bài báo)", det_res["balanced_1to1"])
+            _add_det_row(d_tbl, "   • Tập con cân bằng 1:1 (như thiết kế 75/75)", det_res["balanced_1to1"])
         d_tbl.add_section()
-        d_tbl.add_row("[dim]2. Chia theo nguồn gốc (cộng lại = toàn tập):[/]", "", "", "", "", "", "", "", "")
         if "test_clean" in det_res:
-            _add_det_row("  • Script gốc chưa làm rối (nhánh test gốc)", det_res["test_clean"])
+            _add_det_row(d_tbl, "2a. Script gốc chưa làm rối (test_clean)", det_res["test_clean"])
+        if "obf_unseen_before" in det_res:
+            _add_det_row(d_tbl, "2b. Biến thể S1–S4 TRƯỚC gỡ rối", det_res["obf_unseen_before"]["overall"])
         if "deob_unseen" in det_res:
-            _add_det_row("  • Biến thể S1–S4 đã giải rối (nhánh test rối)", det_res["deob_unseen"])
+            _add_det_row(d_tbl, "2c. Biến thể S1–S4 SAU gỡ rối", det_res["deob_unseen"])
         d_tbl.add_section()
-        d_tbl.add_row("[dim]3. Chia theo độ dài (cộng lại = toàn tập):[/]", "", "", "", "", "", "", "", "")
         gran_labels = {
-            "execution_oneliners": "  • Lệnh đơn ngắn (One-liners)",
-            "full_scripts": "  • Kịch bản đầy đủ (Full scripts)",
+            "execution_oneliners": "3a. Lệnh đơn ngắn (One-liners)",
+            "full_scripts": "3b. Kịch bản đầy đủ (Full scripts)",
         }
         for g_name, gm in det_res.get("by_granularity", {}).items():
             _add_det_row(gran_labels.get(g_name, f"  • {g_name}"), gm)
         console.print(d_tbl)
+
+        fn_a = det_res.get("fn_error_taxonomy") or {}
+        if any(fn_a.values()):
+            console.print(
+                f"  [dim]Phân loại bỏ sót (FN Track A): Stage2 chưa gỡ={fn_a.get('stage2_deob_failed',0)} | "
+                f"Staged cradle ngắn={fn_a.get('staged_cradle_short',0)} | Thiếu luật OOA={fn_a.get('ooa_coverage_gap',0)}[/]"
+            )
+
+        tb = det_res.get("track_b_fileless")
+        if tb:
+            tb_tbl = _make_det_table(f"[bold magenta]BẢNG 3C (TRACK B · FILELESS & NON-STAGED): {tb['rules_count']} LUẬT OOA[/]")
+            _add_det_row(tb_tbl, "1a. Toàn tập Test Fileless — TRƯỚC Unwrap", tb["before_unwrap"]["overall"])
+            _add_det_row(tb_tbl, "1b. Toàn tập Test Fileless — SAU Unwrap", tb["after_unwrap"]["overall"])
+            if tb.get("balanced_1to1"):
+                _add_det_row(tb_tbl, "    • Cân bằng 1:1 (Sau Unwrap)", tb["balanced_1to1"])
+            tb_tbl.add_section()
+            for sf_k, sf_m in tb["before_unwrap"].get("by_surface", {}).items():
+                _add_det_row(f"2a. Surface {sf_k} (Trước Unwrap)", sf_m)
+            for sf_k, sf_m in tb["after_unwrap"].get("by_surface", {}).items():
+                _add_det_row(f"2b. Surface {sf_k} (Sau Unwrap)", sf_m)
+            tb_tbl.add_section()
+            for dv_k, dv_m in tb["after_unwrap"].get("by_scheme", {}).items():
+                _add_det_row(f"3. Delivery: {dv_k} (Sau Unwrap)", dv_m)
+            console.print(tb_tbl)
+            fn_b = tb["after_unwrap"].get("fn_error_taxonomy") or {}
+            if any(fn_b.values()):
+                console.print(
+                    f"  [dim]Phân loại bỏ sót (FN Track B): Stage2/Decode lỗi={fn_b.get('stage2_deob_failed',0)} | "
+                    f"Staged cradle ngắn={fn_b.get('staged_cradle_short',0)} | Thiếu luật OOA={fn_b.get('ooa_coverage_gap',0)}[/]"
+                )
         console.print(f"[bold green]✔ Đã lưu kết quả tại:[/] {out_t6} & {det_json}")
     else:
-        console.print("[yellow]ℹ Chưa có transactions.json để chạy OOA Detection (chạy mục [4] trong VMware để xuất).[/]")
+        console.print("[yellow]ℹ Chưa có transactions.json để chạy OOA Detection (chạy 'telemetry' hoặc mục [4] trong VMware để xuất).[/]")
     fp_info = _compute_active_input_fingerprint()
     has_t4 = os.path.isfile(os.path.join(EVAL_DIR, "table4_results.json"))
     has_t5 = os.path.isfile(os.path.join(EVAL_DIR, "table5_similarity.json"))
@@ -6267,6 +6334,48 @@ def generate_experiment_report(render_ui: bool = True, snapshot: Optional[str] =
         b3b.add_row("VirusTotal + Gỡ ML.NET (TB S1–S4)", "150 (75/75)", "90.00%", "0.00%", "Trước gỡ: TB 2.65% TPR")
         b3b.add_row("Windows Defender + Gỡ ML.NET (TB S1–S4)", "150 (75/75)", "75.00%", "0.00%", "Trước gỡ: TB 0.33% TPR")
         console.print(b3b)
+
+        tb_rep = (det_data or {}).get("track_b_fileless")
+        if tb_rep:
+            console.print()
+            console.print(Rule(f"[bold magenta]BẢNG 3C (TRACK B · FILELESS & NON-STAGED TELEMETRY) · {tb_rep.get('rules_count', 0)} LUẬT OOA[/]", align="left", style="magenta"))
+            console.print(
+                f"[dim]• Train: {tb_rep.get('train_count', 0):,} mẫu ({tb_rep.get('train_malicious', 0)} độc) | "
+                f"Đo song song TRƯỚC Unwrap (raw CLI/scriptblock) ➔ SAU Unwrap (giải mã tĩnh Base64/GZip + AST ParseInput)[/]"
+            )
+            b3c = Table(box=box.ROUNDED, expand=False, padding=(0, 0), header_style="bold magenta")
+            b3c.add_column(" Bề mặt / Trạng thái", style="bold cyan", min_width=24, overflow="fold")
+            b3c.add_column("Độc/Lành", justify="right", min_width=8, no_wrap=True)
+            b3c.add_column("TP|FP", justify="right", min_width=6, no_wrap=True)
+            b3c.add_column("TPR", justify="right", style="bold green", min_width=7, no_wrap=True)
+            b3c.add_column("FPR", justify="right", style="bold yellow", min_width=6, no_wrap=True)
+            b3c.add_column("Prec", justify="right", min_width=7, no_wrap=True)
+            b3c.add_column("F1", justify="right", style="bold white", min_width=7, no_wrap=True)
+            b3c.add_column("Acc", justify="right", min_width=7, no_wrap=True)
+
+            def _r6c(lbl, m):
+                nm, nb = m["tp"] + m["fn"], m["fp"] + m["tn"]
+                b3c.add_row(" " + lbl, f"{nm}/{nb}", f"{m['tp']}|{m['fp']}", f"{m['tpr']*100:.2f}%", f"{m['fpr']*100:.2f}%", f"{m['precision']*100:.2f}%", f"{m['f1']*100:.2f}%", f"{m['accuracy']*100:.2f}%")
+
+            _r6c("1a. Tổng Track B (Trước Unwrap)", tb_rep["before_unwrap"]["overall"])
+            _r6c("1b. Tổng Track B (Sau Unwrap)", tb_rep["after_unwrap"]["overall"])
+            if tb_rep.get("balanced_1to1"):
+                _r6c("  • Cân bằng 1:1 (Sau Unwrap)", tb_rep["balanced_1to1"])
+            b3c.add_section()
+            for sf_k, sf_m in tb_rep["before_unwrap"].get("by_surface", {}).items():
+                _r6c(f"2a. {sf_k} (Trước)", sf_m)
+            for sf_k, sf_m in tb_rep["after_unwrap"].get("by_surface", {}).items():
+                _r6c(f"2b. {sf_k} (Sau)", sf_m)
+            b3c.add_section()
+            for dv_k, dv_m in tb_rep["after_unwrap"].get("by_scheme", {}).items():
+                _r6c(f"3. {dv_k}", dv_m)
+            console.print(b3c)
+            fn_b = tb_rep["after_unwrap"].get("fn_error_taxonomy") or {}
+            if any(fn_b.values()):
+                console.print(
+                    f"[dim]  › Phân tích lỗi FN (Track B): Stage2/Decode={fn_b.get('stage2_deob_failed',0)} | "
+                    f"Staged cradle ngắn={fn_b.get('staged_cradle_short',0)} | Thiếu luật OOA={fn_b.get('ooa_coverage_gap',0)}[/]"
+                )
         try:
             from src.paper_guide import get_report_legend_sections, render_legend_sections
             render_legend_sections(console, "CHÚ GIẢI ĐỌC BẢNG SỐ LIỆU & NGƯỠNG KẾT QUẢ (TABLE 4, 5, 6)", get_report_legend_sections())
@@ -6382,6 +6491,34 @@ def generate_experiment_report(render_ui: bool = True, snapshot: Optional[str] =
         "| VirusTotal + Gỡ rối ML.NET (Trung bình S1–S4) | 150 (75 độc / 75 lành) | 90.00% | 0.00% | Trước gỡ rối chỉ đạt trung bình 2.65% TPR |",
         "| Windows Defender + Gỡ rối ML.NET (Trung bình S1–S4) | 150 (75 độc / 75 lành) | 75.00% | 0.00% | Trước gỡ rối chỉ đạt trung bình 0.33% TPR |",
     ])
+
+    tb_rep = (det_data or {}).get("track_b_fileless")
+    if tb_rep:
+        md_lines.extend([
+            "",
+            f"## Bảng 3C (Track B — Dữ liệu thực tế Fileless & Non-Staged): {tb_rep.get('rules_count', 0)} luật OOA",
+            f"> **Bối cảnh thực nghiệm:** Khai phá trên **{tb_rep.get('train_count', 0):,} bản ghi** ({tb_rep.get('train_malicious', 0)} độc) từ bề mặt **Event 4688 (Command-Line)** và **Event 4104 (Script Block trong RAM)**; không sử dụng file `.ps1` trên đĩa.",
+            "| Bề mặt / Trạng thái | Số mẫu (Độc/Lành) | TP | FP | TPR | FPR | Precision | F1-Score | Accuracy |",
+            "|---|---|---|---|---|---|---|---|---|",
+        ])
+        def _md6c(lbl, m):
+            nm, nb = m["tp"] + m["fn"], m["fp"] + m["tn"]
+            return f"| {lbl} | {m['total']:,} ({nm}/{nb}) | {m['tp']}/{nm} | {m['fp']}/{nb} | {m['tpr']*100:.2f}% | {m['fpr']*100:.2f}% | {m['precision']*100:.2f}% | {m['f1']*100:.2f}% | {m['accuracy']*100:.2f}% |"
+        md_lines.append(_md6c("1a. Tổng Track B (Trước Unwrap)", tb_rep["before_unwrap"]["overall"]))
+        md_lines.append(_md6c("1b. Tổng Track B (Sau Unwrap)", tb_rep["after_unwrap"]["overall"]))
+        if tb_rep.get("balanced_1to1"):
+            md_lines.append(_md6c("1c. Tập con cân bằng 1:1 (Sau Unwrap)", tb_rep["balanced_1to1"]))
+        for sf_k, sf_m in tb_rep["before_unwrap"].get("by_surface", {}).items():
+            md_lines.append(_md6c(f"2a. Surface {sf_k} (Trước Unwrap)", sf_m))
+        for sf_k, sf_m in tb_rep["after_unwrap"].get("by_surface", {}).items():
+            md_lines.append(_md6c(f"2b. Surface {sf_k} (Sau Unwrap)", sf_m))
+        for dv_k, dv_m in tb_rep["after_unwrap"].get("by_scheme", {}).items():
+            md_lines.append(_md6c(f"3. Delivery: {dv_k} (Sau Unwrap)", dv_m))
+        fn_b = tb_rep["after_unwrap"].get("fn_error_taxonomy") or {}
+        md_lines.append(
+            f"> **Phân tích lỗi False Negative (Track B):** Stage2/Decode lỗi = `{fn_b.get('stage2_deob_failed', 0)}` | "
+            f"Staged cradle ngắn = `{fn_b.get('staged_cradle_short', 0)}` | Thiếu luật OOA = `{fn_b.get('ooa_coverage_gap', 0)}`."
+        )
 
     rep_md = os.path.join(target_dir, "EXPERIMENT_REPORT.md")
     with open(rep_md, "w", encoding="utf-8") as fp:
@@ -6876,6 +7013,7 @@ def cmd_data():
         "  [bold yellow]1[/] hoặc [bold white]collect[/]       : Thu thập script mới từ GitHub API ([italic]collect_benign.py[/italic])\n"
         "  [bold yellow]2[/] hoặc [bold white]clean[/]         : Lọc 6 tầng AST tĩnh, từ khóa, khử trùng lặp ([italic]clean_benign.py[/italic])\n"
         "  [bold yellow]3[/] hoặc [bold white]split[/]         : Chia tập train/val/test/pilot GroupKFold theo Repo ([italic]split_dataset.py[/italic])\n"
+        "  [bold yellow]t[/] hoặc [bold white]telemetry[/]     : [bold magenta]Xây Track B Fileless/Non-Staged Telemetry (4688/4104 JSONL)[/]\n"
         "  [bold yellow]4[/] hoặc [bold white]cleanup[/]       : Nén lưu trữ benign_raw thành file zip để giảm nhẹ ổ cứng\n"
         "  [bold yellow]5[/] hoặc [bold white]reset[/]         : [bold red]Xóa / Reset dữ liệu (Toàn bộ / Raw / Clean / Splits)[/]\n"
         "  [bold yellow]6[/] hoặc [bold white]clean-results[/] : [bold yellow]Quản lý & Xóa kết quả giải mã theo ngày (results/deobfuscated)[/]\n"
@@ -6894,6 +7032,9 @@ def cmd_data():
         cmd_clean(skip_parse=skip)
     elif sub in ["3", "split"]:
         cmd_split()
+    elif sub in ["t", "telemetry", "fileless"]:
+        fetch_on = Confirm.ask("Tải thêm lệnh inline online từ GitHub (Atomic Red Team / CI)?", default=False)
+        cmd_telemetry(fetch_online=fetch_on)
     elif sub in ["4", "cleanup"]:
         cmd_cleanup()
     elif sub in ["5", "reset"]:
@@ -6935,7 +7076,8 @@ def cmd_interactive():
         "[bold cyan]TIỆN ÍCH KẾT QUẢ[/]\n"
         "  [bold yellow]8[/] hoặc [bold white]tree[/]          : [bold green]Xem cây thư mục 2×2 & results/ (gồm Archive Snapshots)[/]\n"
         "  [bold yellow]9[/] hoặc [bold white]clean-results[/] : [bold yellow]Quản lý / khôi phục / dọn dẹp phiên bản kết quả trên Host[/]\n"
-        "  [bold yellow]10[/] hoặc [bold white]report[/]       : [bold cyan]Xem trọn bộ 4 Bảng, chú giải & chọn phiên bản Snapshot[/]\n\n"
+        "  [bold yellow]10[/] hoặc [bold white]report[/]       : [bold cyan]Xem trọn bộ Bảng số liệu (Track A + Track B), chú giải & Snapshot[/]\n"
+        "  [bold yellow]t[/]  hoặc [bold white]telemetry[/]    : [bold magenta]Xây Track B Fileless & Non-Staged Telemetry (Event 4688/4104)[/]\n\n"
         "[dim]TIỆN ÍCH:[/] [cyan]remote[/] (pull Git) | [cyan]watch[/] (theo dõi code/data 2.5s) | [cyan]check[/] (tiền điều kiện) | [cyan]deps[/] | [cyan]reload[/] | [cyan]menu[/] | [cyan]exit[/]"
     )
     console.print(Panel(
@@ -7066,6 +7208,9 @@ def cmd_interactive():
                 elif base_cmd in ["split"]:
                     cmd_split()
                     watcher.refresh_data_baseline()
+                elif base_cmd in ["t", "telemetry", "build-telemetry", "fileless"]:
+                    cmd_telemetry()
+                    watcher.refresh_data_baseline()
                 elif base_cmd in ["inspect", "demo", "deobf", "ast"]:
                     target_sample = parts[1] if len(parts) > 1 else None
                     cmd_inspect(target_sample)
@@ -7139,6 +7284,12 @@ def main():
     split_p = subparsers.add_parser("split", help="Chia tập train/val/test/pilot GroupKFold theo Repo")
     split_p.add_argument("--seed", type=int, default=42, help="Random seed")
     split_p.add_argument("--pilot", type=int, default=200, help="Số lượng script pilot")
+
+    # telemetry (Track B)
+    tel_p = subparsers.add_parser("telemetry", aliases=["fileless"], help="Xây Track B Fileless & Non-Staged Telemetry (JSONL in RAM)")
+    tel_p.add_argument("--fetch-online", action="store_true", help="Cào thêm lệnh inline từ GitHub (Atomic Red Team / CI)")
+    tel_p.add_argument("--evtx-jsonl", default="", help="Đường dẫn file JSONL log Event 4104/4688 nếu có")
+    tel_p.add_argument("--max-per-class", type=int, default=250, help="Số mẫu tối đa mỗi lớp")
 
     # reset
     reset_p = subparsers.add_parser("reset", help="Xóa / Reset dữ liệu")
@@ -7214,6 +7365,8 @@ def main():
         cmd_clean(args.skip_parse)
     elif args.subcommand == "split":
         cmd_split(args.seed, args.pilot)
+    elif args.subcommand in ["telemetry", "fileless"]:
+        cmd_telemetry(getattr(args, "fetch_online", False), getattr(args, "evtx_jsonl", ""), getattr(args, "max_per_class", 250))
     elif args.subcommand == "reset":
         cmd_reset_data(args.target)
     elif args.subcommand in ["clean-results", "results-clean", "reset-results", "sessions"]:

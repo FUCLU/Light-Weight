@@ -194,20 +194,167 @@ def _compute_metrics(rows: List[Tuple[bool, bool]]) -> Dict[str, float]:
 
 
 def evaluate_ooa_detection(test_records: List[Dict], rules: List[Dict]) -> Dict:
-    """Match OOA rules against test records and report overall + dynamic granularity metrics."""
+    """Match OOA rules against test records and report overall, granularity, scheme, and FN error taxonomy."""
     rule_sets = [set(r["antecedents"]) for r in rules if r.get("antecedents")]
     overall_pairs: List[Tuple[bool, bool]] = []
     by_gran: Dict[str, List[Tuple[bool, bool]]] = defaultdict(list)
+    by_scheme: Dict[str, List[Tuple[bool, bool]]] = defaultdict(list)
+    by_surface: Dict[str, List[Tuple[bool, bool]]] = defaultdict(list)
+    fn_taxonomy = {
+        "stage2_deob_failed": 0,
+        "staged_cradle_short": 0,
+        "ooa_coverage_gap": 0,
+    }
+
+    _cradle_tokens = {
+        "downloadstring", "downloadfile", "downloaddata",
+        "invoke-restmethod", "invoke-webrequest", "invoke-expression",
+    }
+    _obf_wrapper_tokens = {
+        "frombase64string", "convertto-securestring", "ptrtostringauto",
+        "ptrtostringuni", "gzipstream", "deflatestream",
+    }
 
     for rec in test_records:
         cmds = set(rec.get("commands", []))
         y_true = rec.get("category") == "malicious"
         y_pred = any(rs.issubset(cmds) for rs in rule_sets)
         overall_pairs.append((y_true, y_pred))
+
         gran = rec.get("granularity") or "unknown"
         by_gran[gran].append((y_true, y_pred))
+
+        scheme = rec.get("scheme") or "original"
+        by_scheme[scheme].append((y_true, y_pred))
+
+        surface = rec.get("surface") or "disk_script"
+        by_surface[surface].append((y_true, y_pred))
+
+        if y_true and not y_pred:
+            delivery = str(rec.get("delivery") or "")
+            if not cmds or (cmds & _obf_wrapper_tokens) or (rec.get("stage_state") == "raw" and delivery in ("non_staged_encoded", "non_staged_compressed")):
+                fn_taxonomy["stage2_deob_failed"] += 1
+            elif delivery == "staged_cradle" or (len(cmds) <= 4 and bool(cmds & _cradle_tokens)):
+                fn_taxonomy["staged_cradle_short"] += 1
+            else:
+                fn_taxonomy["ooa_coverage_gap"] += 1
 
     return {
         "overall": _compute_metrics(overall_pairs),
         "by_granularity": {k: _compute_metrics(v) for k, v in sorted(by_gran.items()) if v},
+        "by_scheme": {k: _compute_metrics(v) for k, v in sorted(by_scheme.items()) if v},
+        "by_surface": {k: _compute_metrics(v) for k, v in sorted(by_surface.items()) if v},
+        "fn_error_taxonomy": fn_taxonomy,
     }
+
+
+def _balanced_sample(recs: List[Dict], seed: int = 42) -> Optional[List[Dict]]:
+    """Build a 1:1 balanced malicious/benign subset when benign outnumbers malicious."""
+    import random
+    mal = [r for r in recs if r.get("category") == "malicious"]
+    ben = [r for r in recs if r.get("category") != "malicious"]
+    if not mal or not ben or len(ben) <= int(len(mal) * 1.25):
+        return None
+    ben_copy = list(ben)
+    random.Random(seed).shuffle(ben_copy)
+    return mal + ben_copy[:len(mal)]
+
+
+def evaluate_dual_track_ooa(
+    records: List[Dict],
+    output_rules_file: str = "results/evaluation/table6_rules.json",
+    min_confidence: float = 0.90,
+    min_mal_support: float = 0.03,
+) -> Dict:
+    """
+    Run Track A (CCS '19 On-Disk / S1-S4) and Track B (Fileless & Non-Staged Telemetry)
+    OOA rule mining and evaluation with Before-vs-After comparisons and FN taxonomy.
+    """
+    track_a = [r for r in records if (r.get("track") or "repro_ccs19") == "repro_ccs19"]
+    track_b = [r for r in records if r.get("track") == "fileless_telemetry"]
+
+    # --- Track A: Reproduction (CCS '19) ---
+    tr_a = [r for r in track_a if r.get("split") in ("train", "val")] or track_a
+    t6_a = mine_objective_ooa_rules(
+        tr_a,
+        min_support=None,
+        min_confidence=min_confidence,
+        min_mal_support=min_mal_support,
+        output_file=output_rules_file,
+    )
+    rules_a = t6_a.get("Rules", [])
+
+    test_clean = [r for r in track_a if r.get("split") == "test"]
+    test_ids = {r.get("id") for r in test_clean if r.get("id")}
+    obf_unseen = [
+        r for r in track_a
+        if r.get("split") == "obf_test" and (not test_ids or str(r.get("id", "")).rsplit("_S", 1)[0] in test_ids)
+    ]
+    deob_unseen = [
+        r for r in track_a
+        if r.get("split") == "deob_test" and (not test_ids or str(r.get("id", "")).rsplit("_S", 1)[0] in test_ids)
+    ]
+
+    eval_a_recs = (test_clean + deob_unseen) or track_a
+    det_res = evaluate_ooa_detection(eval_a_recs, rules_a)
+    if test_clean:
+        det_res["test_clean"] = evaluate_ooa_detection(test_clean, rules_a)["overall"]
+    if obf_unseen:
+        det_res["obf_unseen_before"] = evaluate_ooa_detection(obf_unseen, rules_a)
+    if deob_unseen:
+        det_res["deob_unseen_after"] = evaluate_ooa_detection(deob_unseen, rules_a)
+        det_res["deob_unseen"] = det_res["deob_unseen_after"]["overall"]
+
+    bal_a = _balanced_sample(eval_a_recs)
+    if bal_a:
+        det_res["balanced_1to1"] = evaluate_ooa_detection(bal_a, rules_a)["overall"]
+
+    # --- Track B: Fileless & Non-Staged Telemetry ---
+    if track_b:
+        # Build paired raw vs unwrapped views per record id
+        by_id: Dict[str, Dict[str, Dict]] = defaultdict(dict)
+        for r in track_b:
+            by_id[str(r.get("id"))][str(r.get("stage_state") or "raw")] = r
+
+        tb_train_unwrapped: List[Dict] = []
+        tb_test_raw: List[Dict] = []
+        tb_test_unwrapped: List[Dict] = []
+        for _rid, views in by_id.items():
+            raw_v = views.get("raw") or next(iter(views.values()))
+            unw_v = views.get("unwrapped") or raw_v
+            sp = raw_v.get("split", "train")
+            if sp in ("train", "val"):
+                tb_train_unwrapped.append(unw_v)
+            elif sp == "test":
+                tb_test_raw.append(raw_v)
+                tb_test_unwrapped.append(unw_v)
+
+        if tb_train_unwrapped and tb_test_unwrapped:
+            tb_rules_path = output_rules_file.replace(".json", "_track_b.json")
+            t6_b = mine_objective_ooa_rules(
+                tb_train_unwrapped,
+                min_support=None,
+                min_confidence=min_confidence,
+                min_mal_support=min_mal_support,
+                output_file=tb_rules_path,
+            )
+            rules_b = t6_b.get("Rules", [])
+            raw_eval = evaluate_ooa_detection(tb_test_raw, rules_b)
+            unw_eval = evaluate_ooa_detection(tb_test_unwrapped, rules_b)
+            bal_b = _balanced_sample(tb_test_unwrapped)
+            det_res["track_b_fileless"] = {
+                "train_count": len(tb_train_unwrapped),
+                "train_malicious": sum(1 for r in tb_train_unwrapped if r.get("category") == "malicious"),
+                "rules_count": len(rules_b),
+                "rules_top": rules_b[:10],
+                "before_unwrap": raw_eval,
+                "after_unwrap": unw_eval,
+                "balanced_1to1": evaluate_ooa_detection(bal_b, rules_b)["overall"] if bal_b else None,
+            }
+
+    det_res["_meta"] = {
+        "track_a_rules": len(rules_a),
+        "track_a_train": len(tr_a),
+        "track_b_records": len(track_b),
+    }
+    return {"rules_a": rules_a, "t6_summary": t6_a, "detection_report": det_res}

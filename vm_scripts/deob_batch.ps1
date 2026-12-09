@@ -18,6 +18,9 @@ $timedOut = 0
 $processed = 0
 $startTime = Get-Date
 $dangerPattern = '\b(Stop-Computer|Restart-Computer|shutdown(?:\.exe)?|Win32Shutdown|ExitWindowsEx)\b'
+$timingPath = Join-Path (Split-Path -Parent $TargetDir) "deob_timings.csv"
+$timingLines = New-Object 'System.Collections.Generic.List[string]'
+$timingLines.Add("sample,scheme,bytes,elapsed_ms,timed_out")
 
 Write-Host "`n=== BẮT ĐẦU GIẢI RỐI $total MẪU BẰNG POWERSHELLDEOBFUSCATION.EXE (Timeout: ${TimeoutSec}s/mẫu) ===" -ForegroundColor Cyan
 Write-Host "Mỗi biến thể S*.ps1 sẽ được giải mã AST và sinh ra file *_deob.ps1 tương ứng (tự động bỏ qua file đã giải mã)`n" -ForegroundColor DarkGray
@@ -69,6 +72,8 @@ foreach ($f in $obfFiles) {
 
     $proc = New-Object System.Diagnostics.Process
     $proc.StartInfo = $psi
+    $sampleSw = [System.Diagnostics.Stopwatch]::StartNew()
+    $isTo = 0
     if ($proc.Start()) {
         $proc.StandardInput.Close()
         $proc.BeginOutputReadLine()
@@ -76,10 +81,15 @@ foreach ($f in $obfFiles) {
         if (-not $proc.WaitForExit($TimeoutSec * 1000)) {
             try { $proc.Kill() } catch {}
             $timedOut++
+            $isTo = 1
         }
     }
+    $sampleSw.Stop()
+    $timingLines.Add(("{0},{1},{2},{3:F2},{4}" -f $f.Directory.Name, $f.BaseName, $f.Length, $sampleSw.Elapsed.TotalMilliseconds, $isTo))
     $proc.Dispose()
 }
+
+[System.IO.File]::WriteAllLines($timingPath, $timingLines, [System.Text.UTF8Encoding]::new($false))
 
 Write-Progress -Activity "Đang giải rối AST bằng C# (Li et al., CCS '19)" -Completed
 $totalElapsed = [math]::Round(((Get-Date) - $startTime).TotalSeconds)

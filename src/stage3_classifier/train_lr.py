@@ -106,6 +106,8 @@ def train_and_evaluate(features_csv: str, n_splits: int = 5, output_dir: str = "
             "Recall": float(np.mean(metrics["recall"])),
             "F1-Score": float(np.mean(metrics["f1"])),
             "Accuracy": float(np.mean(metrics["accuracy"])),
+            "Misrouted Clean Rate": float(np.mean(metrics["fpr"])),
+            "Missed Obf Rate": float(1.0 - np.mean(metrics["recall"])),
         },
         "Modern Baseline (Random Forest)": {
             "TPR (Recall)": float(np.mean(rf_metrics["recall"])),
@@ -114,6 +116,8 @@ def train_and_evaluate(features_csv: str, n_splits: int = 5, output_dir: str = "
             "Recall": float(np.mean(rf_metrics["recall"])),
             "F1-Score": float(np.mean(rf_metrics["f1"])),
             "Accuracy": float(np.mean(rf_metrics["accuracy"])),
+            "Misrouted Clean Rate": float(np.mean(rf_metrics["fpr"])),
+            "Missed Obf Rate": float(1.0 - np.mean(rf_metrics["recall"])),
         },
         "_meta": {
             "n_samples": int(len(X)),
@@ -121,6 +125,7 @@ def train_and_evaluate(features_csv: str, n_splits: int = 5, output_dir: str = "
             "n_obfuscated": int((y == 1).sum()),
             "n_features": int(X.shape[1]),
             "n_repos": n_unique_groups,
+            "granularity_scope": "whole_script_static",
         },
     }
 

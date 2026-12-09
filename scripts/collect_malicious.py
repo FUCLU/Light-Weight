@@ -41,6 +41,71 @@ ONELINER_RE = re.compile(
     re.IGNORECASE,
 )
 
+MD_PS_BLOCK_RE = re.compile(
+    r"```(?:powershell|ps1|posh)\s*\r?\n(.*?)```",
+    re.IGNORECASE | re.DOTALL,
+)
+
+
+def extract_atomic_powershell_commands(yaml_text: str) -> list[str]:
+    """Extract PowerShell command blocks from Atomic Red Team YAML without external PyYAML."""
+    commands: list[str] = []
+    lines = yaml_text.splitlines()
+    i = 0
+    in_ps_executor = False
+    exec_indent = -1
+    while i < len(lines):
+        line = lines[i]
+        stripped = line.strip()
+        indent = len(line) - len(line.lstrip(" "))
+
+        if re.match(r"^\s*executor:\s*$", line):
+            in_ps_executor = False
+            exec_indent = indent
+            i += 1
+            continue
+
+        if exec_indent >= 0 and indent <= exec_indent and stripped and not stripped.startswith("#"):
+            in_ps_executor = False
+            exec_indent = -1
+
+        if re.match(r"^\s*name:\s*powershell\b", line, re.IGNORECASE):
+            in_ps_executor = True
+            i += 1
+            continue
+
+        if in_ps_executor and re.match(r"^\s*command:\s*(.*)$", line):
+            m = re.match(r"^\s*command:\s*(.*)$", line)
+            cmd_indent = indent
+            tail = (m.group(1) or "").strip()
+            if tail in ("|", "|-", "|+", ">", ">-", ">+"):
+                block_lines: list[str] = []
+                i += 1
+                base_indent = None
+                while i < len(lines):
+                    cur = lines[i]
+                    if not cur.strip():
+                        block_lines.append("")
+                        i += 1
+                        continue
+                    cur_indent = len(cur) - len(cur.lstrip(" "))
+                    if cur_indent <= cmd_indent:
+                        break
+                    if base_indent is None:
+                        base_indent = cur_indent
+                    block_lines.append(cur[min(base_indent, len(cur)):])
+                    i += 1
+                cmd_text = "\n".join(block_lines).strip()
+                if cmd_text:
+                    commands.append(cmd_text)
+                in_ps_executor = False
+                continue
+            elif tail:
+                commands.append(tail.strip("\"'"))
+                in_ps_executor = False
+        i += 1
+    return commands
+
 
 def safe_name(text: str) -> str:
     """Convert a repository or file name into a filesystem-safe identifier."""
@@ -133,10 +198,25 @@ def download_repo_malicious(
                 )
             elif extract_ol and (fname_low.endswith(".md") or fname_low.endswith(".yaml") or fname_low.endswith(".yml")) and info.file_size <= 262144:
                 text = zf.read(info.filename).decode("utf-8", errors="ignore")
+                extracted_cmds: list[str] = []
+                if fname_low.endswith(".yaml") or fname_low.endswith(".yml"):
+                    extracted_cmds.extend(extract_atomic_powershell_commands(text))
+                if fname_low.endswith(".md"):
+                    for mb in MD_PS_BLOCK_RE.finditer(text):
+                        blk = mb.group(1).strip()
+                        if blk:
+                            extracted_cmds.append(blk)
                 for m in ONELINER_RE.finditer(text):
-                    cmd_str = m.group(1).strip()
+                    extracted_cmds.append(m.group(1).strip())
+
+                seen_local: set[str] = set()
+                for cmd_str in extracted_cmds:
+                    cmd_str = cmd_str.strip()
+                    if not cmd_str or cmd_str in seen_local:
+                        continue
+                    seen_local.add(cmd_str)
                     data = cmd_str.encode("utf-8")
-                    if len(data) < min_bytes or len(data) > 1500:
+                    if len(data) < min_bytes or len(data) > 4096:
                         continue
                     idx += 1
                     out_file = repo_dir / f"{idx:04d}_oneliner.ps1"
@@ -150,6 +230,7 @@ def download_repo_malicious(
                             "source_tag": tag,
                             "branch": branch,
                             "license": "NONE",
+                            "surface": "cmdline_4688" if "powershell" in cmd_str.lower() else "scriptblock_4104",
                             "rel_path": info.filename,
                             "local_path": str(out_file),
                             "bytes": len(data),

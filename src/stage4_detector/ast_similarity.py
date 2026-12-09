@@ -364,6 +364,42 @@ def _run_similarity_workers(
     mean_sim = sum(r["ast_similarity"] for r in results) / len(results) if results else 0.0
     before_all = [r["before_ast_similarity"] for r in results if r["before_ast_similarity"] is not None]
     mean_before = sum(before_all) / len(before_all) if before_all else None
+
+    # Stage 2 Health Gate: flag schemes whose deobfuscation produced ~0% gain from low baseline
+    deob_failed_schemes = [
+        sc for sc, info in scheme_summary.items()
+        if info.get("before_mean_similarity") is not None
+        and info["before_mean_similarity"] < 0.50
+        and (info.get("gain") or 0.0) < 0.01
+    ]
+
+    # Optional latency summary from vm_scripts/deob_batch.ps1 (deob_timings.csv) -> Figure 9 check (< 500 ms)
+    timing_summary = {}
+    search_bases = [os.path.dirname(output_file), os.path.dirname(zip_path) if zip_path else ""]
+    for sb in search_bases:
+        if not sb:
+            continue
+        t_cand = os.path.join(sb, "deob_timings.csv")
+        if not os.path.exists(t_cand):
+            t_cand = os.path.join(os.path.dirname(sb), "deob_timings.csv")
+        if os.path.exists(t_cand):
+            try:
+                with open(t_cand, "r", encoding="utf-8-sig") as tfp:
+                    t_rows = list(csv.DictReader(tfp))
+                vals_ms = [float(tr["elapsed_ms"]) for tr in t_rows if tr.get("elapsed_ms")]
+                if vals_ms:
+                    vals_sorted = sorted(vals_ms)
+                    p95_idx = min(len(vals_sorted) - 1, int(0.95 * (len(vals_sorted) - 1)))
+                    timing_summary = {
+                        "count": len(vals_ms),
+                        "mean_ms": round(sum(vals_ms) / len(vals_ms), 2),
+                        "p95_ms": round(vals_sorted[p95_idx], 2),
+                        "under_500ms_rate": round(sum(1 for v in vals_ms if v < 500.0) / len(vals_ms), 4),
+                    }
+                    break
+            except Exception:
+                pass
+
     summary = {
         "Table 5 AST Similarity": {
             "Total Evaluated": len(results),
@@ -372,6 +408,9 @@ def _run_similarity_workers(
             "Improvement": round(mean_sim - mean_before, 6) if mean_before is not None else None,
             "Deob Parse Valid Rate": round(parse_valid / len(results), 6) if results else 0.0,
             "Source Mode": "in_memory_zip" if zip_path else "disk_files",
+            "Similarity Metric": "Ruzicka AST Multiset Jaccard (N/E/C/M)",
+            "Stage2 Deob Failed Schemes": deob_failed_schemes,
+            "Deob Latency": timing_summary,
             "By Scheme": scheme_summary,
         },
         "Details": results,
