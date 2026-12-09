@@ -4332,7 +4332,7 @@ def cmd_pack_vm(prompt_serve: bool = True):
         border_style="cyan"
     ))
 
-    pilot_files = glob.glob(os.path.join(PILOT_DIR, "*.ps1")) if os.path.exists(PILOT_DIR) else []
+    pilot_files = [f for f in glob.glob(os.path.join(PILOT_DIR, "**", "*.ps1"), recursive=True) if os.path.isfile(f)] if os.path.exists(PILOT_DIR) else []
     vm_script_files = glob.glob(os.path.join(VM_SCRIPTS_DIR, "*"))
     py_ps_scripts = [f for f in glob.glob(os.path.join(SCRIPTS_DIR, "*")) if os.path.isfile(f)] if os.path.exists(SCRIPTS_DIR) else []
     src_files = [f for f in glob.glob(os.path.join(SRC_DIR, "**", "*.py"), recursive=True) if os.path.isfile(f)] if os.path.exists(SRC_DIR) else []
@@ -4352,9 +4352,16 @@ def cmd_pack_vm(prompt_serve: bool = True):
 
         with zipfile.ZipFile(zip_target, "w", zipfile.ZIP_DEFLATED) as zf:
             for pf in pilot_files:
-                arcname = os.path.join("data", "pilot", os.path.basename(pf))
+                arcname = os.path.join("data", "splits", "pilot", os.path.relpath(pf, PILOT_DIR))
                 zf.write(pf, arcname)
                 progress.advance(task)
+
+            pilot_mf = os.path.join(PILOT_DIR, "manifest_pilot.jsonl")
+            if os.path.isfile(pilot_mf):
+                zf.write(pilot_mf, os.path.join("data", "splits", "pilot", "manifest_pilot.jsonl"))
+            sr_file = os.path.join(DATA_DIR, "split_ratios.json")
+            if os.path.isfile(sr_file):
+                zf.write(sr_file, os.path.join("data", "split_ratios.json"))
 
             for vs in vm_script_files:
                 arcname = os.path.join("vm_scripts", os.path.basename(vs))
@@ -5598,7 +5605,7 @@ def cmd_train(subaction: Optional[str] = None):
                 f"[bold yellow]Chưa tìm thấy file đặc trưng tại {feat_csv}.[/]\n\n"
                 f"Quy trình chuẩn:\n"
                 f"1. Chạy gói pilot trong VMware Win10-Lab ([bold]python cli.py pack-vm[/]).\n"
-                f"2. Trích xuất đặc trưng bằng script [italic]export_features.ps1[/] trong VM.\n"
+                f"2. Trích xuất đặc trưng bằng script [italic]scripts/extract_features.ps1[/] trong VM.\n"
                 f"3. Đặt file kết quả [italic]features.csv[/italic] vào [bold]data/[/].\n"
                 f"4. Chạy lại lệnh [bold]python cli.py train[/bold] để sinh bảng Table 4.\n\n"
                 f"[bold cyan]GỢI Ý TỐT NHẤT:[/] Hãy dùng [bold yellow]Kaggle Cloud[/] (đã tích hợp sẵn trong menu này) để train không tốn tài nguyên máy thật!",
