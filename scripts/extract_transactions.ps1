@@ -6,7 +6,8 @@
 param(
     [string]$DataDir = "D:\Project\Light-Weight\data",
     [string]$OutJson = "D:\Project\Light-Weight\data\transactions.json",
-    [string]$TelemetryJsonl = ""
+    [string]$TelemetryJsonl = "",
+    [switch]$TrackBOnly
 )
 
 chcp 65001 | Out-Null
@@ -80,6 +81,7 @@ function Get-AstCommandSet([string]$filePath) {
 $records = New-Object 'System.Collections.Generic.List[object]'
 $hasTrackASource = $false
 
+if (-not $TrackBOnly) {
 # 1. Track A: Thu từ data/splits/{train,val,test}/{benign,malicious}/{full_scripts,execution_oneliners}
 $splitsDir = Join-Path $DataDir "splits"
 if (Test-Path $splitsDir) {
@@ -138,10 +140,11 @@ if (Test-Path $obfDir) {
         }
     }
 }
+}
 
-# Nếu đang chạy trên Host không có data/splits/ cục bộ, giữ lại các bản ghi Track A train/val/test đã kéo từ VMware
+# Nếu không phải TrackBOnly và chạy thiếu data/splits/, giữ lại các bản ghi Track A sẵn có
 $hasObfDir = Test-Path (Join-Path $DataDir "obfuscated")
-if (-not $hasTrackASource -and (Test-Path $OutJson)) {
+if (-not $TrackBOnly -and -not $hasTrackASource -and (Test-Path $OutJson)) {
     try {
         $existing = [System.IO.File]::ReadAllText($OutJson) | ConvertFrom-Json
         foreach ($er in $existing) {
@@ -181,7 +184,10 @@ if (-not [string]::IsNullOrWhiteSpace($TelemetryJsonl) -and (Test-Path $Telemetr
                 commands    = $rawCmds
             })
 
-            $decText = [string]$obj.decoded_script
+            $decText = [string]$obj.deob_script
+            if ([string]::IsNullOrWhiteSpace($decText)) {
+                $decText = [string]$obj.decoded_script
+            }
             if (-not [string]::IsNullOrWhiteSpace($decText) -and $decText -ne [string]$obj.raw_text) {
                 $decCmds = Get-AstCommandSetFromText $decText
                 $records.Add([ordered]@{
@@ -189,6 +195,7 @@ if (-not [string]::IsNullOrWhiteSpace($TelemetryJsonl) -and (Test-Path $Telemetr
                     track       = "fileless_telemetry"
                     surface     = [string]$obj.surface
                     delivery    = [string]$obj.delivery
+                    deob_tier   = if ($obj.deob_tier) { [string]$obj.deob_tier } else { "host_static_unwrap" }
                     repo        = [string]$obj.repo
                     scheme      = [string]$obj.delivery
                     stage_state = "unwrapped"

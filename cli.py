@@ -1330,10 +1330,28 @@ def cmd_status():
     else:
         st2 = "[bold red]CHƯA ĐÓNG GÓI (Cần pack-vm)[/]"
     pipe_table.add_row(
-        "Stage 2: Obfuscation",
-        "Invoke-Obfuscation S1-S4 & C# Deobfuscator",
+        "Stage 2: Obf & Deob",
+        "VMware S1-S4 & C# Deob (--stdin Track A+B)",
         "data/obfuscated_results.zip" if has_obf_zip else f"data/obfuscated ({obf_pairs:,} .ps1)",
         st2
+    )
+
+    # Track B Telemetry row
+    tel_jsonl_p = os.path.join(DATA_DIR, "telemetry_corpus.jsonl")
+    tx_b_p = os.path.join(DATA_DIR, "transactions_track_b.json")
+    has_tel_jsonl = os.path.exists(tel_jsonl_p)
+    n_tel = sum(1 for _ in open(tel_jsonl_p, "r", encoding="utf-8")) if has_tel_jsonl else 0
+    if os.path.exists(tx_b_p) or (pipe_state.get("has_t6") and has_tel_jsonl):
+        st_tb = f"[bold green]READY ({n_tel:,} telemetry)[/]"
+    elif has_tel_jsonl:
+        st_tb = f"[bold yellow]JSONL READY ({n_tel:,}) — Cần detect[/]"
+    else:
+        st_tb = "[dim yellow]Chưa tạo (chạy trong VMware hoặc 'telemetry')[/]"
+    pipe_table.add_row(
+        "Track B: Fileless",
+        "4688 Cmdline (-Enc/GZip) & 4104 RAM",
+        "data/telemetry_corpus.jsonl" if has_tel_jsonl else "VMware / transactions.json",
+        st_tb,
     )
 
     # Phase 3: Theo dõi trạng thái khớp dữ liệu/cấu hình hiện tại
@@ -1366,12 +1384,12 @@ def cmd_status():
         st4 = "[dim yellow]PENDING (Cần hoàn thành Stage 2 & 3)[/]"
     pipe_table.add_row(
         "Stage 4: Detection",
-        "Algorithm 1 AST Sim (T5) & FP-Growth (T6)",
-        "results/evaluation/table5_similarity.csv",
+        "AST Sim (T5) & OOA Track A+B (T6A/T6C)",
+        "results/evaluation/detection_report.json",
         st4
     )
 
-    console.print(Panel(pipe_table, title="[bold]4 Core Research Phases (Li et al., CCS '19)[/]", box=box.ROUNDED, border_style="cyan"))
+    console.print(Panel(pipe_table, title="[bold]Dual-Track Research Pipeline (Track A: CCS '19 · Track B: Fileless)[/]", box=box.ROUNDED, border_style="cyan"))
     if pipe_state["has_unfinished_run"]:
         console.print("[yellow]⚠ Active workspace có kết quả chạy dở hoặc chưa đồng bộ với cấu hình/dữ liệu mới:[/]")
         for r in pipe_state["reasons"]:
@@ -2362,18 +2380,37 @@ def cmd_telemetry(fetch_online: bool = False, evtx_jsonl: str = "", max_per_clas
         or "powershell"
     )
     out_tx = os.path.join(DATA_DIR, "transactions.json")
-    console.print("[cyan][*] Đang trích AST transactions (Parser::ParseInput trong RAM)...[/]")
+    out_tx_b = os.path.join(DATA_DIR, "transactions_track_b.json")
+    console.print("[cyan][*] Đang trích AST transactions cho Track B (Parser::ParseInput thuần trong RAM)...[/]")
     subprocess.run(
         [
             ps_exe, "-NoProfile", "-ExecutionPolicy", "Bypass",
             "-File", tx_ps1,
             "-DataDir", DATA_DIR,
-            "-OutJson", out_tx,
+            "-OutJson", out_tx_b,
             "-TelemetryJsonl", out_jsonl,
+            "-TrackBOnly",
         ],
         check=False,
     )
-    console.print(f"[bold green]✔ Đã sẵn sàng Track B Telemetry tại:[/] [cyan]{out_jsonl}[/] & [cyan]{out_tx}[/]")
+    if os.path.exists(out_tx_b):
+        with open(out_tx_b, "r", encoding="utf-8") as fp:
+            track_b_recs = json.load(fp)
+        track_a_recs = []
+        tx_target = out_tx
+        pulled_tx = os.path.join(VM_PULLED_DIR, "transactions.json")
+        src_tx = pulled_tx if os.path.exists(pulled_tx) else out_tx
+        if os.path.exists(src_tx):
+            with open(src_tx, "r", encoding="utf-8") as fp:
+                track_a_recs = [r for r in json.load(fp) if r.get("track") != "fileless_telemetry"]
+        merged = track_a_recs + track_b_recs
+        with open(tx_target, "w", encoding="utf-8") as fp:
+            json.dump(merged, fp, ensure_ascii=False)
+        if os.path.exists(pulled_tx):
+            with open(pulled_tx, "w", encoding="utf-8") as fp:
+                json.dump(merged, fp, ensure_ascii=False)
+        console.print(f"[bold green]✔ Đã gộp {len(track_a_recs):,} bản ghi Track A + {len(track_b_recs):,} bản ghi Track B ➔[/] [cyan]{tx_target}[/]")
+    console.print(f"[bold green]✔ Đã sẵn sàng Track B Telemetry tại:[/] [cyan]{out_jsonl}[/]")
 
 
 def _print_git_sync_legend(context: str = "push_check") -> None:
@@ -4597,12 +4634,15 @@ def render_vm_upload_tree(session_tag: Optional[str] = None):
 
 
 def _route_extracted_artifacts(extract_root: str):
-    """Route pulled clean artifacts into unified results/vm_pulled and results/evaluation."""
+    """Route pulled clean artifacts into unified results/vm_pulled, data/, and results/evaluation."""
     os.makedirs(VM_PULLED_DIR, exist_ok=True)
     os.makedirs(EVAL_DIR, exist_ok=True)
     os.makedirs(DATA_DIR, exist_ok=True)
 
-    pulled_names = {"features.csv", "DATA_CARD.md", "SPLIT_SUMMARY.md", "transactions.json"}
+    pulled_names = {
+        "features.csv", "DATA_CARD.md", "TELEMETRY_CARD.md", "SPLIT_SUMMARY.md",
+        "transactions.json", "deob_timings.csv", "deob_telemetry_timings.csv",
+    }
     for root, _, files in os.walk(extract_root):
         for fn in files:
             src = os.path.join(root, fn)
@@ -4610,10 +4650,10 @@ def _route_extracted_artifacts(extract_root: str):
                 dst = os.path.join(VM_PULLED_DIR, fn)
                 if os.path.abspath(src) != os.path.abspath(dst):
                     shutil.copy2(src, dst)
-                if fn == "features.csv":
-                    feat_dst = os.path.join(DATA_DIR, "features.csv")
-                    if os.path.abspath(src) != os.path.abspath(feat_dst):
-                        shutil.copy2(src, feat_dst)
+                if fn in ("features.csv", "transactions.json", "TELEMETRY_CARD.md", "deob_timings.csv", "deob_telemetry_timings.csv"):
+                    data_dst = os.path.join(DATA_DIR, fn)
+                    if os.path.abspath(src) != os.path.abspath(data_dst):
+                        shutil.copy2(src, data_dst)
             elif fn.startswith("table") or fn == "lr_weights.json":
                 dst = os.path.join(EVAL_DIR, fn)
                 if os.path.abspath(src) != os.path.abspath(dst):
@@ -5806,7 +5846,7 @@ def cmd_detect():
             "full_scripts": "3b. Kịch bản đầy đủ (Full scripts)",
         }
         for g_name, gm in det_res.get("by_granularity", {}).items():
-            _add_det_row(gran_labels.get(g_name, f"  • {g_name}"), gm)
+            _add_det_row(d_tbl, gran_labels.get(g_name, f"  • {g_name}"), gm)
         console.print(d_tbl)
 
         fn_a = det_res.get("fn_error_taxonomy") or {}
@@ -5825,12 +5865,12 @@ def cmd_detect():
                 _add_det_row(tb_tbl, "    • Cân bằng 1:1 (Sau Unwrap)", tb["balanced_1to1"])
             tb_tbl.add_section()
             for sf_k, sf_m in tb["before_unwrap"].get("by_surface", {}).items():
-                _add_det_row(f"2a. Surface {sf_k} (Trước Unwrap)", sf_m)
+                _add_det_row(tb_tbl, f"2a. Surface {sf_k} (Trước Unwrap)", sf_m)
             for sf_k, sf_m in tb["after_unwrap"].get("by_surface", {}).items():
-                _add_det_row(f"2b. Surface {sf_k} (Sau Unwrap)", sf_m)
+                _add_det_row(tb_tbl, f"2b. Surface {sf_k} (Sau Unwrap)", sf_m)
             tb_tbl.add_section()
             for dv_k, dv_m in tb["after_unwrap"].get("by_scheme", {}).items():
-                _add_det_row(f"3. Delivery: {dv_k} (Sau Unwrap)", dv_m)
+                _add_det_row(tb_tbl, f"3. Delivery: {dv_k} (Sau Unwrap)", dv_m)
             console.print(tb_tbl)
             fn_b = tb["after_unwrap"].get("fn_error_taxonomy") or {}
             if any(fn_b.values()):
@@ -6039,19 +6079,22 @@ def generate_experiment_report(render_ui: bool = True, snapshot: Optional[str] =
         except Exception:
             pass
 
-    tx_counts = {"train_val": 0, "train_val_mal": 0, "test_clean": 0, "deob_unseen": 0}
+    tx_counts = {"train_val": 0, "train_val_mal": 0, "test_clean": 0, "deob_unseen": 0, "track_b": 0}
     tx_path = _first_existing(os.path.join(VM_PULLED_DIR, "transactions.json"), os.path.join(DATA_DIR, "transactions.json"))
     if tx_path:
         try:
             recs = json.load(open(tx_path, "r", encoding="utf-8"))
-            tr_recs = [r for r in recs if r.get("split") in ("train", "val")]
-            te_recs = [r for r in recs if r.get("split") == "test"]
+            recs_a = [r for r in recs if (r.get("track") or "repro_ccs19") == "repro_ccs19"]
+            recs_b = [r for r in recs if r.get("track") == "fileless_telemetry"]
+            tr_recs = [r for r in recs_a if r.get("split") in ("train", "val")]
+            te_recs = [r for r in recs_a if r.get("split") == "test"]
             te_ids = {r.get("id") for r in te_recs if r.get("id")}
-            du_recs = [r for r in recs if r.get("split") == "deob_test" and str(r.get("id", "")).rsplit("_S", 1)[0] in te_ids]
+            du_recs = [r for r in recs_a if r.get("split") == "deob_test" and str(r.get("id", "")).rsplit("_S", 1)[0] in te_ids]
             tx_counts["train_val"] = len(tr_recs)
             tx_counts["train_val_mal"] = sum(1 for r in tr_recs if r.get("category") == "malicious")
             tx_counts["test_clean"] = len(te_recs)
             tx_counts["deob_unseen"] = len(du_recs)
+            tx_counts["track_b"] = len(recs_b)
         except Exception:
             pass
 
@@ -6163,10 +6206,16 @@ def generate_experiment_report(render_ui: bool = True, snapshot: Optional[str] =
             f"{t5_cnt:,} cặp" if t5_data else "Chưa chạy",
         )
         b0.add_row(
-            "Stage 4 · Luật OOA (T6)",
+            "Stage 4 · Luật OOA (T6 Track A)",
             "Train FP-Growth | Test tách kho",
             f"{tx_counts['train_val']:,} ({tx_counts['train_val_mal']} độc) | {n_eval_ooa:,} ({tx_counts['test_clean']:,} + {tx_counts['deob_unseen']:,})",
         )
+        if tx_counts.get("track_b", 0) > 0:
+            b0.add_row(
+                "Track B · Telemetry Fileless",
+                "4688 Cmdline & 4104 RAM (JSONL)",
+                f"{tx_counts['track_b']:,} bản ghi AST (Raw + Unwrapped)",
+            )
         console.print(b0)
 
         # Table 4
@@ -6394,7 +6443,8 @@ def generate_experiment_report(render_ui: bool = True, snapshot: Optional[str] =
         f"| Stage 2 (Làm rối & Giải rối) | Gói `obfuscated_results.zip` | {obf_zip_orig:,} script gốc -> {obf_zip_deob:,} biến thể `*_deob.ps1` |",
         f"| Stage 3 (Đầu vào Table 4) | `data/features.csv` | {n_feat_rows:,} mẫu ({n_feat_orig:,} sạch / {n_feat_obf:,} rối) x {n_feat_cols} đặc trưng AST |",
         f"| Stage 4 (Table 5 — AST Similarity) | Cặp `(original.ps1, *_deob.ps1)` đọc trong RAM | {t5_cnt:,} cặp |",
-        f"| Stage 4 (Table 6 — Phát hiện OOA) | Tập huấn luyện khai phá luật / Tập kiểm thử tách kho mã nguồn | {tx_counts['train_val']:,} mẫu ({tx_counts['train_val_mal']} độc) / {n_eval_ooa:,} mẫu ({tx_counts['test_clean']:,} gốc + {tx_counts['deob_unseen']:,} giải rối) |",
+        f"| Stage 4 (Table 6A — Track A OOA) | Tập huấn luyện khai phá luật / Tập kiểm thử tách kho mã nguồn | {tx_counts['train_val']:,} mẫu ({tx_counts['train_val_mal']} độc) / {n_eval_ooa:,} mẫu ({tx_counts['test_clean']:,} gốc + {tx_counts['deob_unseen']:,} giải rối) |",
+        *( [f"| Track B (Table 6C — Telemetry Fileless) | Bản ghi AST `cmdline_4688` + `scriptblock_4104` (Raw & Unwrapped) | {tx_counts.get('track_b', 0):,} bản ghi |"] if tx_counts.get("track_b", 0) > 0 else [] ),
         "",
         f"## Bảng 1 (Table 4): Phân loại script SẠCH (nhãn 0) vs script BỊ LÀM RỐI (nhãn 1) — {t4_source}",
         "> **Mục tiêu:** Bước lọc đầu vào cho bộ giải mã (KHÔNG phải bài toán phát hiện mã độc). Bài báo gốc báo cáo 2 chỉ số chính là **True Positive Rate (TPR)** và **False Positive Rate (FPR)**.",
@@ -7063,26 +7113,26 @@ def cmd_interactive():
     menu_text = (
         "[bold cyan]BƯỚC 1: THIẾT LẬP & ĐỒNG BỘ MÃ NGUỒN[/]\n"
         "  [bold yellow]1[/] hoặc [bold white]config[/]        : Cấu hình Kaggle Credentials, GitHub Token & VMware\n"
-        "  [bold yellow]2[/] hoặc [bold white]status[/]        : Xem Dashboard tổng quan hệ thống, dataset & Git\n"
+        "  [bold yellow]2[/] hoặc [bold white]status[/]        : Xem Dashboard Track A + Track B, dataset & Git\n"
         "  [bold yellow]3[/] hoặc [bold white]git-sync[/]      : Đồng bộ an toàn mã nguồn lên GitHub (loại trừ .md & data)\n"
-        "  [bold yellow]f[/] hoặc [bold white]flow[/]          : [bold magenta]Sơ đồ luồng dữ liệu S1–S4, VMware, Kaggle & chú giải CCS '19[/]\n\n"
-        "[bold cyan]BƯỚC 2: CẦU NỐI VMWARE (ĐẨY TOOLKIT & KÉO FILE SẠCH VỀ HOST)[/]\n"
-        "  [bold yellow]4[/] hoặc [bold white]pack-vm[/]       : Đóng gói toolkit 2×2, script & C# engine sang [dim]results/vm_bridge/[/]\n"
+        "  [bold yellow]f[/] hoặc [bold white]flow[/]          : [bold magenta]Sơ đồ 2 Track (Track A CCS '19 + Track B Fileless), VMware & chú giải[/]\n\n"
+        "[bold cyan]BƯỚC 2: CẦU NỐI VMWARE (CHẠY TRACK A & TRACK B AN TOÀN TRONG VM)[/]\n"
+        "  [bold yellow]4[/] hoặc [bold white]pack-vm[/]       : Đóng gói toolkit Track A+B, script & C# engine (--stdin) sang VM\n"
         "  [bold yellow]5[/] hoặc [bold white]serve[/]         : [bold green]Bật Server 2 chiều cho VMware — nhấn Enter kéo file sạch về Host[/]\n"
         "  [bold yellow]v[/] hoặc [bold white]vmware[/]        : Kiểm tra hạ tầng VMware Win10-Lab & hướng dẫn cài đặt / kết nối\n\n"
-        "[bold cyan]BƯỚC 3: KAGGLE CLOUD & ĐÁNH GIÁ (TABLE 4, 5, 6)[/]\n"
+        "[bold cyan]BƯỚC 3: KAGGLE CLOUD & ĐÁNH GIÁ (TABLE 4, 5, 6A/6C)[/]\n"
         "  [bold yellow]6[/] hoặc [bold white]train[/]         : Đẩy Dataset + Notebook lên Kaggle Cloud (hoặc train Table 4 cục bộ)\n"
-        "  [bold yellow]7[/] hoặc [bold white]detect[/]        : Đánh giá AST Similarity (Table 5) & FP-Growth OOA (Table 6)\n\n"
-        "[bold cyan]TIỆN ÍCH KẾT QUẢ[/]\n"
-        "  [bold yellow]8[/] hoặc [bold white]tree[/]          : [bold green]Xem cây thư mục 2×2 & results/ (gồm Archive Snapshots)[/]\n"
+        "  [bold yellow]7[/] hoặc [bold white]detect[/]        : Đánh giá Table 5 (Health Gate) & Table 6A/6C (Track A + Track B OOA)\n\n"
+        "[bold cyan]TIỆN ÍCH DỮ LIỆU & KẾT QUẢ[/]\n"
+        "  [bold yellow]8[/] hoặc [bold white]tree[/]          : [bold green]Xem cây thư mục dữ liệu & results/ (gồm Archive Snapshots)[/]\n"
         "  [bold yellow]9[/] hoặc [bold white]clean-results[/] : [bold yellow]Quản lý / khôi phục / dọn dẹp phiên bản kết quả trên Host[/]\n"
-        "  [bold yellow]10[/] hoặc [bold white]report[/]       : [bold cyan]Xem trọn bộ Bảng số liệu (Track A + Track B), chú giải & Snapshot[/]\n"
-        "  [bold yellow]t[/]  hoặc [bold white]telemetry[/]    : [bold magenta]Xây Track B Fileless & Non-Staged Telemetry (Event 4688/4104)[/]\n\n"
+        "  [bold yellow]10[/] hoặc [bold white]report[/]       : [bold cyan]Xem trọn bộ Bảng số liệu (Track A + Track B), lỗi FN & Snapshot[/]\n"
+        "  [bold yellow]t[/]  hoặc [bold white]telemetry[/]    : [bold magenta]Tạo Track B Fileless tĩnh trên Host (khuyến nghị chạy trong VMware)[/]\n\n"
         "[dim]TIỆN ÍCH:[/] [cyan]remote[/] (pull Git) | [cyan]watch[/] (theo dõi code/data 2.5s) | [cyan]check[/] (tiền điều kiện) | [cyan]deps[/] | [cyan]reload[/] | [cyan]menu[/] | [cyan]exit[/]"
     )
     console.print(Panel(
         menu_text,
-        title="[bold cyan]LIGHT-WEIGHT HOST CLI — Chọn số 1-10, f (flow) hoặc gõ tên lệnh[/]",
+        title="[bold cyan]LIGHT-WEIGHT HOST CLI — Chọn số 1-10, f (flow), t (telemetry) hoặc gõ lệnh[/]",
         box=box.ROUNDED,
         border_style="cyan"
     ))
@@ -7133,7 +7183,7 @@ def cmd_interactive():
                 elif base_cmd in ["menu", "help", "h"]:
                     console.print(Panel(
                         menu_text,
-                        title="[bold cyan]LIGHT-WEIGHT HOST CLI — Chọn số 1-9 hoặc gõ tên lệnh[/]",
+                        title="[bold cyan]LIGHT-WEIGHT HOST CLI — Chọn số 1-10, f (flow), t (telemetry) hoặc gõ lệnh[/]",
                         box=box.ROUNDED,
                         border_style="cyan"
                     ))

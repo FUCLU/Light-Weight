@@ -65,16 +65,18 @@ function Show-VmDataSummary {
     Write-Host ("                  malicious/full = {0} | malicious/oneliner = {1}" -f (Get-Ps1Count "data\malicious\full_scripts"), (Get-Ps1Count "data\malicious\execution_oneliners")) -ForegroundColor Red
     Write-Host ("  • Tập chia    : train = {0} | val = {1} | test = {2} | pilot = {3}" -f (Get-Ps1Count "data\splits\train"), (Get-Ps1Count "data\splits\val"), (Get-Ps1Count "data\splits\test"), (Get-Ps1Count "data\splits\pilot")) -ForegroundColor Yellow
     $featStatus = if (Test-Path (Join-Path $RootDir "data\features.csv")) { "ĐÃ CÓ (data\features.csv)" } else { "Chưa có" }
-    Write-Host ("  • Làm rối/Feat: obfuscated = {0} files | features.csv = {1}" -f (Get-Ps1Count "data\obfuscated"), $featStatus) -ForegroundColor Magenta
+    $telStatus = if (Test-Path (Join-Path $RootDir "data\telemetry_corpus.jsonl")) { "ĐÃ CÓ (Track B JSONL)" } else { "Chưa có" }
+    Write-Host ("  • Làm rối/Feat: obfuscated = {0} files | features.csv = {1} | Track B = {2}" -f (Get-Ps1Count "data\obfuscated"), $featStatus, $telStatus) -ForegroundColor Magenta
 }
 
 function Invoke-VmCollect {
     Initialize-2x2Layout
-    Write-Host "`n--- THU THẬP DỮ LIỆU TRONG VM ---" -ForegroundColor Yellow
+    Write-Host "`n--- THU THẬP DỮ LIỆU TRONG VM (AN TOÀN, KHÔNG BỊ DEFENDER HOST CHẶN) ---" -ForegroundColor Yellow
     Write-Host "  1. Cào Benign từ GitHub (collect_benign.py -> data\benign_raw\)"
-    Write-Host "  2. Cào Malicious từ nguồn CCS '19 (collect_malicious.py -> data\malicious_raw\)"
+    Write-Host "  2. Cào Malicious từ nguồn CCS '19 + Atomic YAML (collect_malicious.py -> data\malicious_raw\)"
     Write-Host "  3. Cào CẢ HAI (Benign + Malicious)"
-    $c = Read-Host "Chọn (1/2/3, Enter để bỏ qua)"
+    Write-Host "  4. Cào Track B Online (Atomic Red Team YAML + CI/CD Benign -> telemetry_corpus.jsonl)"
+    $c = Read-Host "Chọn (1/2/3/4, Enter để bỏ qua)"
     if ($c -eq "1" -or $c -eq "3") {
         $maxRepos = Read-Host "Số repo GitHub Benign tối đa (mặc định 100)"
         if ([string]::IsNullOrWhiteSpace($maxRepos)) { $maxRepos = "100" }
@@ -82,6 +84,9 @@ function Invoke-VmCollect {
     }
     if ($c -eq "2" -or $c -eq "3") {
         python scripts\collect_malicious.py --out-dir data\malicious_raw
+    }
+    if ($c -eq "4") {
+        python scripts\collect_telemetry.py --data-dir data --out data\telemetry_corpus.jsonl --fetch-online
     }
     Show-VmDataSummary
 }
@@ -93,6 +98,8 @@ function Invoke-VmCleanAndSplit {
     if ($LASTEXITCODE -eq 0 -and (Test-Path "data\manifest_clean.jsonl")) {
         Write-Host "`n>>> Đang chia tập Train/Val/Test/Pilot cân bằng 1:1 (split_dataset.py)..." -ForegroundColor Yellow
         python scripts\split_dataset.py --data-dir data --splits-dir data\splits --balance-ratio 1.0 --max-per-repo 80 --archive-malicious
+        Write-Host "`n>>> Đang xây Track B Fileless Telemetry (data\telemetry_corpus.jsonl)..." -ForegroundColor Magenta
+        python scripts\collect_telemetry.py --data-dir data --out data\telemetry_corpus.jsonl
     }
 }
 
@@ -149,13 +156,19 @@ function Invoke-VmObfAndDeob {
         }
     }
 
-    powershell -ExecutionPolicy Bypass -File vm_scripts\deob_batch.ps1 -DeobExe (Join-Path $RootDir "tools\PowershellDeobfuscation.exe") -TargetDir (Join-Path $RootDir "data\obfuscated")
+    $deobExe = Join-Path $RootDir "tools\deobfuscator\PowershellDeobfuscation.exe"
+    if (-not (Test-Path $deobExe)) { $deobExe = Join-Path $RootDir "tools\PowershellDeobfuscation.exe" }
+    powershell -ExecutionPolicy Bypass -File vm_scripts\deob_batch.ps1 -DeobExe $deobExe -TargetDir (Join-Path $RootDir "data\obfuscated")
+    if (Test-Path (Join-Path $RootDir "data\telemetry_corpus.jsonl")) {
+        powershell -ExecutionPolicy Bypass -File vm_scripts\deob_telemetry.ps1 -DeobExe $deobExe -TelemetryJsonl (Join-Path $RootDir "data\telemetry_corpus.jsonl")
+    }
 }
 
 function Invoke-VmExtractFeatures {
     Write-Host "`n>>> Đang trích xuất đặc trưng AST -> data\features.csv & data\transactions.json..." -ForegroundColor Yellow
     $obfBase = Join-Path $RootDir "data\obfuscated"
-    $exePath = Join-Path $RootDir "tools\PowershellDeobfuscation.exe"
+    $exePath = Join-Path $RootDir "tools\deobfuscator\PowershellDeobfuscation.exe"
+    if (-not (Test-Path $exePath)) { $exePath = Join-Path $RootDir "tools\PowershellDeobfuscation.exe" }
     $outCsv = Join-Path $RootDir "data\features.csv"
     if ((Test-Path $obfBase) -and ((Get-ChildItem $obfBase -Recurse -Filter "original.ps1" -File -ErrorAction SilentlyContinue).Count -gt 0)) {
         powershell -ExecutionPolicy Bypass -File scripts\extract_features.ps1 -ObfDir $obfBase -Exe $exePath -OutCsv $outCsv
@@ -171,7 +184,8 @@ function Push-ArtifactsToHost {
     New-Item -ItemType Directory -Path (Join-Path $stageDir "data") -Force | Out-Null
     New-Item -ItemType Directory -Path (Join-Path $stageDir "results") -Force | Out-Null
 
-    $cleanItems = Get-ChildItem -Path (Join-Path $RootDir "data") -Recurse -Include "features.csv","DATA_CARD.md","SPLIT_SUMMARY.md","manifest_*.jsonl","transactions.json" -File -ErrorAction SilentlyContinue
+    # Chỉ đẩy dữ liệu sạch (KHÔNG đẩy telemetry_corpus.jsonl hay mã độc thô về Host để tránh Defender chặn)
+    $cleanItems = Get-ChildItem -Path (Join-Path $RootDir "data") -Recurse -Include "features.csv","DATA_CARD.md","TELEMETRY_CARD.md","SPLIT_SUMMARY.md","manifest_*.jsonl","transactions.json","deob_timings.csv","deob_telemetry_timings.csv" -File -ErrorAction SilentlyContinue
     foreach ($ci in $cleanItems) {
         Copy-Item -Path $ci.FullName -Destination (Join-Path $stageDir ("data\" + $ci.Name)) -Force
     }
@@ -204,11 +218,11 @@ if ($Auto) {
 
 while ($true) {
     Show-VmBanner
-    Write-Host "  [1] Thu thập dữ liệu 2x2 (Benign GitHub / Malicious CCS '19)" -ForegroundColor White
-    Write-Host "  [2] Làm sạch & Chia tập 2x2 (clean + split -> train/val/test/pilot)" -ForegroundColor White
-    Write-Host "  [3] Làm rối S1-S4 & Giải rối C# (pilot / train / all train+val+test)" -ForegroundColor White
-    Write-Host "  [4] Trích xuất đặc trưng AST -> data\features.csv" -ForegroundColor White
-    Write-Host "  [5] Đóng gói file sạch & Đẩy về Server Host" -ForegroundColor Green
+    Write-Host "  [1] Thu thập dữ liệu (Track A 2x2 / Track B Online Atomic + CI/CD)" -ForegroundColor White
+    Write-Host "  [2] Làm sạch & Chia tập 2x2 + Tạo Track B Telemetry (JSONL)" -ForegroundColor White
+    Write-Host "  [3] Làm rối S1-S4 (Track A) & Giải rối C# (Track A + Track B --stdin)" -ForegroundColor White
+    Write-Host "  [4] Trích xuất AST -> features.csv & transactions.json (Track A + B)" -ForegroundColor White
+    Write-Host "  [5] Đóng gói file sạch (không gửi mã độc thô) & Đẩy về Host" -ForegroundColor Green
     Write-Host "  [6] Xem trạng thái & đường dẫn data trên VM (C:\Light-Weight\data)" -ForegroundColor Cyan
     Write-Host "  [A] Chạy tự động bước [3 -> 4 -> 5]" -ForegroundColor Yellow
     Write-Host "  [0] Thoát" -ForegroundColor DarkGray

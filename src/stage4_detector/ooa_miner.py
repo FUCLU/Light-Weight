@@ -330,11 +330,18 @@ def evaluate_dual_track_ooa(
                 tb_test_unwrapped.append(unw_v)
 
         if tb_train_unwrapped and tb_test_unwrapped:
+            # Include Track A train/val benign scripts (strictly zero overlap with test repos)
+            # so OOA rule mining filters out generic .NET/PowerShell benign idioms.
+            test_repos_b = {str(r.get("repo") or "") for r in tb_test_unwrapped if r.get("repo")}
+            bg_benign = [
+                r for r in tr_a
+                if r.get("category") == "benign" and str(r.get("repo") or "") not in test_repos_b
+            ]
             tb_rules_path = output_rules_file.replace(".json", "_track_b.json")
             t6_b = mine_objective_ooa_rules(
-                tb_train_unwrapped,
+                tb_train_unwrapped + bg_benign,
                 min_support=None,
-                min_confidence=min_confidence,
+                min_confidence=0.95,
                 min_mal_support=min_mal_support,
                 output_file=tb_rules_path,
             )

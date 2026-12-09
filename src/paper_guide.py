@@ -67,25 +67,28 @@ def get_flow_detail_sections() -> List[Tuple[str, List[Tuple[str, str]], str]]:
     """Return paper-aligned deep mechanism & Dual-Track walkthrough sections."""
     return [
         (
-            "1. Luồng xử lý 2 Track (Tại sao vừa tái lập CCS '19 vừa xử lý được Fileless?)",
+            "1. Luồng xử lý 2 Track (Phân biệt rõ nơi làm rối, nơi giải mã & nơi chạy tĩnh)",
             [
                 (
-                    "Track A · Stage 1–2 (On-Disk / S1–S4 trong VMware Win10-Lab)",
-                    "Thu thập ➔ làm sạch AST ➔ chia GroupKFold ➔ VMware làm rối S1–S4 và giải rối bằng PowershellDeobfuscation.exe (đã sửa truyền biến AssignmentStatementAst + gỡ IEX cho S2–S4) ➔ xuất obfuscated_results.zip, features.csv (77 feat) và deob_timings.csv.",
+                    "Track A · Tái lập Paper 1 (VMware làm rối S1–S4 + giải mã C#)",
+                    "Host: Stage 1 thu/lọc/chia GroupKFold ➔ pack-vm ➔ serve sang VMware Win10-Lab.\n"
+                    "VMware: obfuscate.ps1 sinh S1–S4 ➔ PowershellDeobfuscation.exe (có emulation) giải mã ra *_deob.ps1 + timings.csv ➔ xuất features.csv & transactions.json về Host.\n"
+                    "Host: chạy Table 4 (LR/RF), Table 5 (AST Sim trong RAM từ zip), Table 6A (OOA Before vs. After).",
                 ),
                 (
-                    "Track B · Telemetry Fileless & Non-Staged (data/telemetry_corpus.jsonl)",
-                    "Thu thập chuỗi lệnh thực thi từ Atomic Red Team (YAML executor: powershell), PayloadsAllTheThings, log EVTX 4104/4688 (nếu có), cùng benign CI/CD inline commands (.github/workflows, Dockerfile, Chocolatey/Winget) và đóng gói đối xứng -EncodedCommand / GZipStream+Base64.",
+                    "Track B · Fileless & Non-Staged (Chạy đồng bộ trong VMware Win10-Lab)",
+                    "• Tại sao nên chạy Track B trong VMware?: Để không bị Windows Defender trên Host chặn khi cào/lưu chuỗi tấn công mới, đồng thời dùng chung động cơ giải mã C# (--stdin) một cách an toàn.\n"
+                    "• Quy trình trong VMware (vm_cli.ps1):\n"
+                    "  [1–2] collect_telemetry.py (--fetch-online nếu lấy Atomic YAML / CI/CD) tạo data/telemetry_corpus.jsonl và chạy Tầng 1 tĩnh cmdline_unwrap (tách cờ + Base64/GZip).\n"
+                    "  [3] deob_telemetry.ps1 chạy Tầng 2 (PowershellDeobfuscation.exe --stdin) cho các payload còn rối -f / SecureString / S1–S4.\n"
+                    "  [4] extract_transactions.ps1 (Parser::ParseInput) xuất bản ghi AST sạch (Raw vs. Unwrapped) vào transactions.json.\n"
+                    "  [5] serve chỉ đẩy file sạch (features.csv, transactions.json, timings, cards) về Host — KHÔNG đẩy telemetry_corpus.jsonl hay mã độc thô về Host.",
                 ),
                 (
-                    "Tiền xử lý CLI Unwrap (src/preprocess/cmdline_unwrap.py)",
-                    "Tách cờ dòng lệnh né tránh (-NoP, -W Hidden, -EP Bypass, -Enc) và giải mã tĩnh Base64 UTF-16LE / GZipStream / DeflateStream trước khi đưa phần body vào ParseInput & OOA — không thực thi payload.",
-                ),
-                (
-                    "Stage 3 & Stage 4 (Host / Kaggle — Đánh giá tách bề mặt & Error Analysis)",
-                    "• Table 4: Phân loại Sạch vs Rối (LR/RF GroupKFold) — đo tỷ lệ đẩy nhầm sang emulator.\n"
+                    "Stage 3 & Stage 4 (Host / Kaggle — Tách bảng & Error Taxonomy)",
+                    "• Table 4: Phân loại Sạch vs Rối (whole-script LR/RF) — đo tỷ lệ đẩy nhầm sang emulator.\n"
                     "• Table 5: Đo phục hồi AST (trước ➔ sau gỡ), Parse Valid, Latency (ms/mẫu) & Stage 2 Health Gate.\n"
-                    "• Table 6: Khai phá luật OOA FP-Growth riêng cho Track A (S1–S4 Before vs. After) và Track B (4688 Raw vs. Unwrapped & 4104 ScriptBlock), kèm phân loại nguyên nhân bỏ sót FN.",
+                    "• Table 6A & 6C: OOA FP-Growth riêng cho Track A và Track B, kèm phân loại 3 nguyên nhân bỏ sót FN (Stage2 chưa gỡ / Staged cradle ngắn / Thiếu luật OOA).",
                 ),
             ],
             "bold bright_green",
@@ -166,33 +169,32 @@ def render_flow_diagram(console) -> int:
     diagram_lines = [
         "[bright_white]┌─────────────────────────────────────────────────────────────────────┐[/]",
         "[bright_white]│ MỤC TIÊU: Tái lập CCS'19 (Track A) + Fileless/Non-Staged (Track B)  │[/]",
-        "[bright_white]│ • Không cần file .ps1: xử lý chuỗi RAM (ParseInput + --stdin)       │[/]",
-        "[bright_white]└──┬──────────────────────────────────────────────────────┬───────────┘[/]",
-        "   [dim]│ [TRACK A · Paper 1]                                  │ [TRACK B · Fileless][/]",
-        "   [dim]▼                                                      ▼[/]",
-        "[cyan]┌────────────────────────────────────┐[/]  [bright_magenta]┌──────────────────────────────┐[/]",
-        "[cyan]│ STAGE 1 · KHO SẠCH (GroupKFold)    │[/]  [bright_magenta]│ TELEMETRY BUILDER (JSONL)    │[/]",
-        "[cyan]│ • Benign GitHub + Malicious Corpus │[/]  [bright_magenta]│ • 4688 Cmdline (-Enc/GZip)   │[/]",
-        "[cyan]│ • manifest_clean ➔ train/val/test  │[/]  [bright_magenta]│ • 4104 ScriptBlock + CI/CD   │[/]",
-        "[cyan]└─────────────────┬──────────────────┘[/]  [bright_magenta]└──────────────┬───────────────┘[/]",
-        "                  [dim]│ pack-vm ➔ serve                    │ cmdline_unwrap (tĩnh)[/]",
-        "                  [dim]▼                                    │ (cờ + Base64/GZip)[/]",
-        "[yellow]┌────────────────────────────────────┐[/]                 [dim]│[/]",
-        "[yellow]│ STAGE 2 · VMWARE WIN10-LAB CÁCH LY │[/]                 [dim]│[/]",
-        "[yellow]│ [S0] ➔ [S1..S4] ➔ C# Deob (Var+IEX)│[/]                 [dim]│[/]",
-        "[yellow]│ • zip + 77 AST feat + timings.csv  │[/]                 [dim]│[/]",
-        "[yellow]└────────┬─────────────────┬─────────┘[/]                 [dim]│[/]",
-        "         [dim]│ features.csv    │ zip                         │[/]",
-        "         [dim]▼                 ▼                           ▼[/]",
-        "[magenta]┌────────────────┐[/] [bright_cyan]┌─────────────────┐[/] [green]┌─────────────────────────────┐[/]",
-        "[magenta]│STAGE 3·TABLE 4 │[/] [bright_cyan]│STAGE 4a·TABLE 5 │[/] [green]│STAGE 4b·TABLE 6 (OOA)       │[/]",
-        "[magenta]│• LR (+RF) KFold│[/] [bright_cyan]│• AST Sim/Latency│[/] [green]│• Track A: Before vs After   │[/]",
-        "[magenta]│• Lọc Rối/Sạch  │[/] [bright_cyan]│• Stage2 Health  │[/] [green]│• Track B: 4688 & 4104       │[/]",
-        "[magenta]│  (Whole-script)│[/] [bright_cyan]│• Parse Valid %  │[/] [green]│• FN Error Taxonomy          │[/]",
-        "[magenta]└────────┬───────┘[/] [bright_cyan]└────────┬────────┘[/] [green]└──────────────┬──────────────┘[/]",
-        "         [dim]└──────────────────┴────────────────────────┘[/]",
-        "                            [dim]▼[/]",
-        "       [bold green]results/evaluation/ (Active) ⇄ results/runs/<ngày-giờ>/[/]",
+        "[bright_white]│ • Thu thập / Làm rối / Emulation chạy TRONG VMWARE (không bị chặn)  │[/]",
+        "[bright_white]│ • Host chỉ nhận file sạch (features.csv + transactions.json)        │[/]",
+        "[bright_white]└──┬──────────────────────────────────────────────────────────────────┘[/]",
+        "   [dim]│ pack-vm (vm_pilot_package.zip) ➔ serve[/]",
+        "   [dim]▼[/]",
+        "[yellow]┌─────────────────────────────────────────────────────────────────────┐[/]",
+        "[yellow]│ VMWARE WIN10-LAB CÁCH LY (vm_cli.ps1 — Đồng bộ Track A & Track B)   │[/]",
+        "[yellow]│ [TRACK A · Paper 1]                │ [TRACK B · Fileless Telemetry] │[/]",
+        "[yellow]│ • collect ➔ clean ➔ split 2×2      │ • Atomic YAML + CI/CD + 4104   │[/]",
+        "[yellow]│ • obfuscate.ps1 (S1..S4)           │ • Tầng 1: cmdline_unwrap tĩnh  │[/]",
+        "[yellow]│ • deob_batch.ps1 (C# Emulation)    │ • Tầng 2: deob_telemetry --stdin│[/]",
+        "[yellow]├────────────────────────────────────┴────────────────────────────────┤[/]",
+        "[yellow]│ Trích chung: extract_features (77 AST) + extract_transactions (RAM) │[/]",
+        "[yellow]│ POST /upload ➔ Host chỉ nhận file SẠCH (không gửi mã độc thô)       │[/]",
+        "[yellow]└──────────┬──────────────────────────┬───────────────────────────────┘[/]",
+        "           [dim]│ features.csv             │ zip + transactions.json[/]",
+        "           [dim]▼                          ▼[/]",
+        "[magenta]┌──────────────────┐[/]  [bright_cyan]┌────────────────────┐[/]  [green]┌───────────────────────┐[/]",
+        "[magenta]│STAGE 3 · TABLE 4 │[/]  [bright_cyan]│STAGE 4a · TABLE 5  │[/]  [green]│STAGE 4b · TABLE 6A/6C │[/]",
+        "[magenta]│• LR (+RF) KFold  │[/]  [bright_cyan]│• AST Sim & Latency │[/]  [green]│• Track A: S1–S4 OOA   │[/]",
+        "[magenta]│• Lọc Rối vs Sạch │[/]  [bright_cyan]│• Stage2 Health Gate│[/]  [green]│• Track B: 4688 & 4104 │[/]",
+        "[magenta]│  (Whole-script)  │[/]  [bright_cyan]│• Parse Valid %     │[/]  [green]│• FN Error Taxonomy    │[/]",
+        "[magenta]└────────┬─────────┘[/]  [bright_cyan]└─────────┬──────────┘[/]  [green]└───────────┬───────────┘[/]",
+        "         [dim]└──────────────────────┴───────────────────────┘[/]",
+        "                                [dim]▼[/]",
+        "        [bold green]results/evaluation/ (Active) ⇄ results/runs/<ngày-giờ>/[/]",
     ]
     notes = [
         "• Track A (CCS '19) & Track B (Fileless/Non-Staged) được báo cáo tách biệt, không trộn số đo khác thiết lập.",
