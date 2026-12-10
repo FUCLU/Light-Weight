@@ -1602,15 +1602,83 @@ def cmd_status():
     console.print("[dim]➔ Lệnh hữu ích: [bold green]r[/] (resume bước tiếp) | [bold cyan]p[/] (profile) | [bold green]8 tree[/] | [bold yellow]check[/] | [bold blue]v[/] (vmware) | [bold magenta]f[/] (flow) | [bold cyan]10 report[/] | [bold red]reset[/][/]\n")
 
 
-def verify_stage3_prerequisites(interactive: bool = True) -> bool:
-    """Kiểm tra xem Stage 2 đã tạo features.csv thật chưa trước khi chạy Stage 3 (không dùng dữ liệu giả lập)."""
+def _find_powershell_exe() -> Optional[str]:
+    """Return an available PowerShell executable path (pwsh or Windows PowerShell 5.1)."""
+    for cand in (
+        shutil.which("pwsh"),
+        shutil.which("powershell"),
+        r"C:\Windows\System32\WindowsPowerShell\v1.0\powershell.exe",
+    ):
+        if cand and (os.path.isfile(cand) or shutil.which(cand)):
+            return cand
+    return None
+
+
+def _preflight_stage_prereqs(
+    stage_label: str,
+    required_files: Optional[List[Tuple[str, str]]] = None,
+    required_modules: Optional[List[Tuple[str, str]]] = None,
+    extra_checks: Optional[List[Tuple[bool, str, str]]] = None,
+) -> bool:
+    """Validate required scripts/files, Python modules, and tools before running a Light-Weight stage."""
+    missing = []
+    for fpath, hint in (required_files or []):
+        if not os.path.exists(fpath):
+            try:
+                disp_p = os.path.relpath(fpath, BASE_DIR)
+            except ValueError:
+                disp_p = fpath
+            missing.append((disp_p, "File / Script", hint))
+    for mod_name, hint in (required_modules or []):
+        if importlib.util.find_spec(mod_name) is None:
+            missing.append((mod_name, "Python Package", hint))
+    for ok_flag, label, hint in (extra_checks or []):
+        if not ok_flag:
+            missing.append((label, "Prerequisite", hint))
+
+    if not missing:
+        return True
+
+    tbl = Table(box=box.ROUNDED, header_style="bold red", expand=False)
+    tbl.add_column("Thành phần thiếu", style="bold yellow")
+    tbl.add_column("Loại", style="cyan")
+    tbl.add_column("Cách khắc phục", style="white")
+    for name, kind, hint in missing:
+        tbl.add_row(name, kind, hint)
+    console.print(Panel(
+        tbl,
+        title=f"[bold red]✘ Preflight Thất Bại — {stage_label}[/]",
+        subtitle="[dim]Đã dừng trước khi chạy để tránh lỗi giữa chừng[/]",
+        box=box.ROUNDED,
+        border_style="red",
+    ))
+    return False
+
+
+def verify_stage3_prerequisites(interactive: bool = True, mode: str = "any") -> bool:
+    """Kiểm tra Stage 2 (features.csv có dữ liệu thật), thư viện ML (local), và Kaggle auth (cloud)."""
     feat_csv = _first_existing(os.path.join(DATA_DIR, "features.csv"), os.path.join(VM_PULLED_DIR, "features.csv"))
     has_feat = feat_csv is not None
+    feat_rows = 0
+    if has_feat:
+        try:
+            with open(feat_csv, "r", encoding="utf-8", errors="ignore") as f:
+                feat_rows = max(0, sum(1 for ln in f if ln.strip()) - 1)
+        except OSError:
+            feat_rows = 0
 
-    if not has_feat:
+    if not has_feat or feat_rows == 0:
+        if has_feat:
+            try:
+                feat_disp = os.path.relpath(feat_csv, BASE_DIR)
+            except ValueError:
+                feat_disp = feat_csv
+            reason_line = f"  • File [cyan]{feat_disp}[/]: [red]✘ Đang rỗng (0 dòng dữ liệu)[/]\n\n"
+        else:
+            reason_line = "  • File [cyan]data/features.csv[/] (hoặc [cyan]results/vm_pulled/features.csv[/]): [red]✘ Chưa có[/]\n\n"
         console.print(Panel(
             "[bold red]✘ THIẾU DỮ LIỆU THẬT ĐẦU VÀO CHO STAGE 3 (PRE-FLIGHT CHECK):[/]\n\n"
-            "  • File [cyan]data/features.csv[/] (hoặc [cyan]results/vm_pulled/features.csv[/]): [red]✘ Chưa có[/]\n\n"
+            f"{reason_line}"
             "[bold white]Giải thích:[/]\n"
             "Stage 3 chỉ huấn luyện trên đặc trưng AST thật trích xuất từ Stage 2 (VMware), "
             "hệ thống đã tắt hoàn toàn nhánh giả lập (synthetic) để tránh sai lệch kết quả.\n\n"
@@ -1621,9 +1689,27 @@ def verify_stage3_prerequisites(interactive: bool = True) -> bool:
             box=box.ROUNDED,
             border_style="red"
         ))
-        if interactive:
+        if interactive and sys.stdin.isatty():
             Prompt.ask("\n[dim]Nhấn Enter để quay lại...[/]", default="")
         return False
+
+    if mode == "local":
+        return _preflight_stage_prereqs(
+            "Stage 3 Local Training",
+            required_modules=[
+                ("numpy", "pip install numpy"),
+                ("pandas", "pip install pandas"),
+                ("sklearn", "pip install scikit-learn"),
+            ],
+        )
+
+    if mode in ("push", "pull", "run-all"):
+        import manage_kaggle
+        ok_k, _ = manage_kaggle.preflight_kaggle(
+            require_notebook=(mode in ("push", "run-all")),
+            features_csv=(feat_csv if mode in ("push", "run-all") else None),
+        )
+        return ok_k
     return True
 
 
@@ -2409,6 +2495,15 @@ def cmd_collect(max_repos: Optional[int] = None, token: Optional[str] = None):
         return
     if _choose_execution_mode("Thu thập dữ liệu Benign & Malicious (collect)") != "host":
         return
+    if not _preflight_stage_prereqs(
+        "Stage 1.1 (collect)",
+        required_files=[
+            (os.path.join(SCRIPTS_DIR, "collect_benign.py"), "Thiếu script thu thập benign"),
+            (os.path.join(SCRIPTS_DIR, "collect_malicious.py"), "Thiếu script thu thập malicious"),
+        ],
+        required_modules=[("requests", "pip install requests")],
+    ):
+        return
     cfg = load_config()
     console.print(Panel(
         "[bold cyan]── STAGE 1.1: THU THẬP SCRIPT TỪ GITHUB (BENIGN / MALICIOUS) ────[/]\n"
@@ -2484,6 +2579,26 @@ def cmd_collect(max_repos: Optional[int] = None, token: Optional[str] = None):
     if gh_token:
         env["GITHUB_TOKEN"] = gh_token
 
+    try:
+        import requests as _req
+        hdrs = {"Authorization": f"Bearer {gh_token}"} if gh_token else {}
+        rl = _req.get("https://api.github.com/rate_limit", headers=hdrs, timeout=6)
+        if rl.status_code == 401:
+            console.print("[bold red]✘ GitHub Token không hợp lệ (HTTP 401).[/] Hãy cập nhật hoặc xóa token trong `config.json`.")
+            return
+        if rl.status_code == 200:
+            core = (rl.json().get("resources") or {}).get("core") or {}
+            rem = core.get("remaining")
+            lim = core.get("limit")
+            if rem is not None and int(rem) < 5:
+                console.print(f"[bold red]✘ GitHub API rate-limit gần cạn ({rem}/{lim}).[/] Hãy thêm GitHub Token hoặc thử lại sau.")
+                return
+            if rem is not None:
+                console.print(f"[dim]✔ Preflight GitHub API OK (quota còn {rem}/{lim}).[/]")
+    except Exception as exc:
+        console.print(f"[bold red]✘ Không kết nối được GitHub API (api.github.com):[/] {exc}")
+        return
+
     console.print(f"\n[bold green]Bắt đầu thu thập từ {num_repos} repos GitHub...[/]\n")
     p = subprocess.run(cmd, env=env)
     if p.returncode == 0:
@@ -2515,6 +2630,14 @@ def cmd_clean(skip_parse: bool = False):
     has_raw = os.path.exists(RAW_DIR) or os.path.exists(os.path.join(DATA_DIR, "malicious_raw"))
     if not has_raw:
         console.print(f"[bold red]✘ Chưa tìm thấy dữ liệu thô trong {RAW_DIR} hoặc data/malicious_raw. Hãy thu thập trước![/]")
+        return
+
+    req_clean_files = [(os.path.join(SCRIPTS_DIR, "clean_benign.py"), "Thiếu scripts/clean_benign.py")]
+    extra_clean = []
+    if not skip_parse:
+        req_clean_files.append((os.path.join(SCRIPTS_DIR, "clean_benign.ps1"), "Thiếu scripts/clean_benign.ps1 để parse AST PowerShell"))
+        extra_clean.append((bool(_find_powershell_exe()), "powershell / pwsh", "Cài PowerShell (pwsh) hoặc chạy trên Windows để parse AST"))
+    if not _preflight_stage_prereqs("Stage 1.2 (clean)", required_files=req_clean_files, extra_checks=extra_clean):
         return
 
     from src.data_hygiene import guard_stage_overwrite
@@ -2667,6 +2790,16 @@ def cmd_split(
     if not os.path.exists(manifest_track_a) and not os.path.exists(manifest_legacy):
         console.print("[bold red]✘ Chưa có manifest_clean.jsonl. Hãy chạy lệnh 'clean' trước![/]")
         return
+    active_mf = manifest_track_a if os.path.exists(manifest_track_a) else manifest_legacy
+    mf_cnt = _inspect_manifest_count(os.path.basename(active_mf)) if active_mf == manifest_track_a else sum(
+        1 for ln in open(active_mf, "r", encoding="utf-8", errors="ignore") if ln.strip()
+    )
+    if not _preflight_stage_prereqs(
+        "Stage 1.3 (split)",
+        required_files=[(os.path.join(SCRIPTS_DIR, "split_dataset.py"), "Thiếu scripts/split_dataset.py")],
+        extra_checks=[(mf_cnt > 0, "manifest_clean.jsonl > 0 mẫu", "Chạy lại 'clean' vì manifest_clean.jsonl đang rỗng")],
+    ):
+        return
 
     from src.data_hygiene import guard_stage_overwrite
 
@@ -2758,6 +2891,17 @@ def cmd_telemetry(
     ))
 
     tel_script = os.path.join(SCRIPTS_DIR, "collect_telemetry.py")
+    tx_ps1 = os.path.join(SCRIPTS_DIR, "extract_transactions.ps1")
+    ps_exe = _find_powershell_exe()
+    if not _preflight_stage_prereqs(
+        "Track B (telemetry)",
+        required_files=[
+            (tel_script, "Thiếu scripts/collect_telemetry.py"),
+            (tx_ps1, "Thiếu scripts/extract_transactions.ps1"),
+        ],
+        extra_checks=[(bool(ps_exe), "powershell / pwsh", "Cần Windows PowerShell hoặc pwsh để chạy extract_transactions.ps1")],
+    ):
+        return
     out_jsonl = os.path.join(DATA_DIR, "telemetry_corpus.jsonl")
     out_tx = os.path.join(DATA_DIR, "transactions.json")
     out_tx_b = os.path.join(DATA_DIR, "transactions_track_b.json")
@@ -2807,12 +2951,7 @@ def cmd_telemetry(
         return
 
     tx_ps1 = os.path.join(SCRIPTS_DIR, "extract_transactions.ps1")
-    ps_exe = (
-        shutil.which("powershell")
-        or r"C:\Windows\System32\WindowsPowerShell\v1.0\powershell.exe"
-        or shutil.which("pwsh")
-        or "powershell"
-    )
+    ps_exe = _find_powershell_exe() or "powershell"
     out_tx = os.path.join(DATA_DIR, "transactions.json")
     out_tx_b = os.path.join(DATA_DIR, "transactions_track_b.json")
     console.print("[cyan][*] Đang trích AST transactions cho Track B (Parser::ParseInput thuần trong RAM)...[/]")
@@ -4667,6 +4806,20 @@ def cmd_pack_vm(prompt_serve: bool = True):
     src_files = [f for f in glob.glob(os.path.join(SRC_DIR, "**", "*.py"), recursive=True) if os.path.isfile(f)] if os.path.exists(SRC_DIR) else []
     tool_files = [f for f in glob.glob(os.path.join(DEOB_DIR, "*")) if os.path.isfile(f)] if os.path.exists(DEOB_DIR) else []
 
+    if not vm_script_files:
+        console.print(f"[bold red]✘ Không tìm thấy script tự động trong {VM_SCRIPTS_DIR}.[/]")
+        return
+    has_deob_exe = any(tf.lower().endswith(".exe") for tf in tool_files)
+    if not has_deob_exe:
+        console.print(Panel(
+            f"[bold yellow]⚠ Thiếu binary C# Deobfuscator (*.exe) trong {DEOB_DIR}![/]\n"
+            f"Stage 2 trong VMware cần binary C# để gỡ rối PowerShell (có thể build từ repo `Effective-and-Light-Weight-.../build.ps1`).",
+            title="[bold yellow]Cảnh Báo Trước Khi Đóng Gói VMware[/]",
+            border_style="yellow",
+        ))
+        if prompt_serve and sys.stdin.isatty() and not Confirm.ask("Vẫn tiếp tục đóng gói mà chưa có .exe trong tools/?", default=False):
+            return
+
     total_items = max(1, len(pilot_files) + len(vm_script_files) + len(py_ps_scripts) + len(src_files) + len(tool_files))
 
     with Progress(
@@ -5995,12 +6148,12 @@ def cmd_train(subaction: Optional[str] = None):
     if subaction:
         act = subaction.lower()
         if act in ["local", "cuc-bo"]:
-            if not verify_stage3_prerequisites():
+            if not verify_stage3_prerequisites(mode="local"):
                 return
             run_local_training()
             return
         elif act == "push":
-            if not verify_stage3_prerequisites():
+            if not verify_stage3_prerequisites(mode="push"):
                 return
             manage_kaggle.push_notebook()
             return
@@ -6011,12 +6164,12 @@ def cmd_train(subaction: Optional[str] = None):
             manage_kaggle.watch_kernel(kernel_id)
             return
         elif act in ["pull", "fetch"]:
-            if not verify_stage3_prerequisites():
+            if not verify_stage3_prerequisites(mode="pull"):
                 return
             manage_kaggle.pull_results(kernel_id)
             return
         elif act in ["run-all", "all"]:
-            if not verify_stage3_prerequisites():
+            if not verify_stage3_prerequisites(mode="run-all"):
                 return
             manage_kaggle.run_all_workflow(kernel_id=kernel_id)
             return
@@ -6070,7 +6223,7 @@ def cmd_train(subaction: Optional[str] = None):
         if choice in ["0", "back", "b", "exit", "q"]:
             break
         elif choice in ["1", "push"]:
-            if not verify_stage3_prerequisites():
+            if not verify_stage3_prerequisites(mode="push"):
                 continue
             csv_candidates = []
             for search_dir in [VM_PULLED_DIR, DATA_DIR]:
@@ -6110,12 +6263,12 @@ def cmd_train(subaction: Optional[str] = None):
             manage_kaggle.watch_kernel(kernel_id)
             Prompt.ask("\n[dim]Nhấn Enter để tiếp tục...[/]", default="")
         elif choice in ["3", "pull", "fetch"]:
-            if not verify_stage3_prerequisites():
+            if not verify_stage3_prerequisites(mode="pull"):
                 continue
             manage_kaggle.pull_results(kernel_id)
             Prompt.ask("\n[dim]Nhấn Enter để tiếp tục...[/]", default="")
         elif choice in ["4", "local", "cuc-bo"]:
-            if not verify_stage3_prerequisites():
+            if not verify_stage3_prerequisites(mode="local"):
                 continue
             run_local_training()
 
@@ -6169,6 +6322,28 @@ def cmd_detect():
         if sys.stdin.isatty():
             Prompt.ask("\n[dim]Nhấn Enter để quay lại...[/]", default="")
         return
+
+    if not _preflight_stage_prereqs(
+        "Stage 4 (detect)",
+        required_modules=[("numpy", "pip install numpy"), ("pandas", "pip install pandas")],
+    ):
+        return
+
+    if has_obf_zip and not zipfile.is_zipfile(obf_zip):
+        console.print(f"[bold red]✘ File ZIP Stage 2 bị hỏng:[/] {obf_zip}")
+        return
+    if has_tx:
+        try:
+            with open(tx_path, "r", encoding="utf-8") as fp:
+                _tx_probe = json.load(fp)
+            if not isinstance(_tx_probe, list) or len(_tx_probe) == 0:
+                console.print(f"[bold red]✘ File transactions đang rỗng (0 bản ghi):[/] {tx_path}")
+                return
+        except Exception as exc:
+            console.print(f"[bold red]✘ File transactions không hợp lệ ({tx_path}):[/] {exc}")
+            return
+    if not has_weights:
+        console.print("[yellow]⚠ Lưu ý: Chưa thấy `lr_weights.json` từ Stage 3 — vẫn chạy Table 5 & khai phá luật OOA Table 6.[/]")
 
     os.makedirs(EVAL_DIR, exist_ok=True)
 

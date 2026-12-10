@@ -311,8 +311,93 @@ def setup_auth(key: str, username: str = None):
     ))
 
 
-def push_dataset(features_csv: str = None, slug: str = "lightweight-features") -> bool:
+def preflight_kaggle(require_notebook: bool = True, features_csv: str = None) -> tuple:
+    """
+    Validate Kaggle CLI, credentials, API connectivity, notebook template, and features.csv rows
+    before packaging or uploading to Kaggle. Returns (ok: bool, error_msg: str).
+    """
+    cfg = load_config()
+    try:
+        _resolve_kaggle_username(cfg, require=True)
+    except ValueError as exc:
+        msg = str(exc)
+        console.print(f"[bold red]✘ Preflight Kaggle thất bại:[/] {msg}")
+        return False, msg
+
+    k_key = str((cfg.get("kaggle") or {}).get("key") or os.environ.get("KAGGLE_API_TOKEN") or os.environ.get("KAGGLE_KEY") or "").strip()
+    if not k_key or k_key.startswith("YOUR_"):
+        msg = "Thiếu Kaggle API Key (chạy 'config' hoặc thiết lập ~/.kaggle/kaggle.json)."
+        console.print(f"[bold red]✘ Preflight Kaggle thất bại:[/] {msg}")
+        return False, msg
+
+    k_cmd = get_kaggle_cmd()
+    if k_cmd == ["kaggle"] and not shutil.which("kaggle"):
+        msg = "Không tìm thấy Kaggle CLI (`kaggle`). Hãy cài: pip install kaggle"
+        console.print(f"[bold red]✘ Preflight Kaggle thất bại:[/] {msg}")
+        return False, msg
+
+    if require_notebook:
+        nb_path = os.path.join(NOTEBOOKS_DIR, "kaggle_classifier.ipynb")
+        if not os.path.isfile(nb_path):
+            msg = f"Thiếu notebook nguồn: {nb_path}"
+            console.print(f"[bold red]✘ Preflight Kaggle thất bại:[/] {msg}")
+            return False, msg
+
+    if features_csv is not None:
+        if not os.path.isfile(features_csv):
+            msg = f"Không tìm thấy features CSV: {features_csv}"
+            console.print(f"[bold red]✘ Preflight Kaggle thất bại:[/] {msg}")
+            return False, msg
+        try:
+            with open(features_csv, "r", encoding="utf-8", errors="ignore") as f:
+                line_cnt = sum(1 for ln in f if ln.strip())
+            if line_cnt <= 1:
+                msg = f"File features CSV đang rỗng (chỉ có {line_cnt} dòng): {features_csv}"
+                console.print(f"[bold red]✘ Preflight Kaggle thất bại:[/] {msg}")
+                return False, msg
+        except OSError as exc:
+            msg = f"Không đọc được {features_csv}: {exc}"
+            console.print(f"[bold red]✘ Preflight Kaggle thất bại:[/] {msg}")
+            return False, msg
+
+    env = get_kaggle_env(cfg)
+    with console.status("[bold cyan]Preflight Kaggle: đang kiểm tra xác thực API & kết nối...", spinner="dots"):
+        try:
+            probe = subprocess.run(
+                k_cmd + ["kernels", "list", "--mine", "--page-size", "1"],
+                capture_output=True,
+                text=True,
+                env=env,
+                timeout=15,
+            )
+        except Exception as exc:
+            probe = subprocess.CompletedProcess(k_cmd, 1, "", str(exc))
+
+    if probe.returncode != 0:
+        err = (probe.stderr or probe.stdout or "Unknown Kaggle auth error").strip()
+        console.print(Panel(
+            f"[bold red]Không xác thực hoặc kết nối được Kaggle API![/]\n"
+            f"  • Chi tiết: [red]{err[:240]}[/]\n"
+            f"[dim]Kiểm tra lại username/key trong `config` hoặc kết nối mạng trước khi đẩy.[/]",
+            title="[bold red]✘ Kaggle Preflight Failed[/]",
+            border_style="red",
+        ))
+        return False, err
+
+    console.print("[bold green]✔ Preflight Kaggle OK:[/] Tài khoản & API hoạt động bình thường.")
+    return True, ""
+
+
+def push_dataset(features_csv: str = None, slug: str = "lightweight-features", skip_preflight: bool = False) -> bool:
     """Upload features.csv to Kaggle Datasets and attach it to local kernel-metadata.json."""
+    src_csv = _find_active_features_csv(features_csv)
+    if not src_csv:
+        console.print("[yellow]⚠ Không tìm thấy features.csv để đẩy lên Kaggle Dataset.[/]")
+        return False
+    if not skip_preflight:
+        ok_pre, _ = preflight_kaggle(require_notebook=False, features_csv=src_csv)
+        if not ok_pre:
+            return False
     cfg = load_config()
     try:
         user = _resolve_kaggle_username(cfg, require=True)
@@ -320,11 +405,6 @@ def push_dataset(features_csv: str = None, slug: str = "lightweight-features") -
         console.print(f"[bold red]✘ {exc}[/]")
         return False
     env = get_kaggle_env(cfg)
-
-    src_csv = _find_active_features_csv(features_csv)
-    if not src_csv:
-        console.print("[yellow]⚠ Không tìm thấy features.csv để đẩy lên Kaggle Dataset.[/]")
-        return False
 
     stage_dir = os.path.join(BASE_DIR, "data", "_kaggle_dataset")
     os.makedirs(stage_dir, exist_ok=True)
@@ -401,15 +481,14 @@ def stage_kaggle_push_bundle(user: str = "") -> str:
 def push_notebook(features_csv: str = None) -> bool:
     """Push notebook to Kaggle via isolated gitignored staging bundle (auto-syncing features CSV)."""
     cfg = load_config()
-    try:
-        user = _resolve_kaggle_username(cfg, require=True)
-    except ValueError as exc:
-        console.print(f"[bold red]✘ {exc}[/]")
-        return False
-
     active_csv = _find_active_features_csv(features_csv)
+    ok_pre, _ = preflight_kaggle(require_notebook=True, features_csv=active_csv)
+    if not ok_pre:
+        return False
+    user = _resolve_kaggle_username(cfg, require=True)
+
     if active_csv:
-        if not push_dataset(features_csv=active_csv):
+        if not push_dataset(features_csv=active_csv, skip_preflight=True):
             return False
 
     kernel_id = get_kernel_id()
