@@ -129,7 +129,7 @@ def download_repo_ps1(
 def main() -> None:
     parser = argparse.ArgumentParser(description="Collect benign .ps1 scripts from GitHub")
     parser.add_argument("--max-repos", type=int, default=10, help="Number of top repos to fetch")
-    parser.add_argument("--out", default="data/benign_raw", help="Output directory")
+    parser.add_argument("--out", "--out-dir", dest="out", default="data/benign_raw", help="Output directory")
     parser.add_argument("--min-bytes", type=int, default=200, help="Minimum script size in bytes")
     parser.add_argument("--max-bytes", type=int, default=51200, help="Maximum script size in bytes")
     args = parser.parse_args()

@@ -34,8 +34,11 @@ function Test-VmEnvironment {
     $missingPyPkgs = @()
     $pyExe = (Get-Command python -ErrorAction SilentlyContinue | Select-Object -First 1 -ExpandProperty Source)
     $pyVer = if ($pyExe) { (& python --version 2>&1) -join "" } else { "CHƯA CÓ" }
+    $pyVerOk = $false
 
     if ($pyExe) {
+        & python -c "import sys; raise SystemExit(0 if sys.version_info >= (3, 9) else 1)" 2>$null
+        $pyVerOk = ($LASTEXITCODE -eq 0)
         foreach ($pkg in @("requests", "tqdm")) {
             & python -c "import $pkg" 2>$null
             if ($LASTEXITCODE -ne 0) { $missingPyPkgs += $pkg }
@@ -45,6 +48,18 @@ function Test-VmEnvironment {
     $deobExe = Join-Path $RootDir "tools\deobfuscator\PowershellDeobfuscation.exe"
     if (-not (Test-Path $deobExe)) { $deobExe = Join-Path $RootDir "tools\PowershellDeobfuscation.exe" }
     $hasDeob = Test-Path $deobExe
+    $deobRunOk = $false
+    if ($hasDeob) {
+        & $deobExe --help *> $null
+        if ($LASTEXITCODE -eq 0) { $deobRunOk = $true }
+    }
+
+    $netRelease = 0
+    try {
+        $netRelease = [int](Get-ItemProperty "HKLM:\SOFTWARE\Microsoft\NET Framework Setup\NDP\v4\Full" -Name Release -ErrorAction SilentlyContinue).Release
+    } catch {}
+    $hasNet48 = ($netRelease -ge 528040)
+    $ps32Ok = Test-Path (Join-Path $env:WINDIR "SysWOW64\WindowsPowerShell\v1.0\powershell.exe")
 
     $hostReachable = $false
     try {
@@ -67,19 +82,20 @@ function Test-VmEnvironment {
         }
     } catch {}
 
-    $hasIssue = (-not $pyExe) -or ($missingPyPkgs.Count -gt 0) -or (-not $hasDeob)
+    $hasIssue = (-not $pyExe) -or (-not $pyVerOk) -or ($missingPyPkgs.Count -gt 0) -or (-not $hasDeob) -or (-not $deobRunOk) -or (-not $hasNet48) -or (-not $ps32Ok)
     if ($QuietIfOk -and -not $hasIssue -and -not $defenderWarn) {
-        Write-Host ("  [OK] Python: {0} | C# Engine: OK | Host {1}:{2}: {3}" -f $pyVer, $HostIp, $HostPort, $(if ($hostReachable) { "ONLINE" } else { "OFFLINE" })) -ForegroundColor DarkGreen
+        Write-Host ("  [OK] {0} | .NET 4.8 & C# Engine: OK | Host {1}:{2}: {3}" -f $pyVer, $HostIp, $HostPort, $(if ($hostReachable) { "ONLINE" } else { "OFFLINE" })) -ForegroundColor DarkGreen
         return
     }
 
     Write-Host "`n=== KIỂM TRA MÔI TRƯỜNG & GÓI PHỤ THUỘC TRONG VMWARE ===" -ForegroundColor Cyan
-    Write-Host ("  • Python         : {0}" -f $pyVer) -ForegroundColor $(if ($pyExe) { "Green" } else { "Red" })
+    Write-Host ("  • Python         : {0}{1}" -f $pyVer, $(if ($pyExe -and -not $pyVerOk) { " (CẦN >= 3.9!)" } else { "" })) -ForegroundColor $(if ($pyExe -and $pyVerOk) { "Green" } else { "Red" })
     if ($pyExe) {
         $pkgMsg = if ($missingPyPkgs.Count -eq 0) { "Đủ (requests, tqdm)" } else { "THIẾU: " + ($missingPyPkgs -join ", ") }
         Write-Host ("  • Gói Python VM  : {0}" -f $pkgMsg) -ForegroundColor $(if ($missingPyPkgs.Count -eq 0) { "Green" } else { "Yellow" })
     }
-    Write-Host ("  • Engine C#      : {0}" -f $(if ($hasDeob) { $deobExe } else { "CHƯA CÓ (cần giải nén vm_pilot_package.zip)" })) -ForegroundColor $(if ($hasDeob) { "Green" } else { "Red" })
+    Write-Host ("  • .NET 4.8 & PS32: {0}" -f $(if ($hasNet48 -and $ps32Ok) { "Đủ (.NET 4.8 + PowerShell x86)" } else { "KIỂM TRA (cần .NET >= 4.8 & SysWOW64 powershell)" })) -ForegroundColor $(if ($hasNet48 -and $ps32Ok) { "Green" } else { "Yellow" })
+    Write-Host ("  • Engine C#      : {0}" -f $(if ($hasDeob -and $deobRunOk) { $deobExe } elseif ($hasDeob) { "$deobExe (KHÔNG CHẠY ĐƯỢC — kiểm tra .NET 4.8)" } else { "CHƯA CÓ (cần giải nén vm_pilot_package.zip)" })) -ForegroundColor $(if ($hasDeob -and $deobRunOk) { "Green" } else { "Red" })
     Write-Host ("  • Host Server    : http://{0}:{1} ({2})" -f $HostIp, $HostPort, $(if ($hostReachable) { "KẾT NỐI TỐT" } else { "Chưa mở (chạy 'python cli.py serve' trên Host)" })) -ForegroundColor $(if ($hostReachable) { "Green" } else { "Yellow" })
     if ($defenderWarn) {
         Write-Host "  • Defender VM    : Real-time Protection ĐANG BẬT và chưa loại trừ $RootDir (có thể xóa mẫu độc khi thu thập/làm rối)" -ForegroundColor Yellow
@@ -207,7 +223,11 @@ function Invoke-VmCleanAndSplit {
         Write-Host "`n>>> Đang chia tập Train/Val/Test/Pilot chống rò rỉ theo Repo & Framework (split_dataset.py)..." -ForegroundColor Yellow
         python scripts\split_dataset.py --data-dir data --splits-dir data\splits --train-balance $trBal --test-balance $teBal --max-per-repo 80 --archive-malicious
         Write-Host "`n>>> Đang xây Track B Fileless Telemetry đồng bộ tỷ lệ (data\telemetry_corpus.jsonl)..." -ForegroundColor Magenta
-        python scripts\collect_telemetry.py --data-dir data --out data\telemetry_corpus.jsonl --train-balance $tbTrBal --test-balance $tbTeBal
+        if (Test-Path "data\telemetry_corpus.jsonl") {
+            python scripts\collect_telemetry.py --data-dir data --out data\telemetry_corpus.jsonl --train-balance $tbTrBal --test-balance $tbTeBal --append
+        } else {
+            python scripts\collect_telemetry.py --data-dir data --out data\telemetry_corpus.jsonl --train-balance $tbTrBal --test-balance $tbTeBal
+        }
     }
 }
 
@@ -227,7 +247,7 @@ function Invoke-VmObfAndDeob {
     $legacyPilot = Join-Path $RootDir "data\pilot"
 
     $splitsToProcess = if ($SplitChoice -eq "all") { @("train", "val", "test") } else { @($SplitChoice) }
-    if ($SplitChoice -eq "all" -and (Test-Path $obfBase)) {
+    if (Test-Path $obfBase) {
         Remove-Item -Path $obfBase -Recurse -Force -ErrorAction SilentlyContinue
     }
     $processedAny = $false
@@ -289,16 +309,20 @@ function Invoke-VmExtractFeatures {
 }
 
 function Push-ArtifactsToHost {
-    Write-Host "`n>>> Đang đóng gói các file sạch & đẩy về Server Host (${HostIp}:${HostPort})..." -ForegroundColor Yellow
+    Write-Host "`n>>> Đang đóng gói các file sạch + cặp AST (chỉ nén ZIP, không bung mã độc ra đĩa Host) & đẩy về Server Host (${HostIp}:${HostPort})..." -ForegroundColor Yellow
     $stageDir = Join-Path $RootDir "_host_stage"
     if (Test-Path $stageDir) { Remove-Item -Path $stageDir -Recurse -Force -ErrorAction SilentlyContinue }
     New-Item -ItemType Directory -Path (Join-Path $stageDir "data") -Force | Out-Null
     New-Item -ItemType Directory -Path (Join-Path $stageDir "results") -Force | Out-Null
 
-    # Chỉ đẩy dữ liệu sạch (KHÔNG đẩy telemetry_corpus.jsonl hay mã độc thô về Host để tránh Defender chặn)
-    $cleanItems = Get-ChildItem -Path (Join-Path $RootDir "data") -Recurse -Include "features.csv","DATA_CARD.md","TELEMETRY_CARD.md","SPLIT_SUMMARY.md","split_ratios.json","manifest_*.jsonl","transactions.json","deob_timings.csv","deob_telemetry_timings.csv" -File -ErrorAction SilentlyContinue
+    # Chỉ đẩy dữ liệu sạch & các cặp S1-S4 nén trong ZIP (KHÔNG đẩy telemetry_corpus.jsonl, benign_raw/malicious_raw hay splits thô về Host)
+    $cleanItems = Get-ChildItem -Path (Join-Path $RootDir "data") -Recurse -Include "features.csv","DATA_CARD.md","TELEMETRY_CARD.md","SPLIT_SUMMARY.md","split_ratios.json","manifest_*.jsonl","transactions.json","deob_timings.csv","deob_telemetry_timings.csv" -File -ErrorAction SilentlyContinue | Sort-Object LastWriteTime
     foreach ($ci in $cleanItems) {
         Copy-Item -Path $ci.FullName -Destination (Join-Path $stageDir ("data\" + $ci.Name)) -Force
+    }
+    $obfDir = Join-Path $RootDir "data\obfuscated"
+    if ((Test-Path $obfDir) -and ((Get-ChildItem -Path $obfDir -Recurse -Filter "*.ps1" -File -ErrorAction SilentlyContinue).Count -gt 0)) {
+        Copy-Item -Path $obfDir -Destination (Join-Path $stageDir "data\obfuscated") -Recurse -Force
     }
     $resItems = Get-ChildItem -Path (Join-Path $RootDir "results") -Include "table*.csv","table*.json","lr_weights.json" -File -ErrorAction SilentlyContinue
     foreach ($ri in $resItems) {

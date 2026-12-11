@@ -284,9 +284,18 @@ def inspect_data_hygiene(
         )
 
     # 2. Orphaned Stage 1/2/Eval artifacts
-    has_clean_mf = os.path.isfile(os.path.join(data_dir, "manifest_clean.jsonl"))
+    has_clean_mf = os.path.isfile(os.path.join(data_dir, "manifest_clean.jsonl")) or os.path.isfile(os.path.join(vm_pulled_dir, "manifest_clean.jsonl"))
     has_raw = os.path.isdir(os.path.join(data_dir, "benign_raw")) or os.path.isdir(os.path.join(data_dir, "malicious_raw"))
-    has_pilot = os.path.isfile(os.path.join(data_dir, "manifest_pilot.jsonl")) or os.path.isdir(os.path.join(splits_dir, "pilot"))
+    has_pilot = (
+        os.path.isfile(os.path.join(data_dir, "manifest_pilot.jsonl"))
+        or os.path.isfile(os.path.join(vm_pulled_dir, "manifest_pilot.jsonl"))
+        or os.path.isdir(os.path.join(splits_dir, "pilot"))
+    )
+    has_vm_sync = (
+        os.path.isfile(os.path.join(vm_pulled_dir, "vm_sync_meta.json"))
+        or os.path.isfile(os.path.join(data_dir, "DATA_CARD.md"))
+        or os.path.isfile(os.path.join(vm_pulled_dir, "DATA_CARD.md"))
+    )
 
     obf_zip = os.path.join(data_dir, "obfuscated_results.zip")
     obf_dir = os.path.join(data_dir, "obfuscated")
@@ -295,13 +304,13 @@ def inspect_data_hygiene(
     tx_json = os.path.join(data_dir, "transactions.json")
 
     stage2_files = [p for p in (obf_zip, obf_dir, feat_csv, kaggle_ds_dir) if os.path.exists(p)]
-    if stage2_files and not has_clean_mf and not has_pilot:
+    if stage2_files and not has_clean_mf and not has_pilot and not has_vm_sync:
         _add_issue(
             code="orphan_stage2",
             severity="ORPHANED",
             scope="Stage 2 / AST Features",
             detail="Có artifacts Stage 2 (features.csv / obfuscated* / _kaggle_dataset) nhưng thiếu manifest_clean/pilot (dữ liệu Stage 2 từ đợt cũ).",
-            fix_hint="Dùng 'reset stale' để xóa bản cũ mồ côi hoặc chạy lại Stage 1 ➔ VMware.",
+            fix_hint="Dùng 'reset stale' để xóa bản cũ mồ côi hoặc chạy lại quy trình VMware.",
             paths=stage2_files,
         )
 
@@ -327,8 +336,15 @@ def inspect_data_hygiene(
             paths=[kaggle_ds_dir],
         )
 
-    # Check transactions.json orphan Track A rows
+    # Check transactions.json orphan Track A rows & VM-pulled Track B presence
     tx_data = _read_json_safe(tx_json, default=[])
+    has_tx_b_in_tx = isinstance(tx_data, list) and any(
+        isinstance(r, dict) and r.get("track") == "fileless_telemetry" for r in tx_data
+    )
+    has_tel_card = (
+        os.path.isfile(os.path.join(data_dir, "TELEMETRY_CARD.md"))
+        or os.path.isfile(os.path.join(vm_pulled_dir, "TELEMETRY_CARD.md"))
+    )
     has_track_a_s2 = os.path.isfile(obf_zip) or os.path.isdir(obf_dir)
     if isinstance(tx_data, list) and tx_data:
         n_tx_a = sum(1 for r in tx_data if isinstance(r, dict) and r.get("track") != "fileless_telemetry")
@@ -406,7 +422,7 @@ def inspect_data_hygiene(
         for d in (eval_dir, kaggle_res_dir)
     )
     eval_meta = _read_json_safe(os.path.join(eval_dir, "run_meta.json"), default={}) or {}
-    has_any_upstream = os.path.isfile(feat_csv) or os.path.isfile(obf_zip) or os.path.isfile(tel_jsonl_p)
+    has_any_upstream = os.path.isfile(feat_csv) or os.path.isfile(obf_zip) or os.path.isfile(tel_jsonl_p) or has_tx_b_in_tx
     if has_eval_files and not has_any_upstream:
         _add_issue(
             code="orphan_eval",
@@ -485,14 +501,16 @@ def inspect_data_hygiene(
                 paths=[],
             )
 
-    # VM bridge orphaned without pilot
+    # VM bridge orphaned only if packed with Host pilot scripts that no longer exist (VMware-first toolkit packs have pilot_count == 0)
     vm_pack = os.path.join(vm_bridge_dir, "vm_pilot_package.zip")
-    if os.path.isfile(vm_pack) and not has_pilot and not has_clean_mf:
+    pack_meta = _read_json_safe(os.path.join(vm_bridge_dir, "pack_meta.json"), default={}) or {}
+    packed_pilot_cnt = int(pack_meta.get("pilot_count") or 0)
+    if os.path.isfile(vm_pack) and packed_pilot_cnt > 0 and not has_pilot and not has_clean_mf and not has_vm_sync:
         _add_issue(
             code="orphan_vm_bridge",
             severity="ORPHANED",
             scope="results/vm_bridge",
-            detail="Có gói results/vm_bridge/vm_pilot_package.zip cũ khi trên Host không còn manifest_clean/pilot.",
+            detail="Có gói results/vm_bridge/vm_pilot_package.zip cũ (chứa pilot từ Host) nhưng trên Host không còn manifest_clean/pilot.",
             fix_hint="Dùng 'reset stale' để dọn gói VMware cũ.",
             paths=[vm_bridge_dir],
         )
@@ -514,8 +532,8 @@ def inspect_data_hygiene(
         "stale_delete_paths": stale_delete_paths,
         "strip_tx_track_a": strip_tx_track_a,
         "total_reclaimable_bytes": sum(_path_size_bytes(p) for p in stale_delete_paths),
-        "has_track_a_data": bool(has_clean_mf or has_raw or n_tr or stage2_files),
-        "has_track_b_data": os.path.isfile(tel_jsonl_p) or os.path.isfile(tx_b_p),
+        "has_track_a_data": bool(has_clean_mf or has_raw or n_tr or stage2_files or has_vm_sync),
+        "has_track_b_data": os.path.isfile(tel_jsonl_p) or os.path.isfile(tx_b_p) or has_tx_b_in_tx or has_tel_card,
     }
 
 

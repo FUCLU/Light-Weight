@@ -346,6 +346,24 @@ def _first_existing(*paths: str) -> Optional[str]:
     return next((p for p in paths if os.path.exists(p)), None)
 
 
+def _count_track_b_tx_records() -> int:
+    """Count Track B (fileless_telemetry) records inside active transactions.json."""
+    tx_path = _first_existing(
+        os.path.join(VM_PULLED_DIR, "transactions.json"),
+        os.path.join(DATA_DIR, "transactions.json"),
+    )
+    if not tx_path:
+        return 0
+    try:
+        with open(tx_path, "r", encoding="utf-8") as fp:
+            data = json.load(fp)
+        if isinstance(data, list):
+            return sum(1 for r in data if isinstance(r, dict) and r.get("track") == "fileless_telemetry")
+    except Exception:
+        pass
+    return 0
+
+
 def get_git_info() -> Dict[str, str]:
     """Inspect current git repository status."""
     info = {
@@ -980,9 +998,12 @@ def _inspect_active_pipeline_state(cfg: Optional[dict] = None) -> dict:
     tel_path = os.path.join(DATA_DIR, "telemetry_corpus.jsonl")
     tx_b_path = os.path.join(DATA_DIR, "transactions_track_b.json")
     has_tel_jsonl = os.path.isfile(tel_path)
-    has_tx_b = os.path.isfile(tx_b_path)
+    n_tx_b_merged = _count_track_b_tx_records()
+    has_tel_card = _first_existing(os.path.join(DATA_DIR, "TELEMETRY_CARD.md"), os.path.join(VM_PULLED_DIR, "TELEMETRY_CARD.md")) is not None
+    has_tx_b = os.path.isfile(tx_b_path) or n_tx_b_merged > 0
+    has_track_b_any = bool(has_tel_jsonl or n_tx_b_merged > 0 or has_tel_card)
     track_b_needs_tx = bool(
-        has_tel_jsonl and (not has_tx_b or os.path.getmtime(tel_path) > os.path.getmtime(tx_b_path) + 2.0)
+        has_tel_jsonl and (not has_tx_b or (os.path.isfile(tx_b_path) and os.path.getmtime(tel_path) > os.path.getmtime(tx_b_path) + 2.0))
     )
 
     rec_feat_sha = meta.get("features_sha256", "")
@@ -998,7 +1019,7 @@ def _inspect_active_pipeline_state(cfg: Optional[dict] = None) -> dict:
     tel_changed_eval = bool(
         (rec_tel_sha and fp_info.get("telemetry_sha256") and rec_tel_sha != fp_info.get("telemetry_sha256"))
         or (rec_tx_b_sha and fp_info.get("tx_b_sha256") and rec_tx_b_sha != fp_info.get("tx_b_sha256"))
-        or (has_tel_jsonl and (has_t5 or has_t6) and not has_t6_tb)
+        or (has_track_b_any and (has_t5 or has_t6) and not has_t6_tb)
     )
     s3_stale = bool(
         (has_t4 or has_weights)
@@ -1274,14 +1295,14 @@ def cmd_vmware_guide(interactive: bool = True) -> None:
         "[bold yellow]1. Chuẩn bị máy ảo Win10-Lab (chỉ làm 1 lần khi kéo repo về máy mới):[/]\n"
         "  • Tạo VM [bold white]Windows 10 (PowerShell 5.1)[/], chọn Card mạng [bold cyan]NAT (VMnet8)[/] để Host nhận dải [cyan]192.168.200.1[/].\n"
         "  • Trong máy ảo Windows 10: tắt [bold yellow]Windows Defender Real-time protection[/] để không xóa nhầm mẫu [italic]Malicious[/italic] khi làm rối/giải rối.\n"
-        "  • Cài sẵn [cyan]Python 3.10+[/] (cùng `tqdm`, `requests`) và module [cyan]Invoke-Obfuscation[/] trong VM, rồi chụp Snapshot tên [bold yellow]clean-tools-ready[/].\n"
+        "  • Cài sẵn [cyan]Python 3.10+[/] (cùng `tqdm`, `requests`) và [cyan].NET Framework 4.8[/] trong VM (`Invoke-Obfuscation` tùy chọn vì `obfuscate.ps1` đã có sẵn AST S1–S4), rồi chụp Snapshot tên [bold yellow]clean-tools-ready[/].\n"
         "  • Nếu máy Host vừa clone từ Git: đảm bảo có [cyan]tools/deobfuscator/PowershellDeobfuscation.exe[/] (vì `tools/` không đồng bộ qua GitHub).\n\n"
-        "[bold yellow]2. Quy trình 4 bước chạy Stage 2 trên VMware (mỗi đợt thực nghiệm):[/]\n"
+        "[bold yellow]2. Quy trình 4 bước chạy Stage 1–2 trên VMware (mỗi đợt thực nghiệm):[/]\n"
         "  • [bold white]Bước 1 (Host)[/]: Mở VMware và revert/bật máy ảo [cyan]Win10-Lab[/] về snapshot [cyan]clean-tools-ready[/].\n"
-        "  • [bold white]Bước 2 (Host)[/]: Chạy [bold green]4 (pack-vm)[/] để đóng gói toolkit + tập pilot vào [italic]results/vm_bridge/vm_pilot_package.zip[/].\n"
+        "  • [bold white]Bước 2 (Host)[/]: Chạy [bold green]4 (pack-vm)[/] để đóng gói toolkit + C# engine (và pilot nếu có) vào [italic]results/vm_bridge/vm_pilot_package.zip[/].\n"
         "  • [bold white]Bước 3 (Host ➔ VM)[/]: Chạy [bold green]5 (serve)[/] ➔ chọn [bold green]1 (start)[/]. Trong VM mở PowerShell (Admin) và dán lệnh 1 dòng:\n"
         f"       [bold green]irm http://{vm['primary_ip']}:8080/vm_run_pipeline.ps1 | iex[/]\n"
-        "  • [bold white]Bước 4 (VM ➔ Host)[/]: Chờ VM làm rối S1–S4, giải rối C#, trích [italic]features.csv[/italic] & [italic]transactions.json[/] rồi tự POST về Host; nhấn [bold green]Enter[/] trên Host để đồng bộ.\n\n"
+        "  • [bold white]Bước 4 (VM ➔ Host)[/]: Trong [cyan]vm_cli.ps1[/], chạy [bold white][1] Thu thập -> [2] Clean & Split -> [3] S1–S4 & C# -> [4] Extract -> [5] Đẩy về Host[/]; nhấn [bold green]Enter[/] trên Host để đồng bộ.\n\n"
         "[bold yellow]3. Mẹo kiểm tra lỗi nhanh:[/]\n"
         "  • Nếu VM không tải được từ Host: trong menu [bold cyan]5 serve[/] gõ [bold yellow]ip[/] để chọn đúng card mạng NAT (`192.168.200.1`) hoặc Host-Only.\n"
         "  • Muốn xem trước mọi câu lệnh thủ công hoặc giải thích cú pháp: trong [bold cyan]5 serve[/] gõ [bold yellow]copy[/] hoặc [bold yellow]5 (syntax)[/]."
@@ -1428,8 +1449,11 @@ def cmd_status():
     tel_jsonl_p = os.path.join(DATA_DIR, "telemetry_corpus.jsonl")
     tx_b_p = os.path.join(DATA_DIR, "transactions_track_b.json")
     has_tel_jsonl = os.path.isfile(tel_jsonl_p)
-    has_tx_b = os.path.isfile(tx_b_p)
-    n_tel = sum(1 for ln in open(tel_jsonl_p, "r", encoding="utf-8", errors="ignore") if ln.strip()) if has_tel_jsonl else 0
+    n_tx_b_merged = _count_track_b_tx_records()
+    has_tel_card = _first_existing(os.path.join(DATA_DIR, "TELEMETRY_CARD.md"), os.path.join(VM_PULLED_DIR, "TELEMETRY_CARD.md")) is not None
+    has_tx_b = os.path.isfile(tx_b_p) or n_tx_b_merged > 0
+    has_track_b_any = bool(has_tel_jsonl or n_tx_b_merged > 0 or has_tel_card)
+    n_tel = sum(1 for ln in open(tel_jsonl_p, "r", encoding="utf-8", errors="ignore") if ln.strip()) if has_tel_jsonl else n_tx_b_merged
 
     latest_snap = snaps[0] if snaps else None
     latest_snap_lbl = (
@@ -1493,18 +1517,23 @@ def cmd_status():
         st_tb = "[bold red]✘ ORPHANED (Thiếu JSONL)[/]"
     elif pipe_state.get("track_b_needs_tx") or ("track_b_missing_tx" in issue_codes) or ("track_b_stale_tx" in issue_codes):
         st_tb = f"[bold yellow]↻ NEEDS TX ({n_tel:,} — chạy telemetry)[/]"
-    elif "ratio_drift" in issue_codes and has_tel_jsonl:
+    elif "ratio_drift" in issue_codes and has_track_b_any:
         st_tb = f"[bold yellow]↻ DRIFT ({n_tel:,} — lệch tỷ lệ)[/]"
-    elif has_tel_jsonl and has_tx_b:
+    elif has_track_b_any and has_tx_b:
         if pipe_state.get("stage4_stale") or not pipe_state.get("has_t6_tb"):
-            st_tb = f"[bold cyan]READY ({n_tel:,}) — Cần detect[/]"
+            src_lbl = "JSONL" if has_tel_jsonl else "VMware tx"
+            st_tb = f"[bold cyan]READY ({n_tel:,} {src_lbl}) — Cần detect[/]"
         else:
             st_tb = f"[bold green]SYNCED ({n_tel:,} telemetry)[/]"
     elif has_tel_jsonl:
         st_tb = f"[bold yellow]JSONL READY ({n_tel:,}) — Cần detect[/]"
     else:
-        st_tb = "[dim]NOT RUN (telemetry)[/]"
-    disk_tb = f"{n_tel:,} rec" + (" + tx_b" if has_tx_b else "") if has_tel_jsonl else ("tx_b (orphan)" if has_tx_b else "[dim]0 telemetry[/]")
+        st_tb = "[dim]NOT RUN (VMware / telemetry)[/]"
+    disk_tb = (
+        f"{n_tel:,} rec" + (" + tx_b" if has_tx_b else "")
+        if has_tel_jsonl
+        else (f"{n_tx_b_merged:,} tx (VM)" if n_tx_b_merged > 0 else ("tx_b (orphan)" if os.path.isfile(tx_b_p) else "[dim]0 telemetry[/]"))
+    )
     pipe_table.add_row("Track B: Fileless", "4688 Cmdline & 4104 RAM Unwrap", st_tb, disk_tb)
 
     # Phase 3: Classifier (Table 4)
@@ -1526,7 +1555,7 @@ def cmd_status():
     pipe_table.add_row("Stage 3: Classifier", f"{feat_label}, Logistic Reg (T4)", st3, disk3)
 
     # Phase 4: Detection (Table 5 & 6)
-    has_det_inputs = bool(has_stage2_data or has_tel_jsonl)
+    has_det_inputs = bool(has_stage2_data or has_track_b_any)
     if "orphan_eval" in issue_codes and (has_table5 or has_table6):
         st4 = "[bold red]✘ ORPHANED (Thiếu input)[/]"
     elif pipe_state["stage4_stale"]:
@@ -1562,10 +1591,10 @@ def cmd_status():
             f"T4:{'✔' if has_table4 else '—'} T5:{'✔' if has_table5 else '—'} T6:{'✔' if has_table6 else '—'} ({a_hyg})",
         )
         b_tx_cnt = "tx_b ✔" if has_tx_b else "tx_b —"
-        b_hyg = "[green]OK[/]" if (has_tel_jsonl and pipe_state.get("has_t6_tb") and not pipe_state.get("stage4_stale")) else ("[yellow]SYNC[/]" if has_tel_jsonl else "[dim]—[/]")
+        b_hyg = "[green]OK[/]" if (has_track_b_any and pipe_state.get("has_t6_tb") and not pipe_state.get("stage4_stale")) else ("[yellow]SYNC[/]" if has_track_b_any else "[dim]—[/]")
         cov_tbl.add_row(
             "[magenta]Track B (Fileless)[/]",
-            f"{n_tel:,} JSONL",
+            f"{n_tel:,} JSONL" if has_tel_jsonl else (f"{n_tx_b_merged:,} VM tx" if n_tx_b_merged > 0 else "0 JSONL"),
             f"Tr 1:{_compute_synced_track_b_ratios(float(tr_b), float(te_b))[0]:g} | Te 1:{_compute_synced_track_b_ratios(float(tr_b), float(te_b))[1]:g}",
             b_tx_cnt,
             f"T6-B:{'✔' if pipe_state.get('has_t6_tb') else '—'} ({b_hyg})",
@@ -1589,9 +1618,9 @@ def cmd_status():
         console.print(Panel("\n".join(sync_notes), title="[bold yellow]Trạng Thái Đồng Bộ & Việc Cần Chạy Tiếp[/]", border_style="yellow", box=box.ROUNDED))
     elif not hygiene.get("has_track_a_data") and not hygiene.get("has_track_b_data"):
         console.print(Panel(
-            "• Workspace hiện đang sạch (0 data trên đĩa).\n"
-            "• Bắt đầu Track A: [bold cyan]3a (collect)[/] ➔ [bold cyan]3b (clean)[/] ➔ [bold cyan]3c (split)[/] ➔ [bold cyan]4 (pack-vm)[/] ➔ [bold cyan]5 (serve)[/] ➔ [bold cyan]6 (train)[/] ➔ [bold cyan]7 (detect)[/]\n"
-            "• Hoặc chạy Track B Fileless: [bold magenta]t (telemetry)[/] ➔ [bold cyan]7 (detect)[/]",
+            "• Workspace hiện đang sạch (0 data trên đĩa Host).\n"
+            "• Quy trình chuẩn (VMware-First): [bold cyan]4 (pack-vm)[/] ➔ [bold cyan]5 (serve)[/] [dim](thu thập, clean/split, S1–S4 & C# trong Win10-Lab)[/] ➔ [bold cyan]6 (train)[/] ➔ [bold cyan]7 (detect)[/]\n"
+            "• Tùy chọn chạy cục bộ trên Host (nếu muốn): [bold yellow]data[/] / [bold yellow]3a..3c[/] / [bold magenta]t (telemetry)[/]",
             title="[bold cyan]Sẵn Sàng Khởi Chạy Pipeline Mới[/]",
             border_style="cyan",
             box=box.ROUNDED,
@@ -1758,14 +1787,17 @@ def cmd_check():
     has_obf_zip = bool(pipe_state["fingerprint"].get("obf_zip_path"))
     has_stage2_data = obf_pairs > 0 or has_obf_zip or n_feat_rows > 0
     has_tel_jsonl = os.path.isfile(os.path.join(DATA_DIR, "telemetry_corpus.jsonl"))
-    has_tx_b = os.path.isfile(os.path.join(DATA_DIR, "transactions_track_b.json"))
+    n_tx_b_merged = _count_track_b_tx_records()
+    has_tel_card = _first_existing(os.path.join(DATA_DIR, "TELEMETRY_CARD.md"), os.path.join(VM_PULLED_DIR, "TELEMETRY_CARD.md")) is not None
+    has_tx_b = os.path.isfile(os.path.join(DATA_DIR, "transactions_track_b.json")) or n_tx_b_merged > 0
+    has_track_b_any = bool(has_tel_jsonl or n_tx_b_merged > 0 or has_tel_card)
 
     if "split_repo_overlap" in issue_codes:
         st1_badge = "[bold red]✘ RÒ RỈ (LEAK)[/]"
         st1_msg = f"Phát hiện {hygiene.get('leak_overlap_count', 0)} mục trùng giữa splits ➔ Chạy '3c (split)' hoặc 'reset stale'"
     elif "ratio_drift" in issue_codes:
         st1_badge = "[bold yellow]⚠ LỆCH CONFIG[/]"
-        st1_msg = "Tỷ lệ/seed đã chia khác config.json ➔ Chạy '3c (split)' để đồng bộ"
+        st1_msg = "Tỷ lệ/seed đã chia khác config.json ➔ Chạy '3c (split)' hoặc chạy lại [2] trong VMware"
     elif pipe_state["raw_pending_clean"]:
         st1_badge = "[bold yellow]⚠ CÓ RAW MỚI[/]"
         st1_msg = f"Đã cào {n_raw:,} scripts mới ➔ Cần chạy '3b (clean)'"
@@ -1784,9 +1816,12 @@ def cmd_check():
     elif n_raw > 0 or raw_zip:
         st1_badge = "[bold yellow]⚠ CHƯA LỌC AST[/]"
         st1_msg = "Đã có dữ liệu thô nhưng chưa lọc 6 tầng (Cần chạy '3b (clean)')"
+    elif has_stage2_data:
+        st1_badge = "[bold green]✔ ĐỒNG BỘ TỪ VM[/]"
+        st1_msg = "Dữ liệu Stage 1+2 đã được thu và xử lý an toàn trong VMware Win10-Lab"
     else:
-        st1_badge = "[bold red]✘ CHƯA ĐỦ DỮ LIỆU[/]"
-        st1_msg = "Chưa có dữ liệu thô (Cần chạy '3a (collect)')"
+        st1_badge = "[dim]○ CHỜ VMWARE / STAGE 1[/]"
+        st1_msg = "Gõ '4 (pack-vm)' để đẩy toolkit sang VMware thu thập & xử lý (hoặc 'data' nếu chạy cục bộ)"
 
     check_table.add_row(
         "Stage 1: Data & Splits",
@@ -1821,8 +1856,8 @@ def cmd_check():
         st2_badge = "[bold red]✘ CHƯA ĐÓNG GÓI[/]"
         st2_msg = "Đã có pilot ➔ Cần chạy '4 (pack-vm)' cho VMware"
     else:
-        st2_badge = "[dim]○ CHỜ STAGE 1[/]"
-        st2_msg = "Hoàn thành Stage 1 (collect ➔ clean ➔ split) trước khi đóng gói VMware"
+        st2_badge = "[bold cyan]● SẴN SÀNG PACK-VM[/]"
+        st2_msg = "Chạy '4 (pack-vm)' ➔ '5 (serve)' để thu thập, làm rối S1–S4 & giải rối C# trong VMware"
 
     check_table.add_row(
         "Stage 2: VMware Lab",
@@ -1838,12 +1873,16 @@ def cmd_check():
     elif pipe_state.get("track_b_needs_tx"):
         tb_badge = "[bold yellow]⚠ CHỜ TX[/]"
         tb_msg = "telemetry_corpus.jsonl mới ➔ Chạy 't (telemetry)' để trích transactions"
-    elif has_tel_jsonl and has_tx_b:
+    elif has_track_b_any and has_tx_b:
         tb_badge = "[bold green]✔ ĐỒNG BỘ[/]"
-        tb_msg = "Đã sẵn sàng dữ liệu Fileless 4688/4104 cho Stage 4 ('7 detect')"
+        tb_msg = (
+            f"Đã nhận {n_tx_b_merged:,} bản ghi Fileless 4688/4104 từ VMware cho Stage 4 ('7 detect')"
+            if not has_tel_jsonl and n_tx_b_merged > 0
+            else "Đã sẵn sàng dữ liệu Fileless 4688/4104 cho Stage 4 ('7 detect')"
+        )
     else:
         tb_badge = "[dim]○ CHƯA TẠO[/]"
-        tb_msg = "Tùy chọn: Chạy 't (telemetry)' hoặc tạo trong VMware"
+        tb_msg = "Tùy chọn: Tạo trong VMware ([1]/[2] vm_cli.ps1) hoặc chạy 't (telemetry)'"
     check_table.add_row("Track B: Fileless", "telemetry_corpus.jsonl + tx_b", tb_badge, tb_msg)
 
     # Stage 3 Checks
@@ -1876,7 +1915,7 @@ def cmd_check():
     # Stage 4 Checks
     has_table5 = pipe_state["has_t5"]
     has_table6 = pipe_state["has_t6"]
-    has_det_inputs = bool(has_stage2_data or has_tel_jsonl)
+    has_det_inputs = bool(has_stage2_data or has_track_b_any)
 
     if "orphan_eval" in issue_codes and (has_table5 or has_table6):
         st4_badge = "[bold red]✘ MỒ CÔI (ORPHAN)[/]"
@@ -2868,8 +2907,11 @@ def cmd_telemetry(
     train_balance: Optional[float] = None,
     test_balance: Optional[float] = None,
 ):
-    """Build Track B (Fileless & Non-Staged Telemetry) corpus in RAM/JSONL with synced ratios."""
+    """Build Track B (Fileless & Non-Staged Telemetry) corpus in RAM/JSONL with synced ratios (VMware or Host)."""
     render_header()
+    if not evtx_jsonl and sys.stdin.isatty():
+        if _choose_execution_mode("Xây dựng dữ liệu Track B Fileless Telemetry (telemetry)") != "host":
+            return
     cfg = load_config()
     ds_cfg = cfg.get("dataset", {})
     sr_path = os.path.join(DATA_DIR, "split_ratios.json")
@@ -5004,8 +5046,8 @@ def cmd_interactive_command_builder(default_ip: str = "192.168.200.1", default_p
         summary_tbl.add_column("Ý nghĩa kỹ thuật", style="white")
         summary_tbl.add_row("-Uri", f"http://{cur_ip}:{cur_port}/upload", "Endpoint tiếp nhận upload file trên Web Server 2 chiều.")
         summary_tbl.add_row("-Method Post", "Post", "Phương thức HTTP POST truyền file nhị phân ngược về máy thật.")
-        summary_tbl.add_row("-InFile", cur_zip, "Tệp zip chứa toàn bộ kết quả đã giải rối trong máy ảo.")
-        summary_tbl.add_row("Phía máy thật", "Auto-Extract", "Web Server máy thật tự nhận file và tự giải nén vào data/obfuscated!")
+        summary_tbl.add_row("-InFile", cur_zip, "Tệp zip chứa kết quả đã đóng gói trong máy ảo (gồm features, transactions, S1–S4).")
+        summary_tbl.add_row("Phía máy thật", "RAM-Safe Sync", "Host chỉ bung file sạch vào results/vm_pulled/ & data/; giữ S1–S4 an toàn trong ZIP (đọc RAM).")
         console.print(summary_tbl)
         Prompt.ask("\n[dim]Nhấn Enter để tiếp tục...[/]", default="")
         return
@@ -5169,10 +5211,10 @@ def cmd_serve_guide():
         "  [bold white]Bước 2 (Máy ảo):[/] Mở PowerShell (Run as Administrator) trong VMware Win10, dán duy nhất câu lệnh 1 dòng:\n"
         "       [bold green]irm http://192.168.200.1:8080/vm_run_pipeline.ps1 | iex[/]\n"
         "  [bold white]Bước 3 (Tự động hoàn toàn & Nhận kết quả):[/]\n"
-        "       • Máy ảo tự động thực thi 4 khâu: [Tải gói] ➔ [Làm rối S1-S4] ➔ [Giải rối C#] ➔ [Tự gửi kết quả về].\n"
-        "       • Máy thật tự động nhận file và tự giải nén vào thư mục [bold cyan]data/obfuscated[/]!\n\n"
+        "       • Máy ảo thực thi qua [bold cyan]vm_cli.ps1[/]: [Thu thập] ➔ [Clean & Split] ➔ [S1–S4 & C#] ➔ [Trích xuất] ➔ [POST /upload].\n"
+        "       • Máy thật giữ [bold cyan]S1–S4[/] an toàn trong [bold cyan]data/obfuscated_results.zip[/] (chỉ đọc RAM) và đồng bộ file sạch vào [bold cyan]results/vm_pulled/[/] & [bold cyan]data/[/].\n\n"
         "[bold yellow]3. Kết thúc Stage 2 & Trở về Menu chính:[/]\n"
-        "• Sau khi máy thật báo nhận và bung nén file kết quả thành công, nhấn [bold green]Enter[/] trên máy thật để dừng Web Server.\n"
+        "• Sau khi máy thật báo nhận file sạch thành công, nhấn [bold green]Enter[/] trên máy thật để dừng Web Server.\n"
         "• Gõ [bold cyan]0[/] (hoặc [bold cyan]back[/]) để quay lại [bold white]Menu chính của CLI[/] và xem bảng trợ giúp ([bold yellow]help[/]).\n"
         "• Tại Menu chính, bạn có thể kiểm tra dữ liệu vừa thu được, đối chiếu các bước, rồi mới chủ động quyết định bước tiếp theo!\n\n"
         "[bold yellow]4. Xử lý sự cố thường gặp (Troubleshooting):[/]\n"
@@ -5214,9 +5256,13 @@ def render_vm_upload_tree(session_tag: Optional[str] = None):
             for ef in eval_files[:6]:
                 e_node.add(f"[white]{ef}[/]")
 
-    # 3. Dữ liệu Track A trong data/obfuscated nếu có
+    # 3. Dữ liệu Track A S1-S4 (ưu tiên hiển thị ZIP RAM-only, hoặc thư mục giải nén nếu có)
+    obf_zip = os.path.join(DATA_DIR, "obfuscated_results.zip")
     obf_dir = os.path.join(DATA_DIR, "obfuscated")
-    if os.path.isdir(obf_dir):
+    if os.path.isfile(obf_zip):
+        sz_mb = os.path.getsize(obf_zip) / (1024 * 1024)
+        t.add(f"[bold magenta]📦 data/obfuscated_results.zip[/] [dim]({sz_mb:.2f} MB — giữ S1–S4 an toàn trong ZIP, đọc RAM)[/]")
+    elif os.path.isdir(obf_dir):
         obf_node = t.add("[bold magenta]📁 data/obfuscated/[/]")
         for cls_name in ["benign", "malicious"]:
             cls_dir = os.path.join(obf_dir, cls_name)
@@ -5237,6 +5283,7 @@ def _route_extracted_artifacts(extract_root: str):
         "features.csv", "DATA_CARD.md", "TELEMETRY_CARD.md", "SPLIT_SUMMARY.md",
         "split_ratios.json", "transactions.json", "deob_timings.csv", "deob_telemetry_timings.csv",
     }
+    data_sync_names = pulled_names | {"manifest_clean.jsonl", "manifest_train.jsonl", "manifest_val.jsonl", "manifest_test.jsonl", "manifest_pilot.jsonl"}
     for root, _, files in os.walk(extract_root):
         for fn in files:
             src = os.path.join(root, fn)
@@ -5244,7 +5291,7 @@ def _route_extracted_artifacts(extract_root: str):
                 dst = os.path.join(VM_PULLED_DIR, fn)
                 if os.path.abspath(src) != os.path.abspath(dst):
                     shutil.copy2(src, dst)
-                if fn in ("features.csv", "transactions.json", "TELEMETRY_CARD.md", "SPLIT_SUMMARY.md", "split_ratios.json", "deob_timings.csv", "deob_telemetry_timings.csv"):
+                if fn in data_sync_names or fn.startswith("manifest_"):
                     data_dst = os.path.join(DATA_DIR, fn)
                     if os.path.abspath(src) != os.path.abspath(data_dst):
                         shutil.copy2(src, data_dst)
@@ -5252,6 +5299,34 @@ def _route_extracted_artifacts(extract_root: str):
                 dst = os.path.join(EVAL_DIR, fn)
                 if os.path.abspath(src) != os.path.abspath(dst):
                     shutil.copy2(src, dst)
+
+
+def _safe_extract_clean_zip(zip_path: str, extract_to_root: Optional[str] = None) -> bool:
+    """Extract only clean artifacts from a VM result zip, keeping raw/obfuscated scripts inside the archive."""
+    if not zip_path or not os.path.isfile(zip_path):
+        return False
+    import tempfile
+
+    blocked_segments = ("/obfuscated/", "/malicious_raw/", "/benign_raw/", "/splits/")
+    blocked_prefixes = ("obfuscated/", "malicious_raw/", "benign_raw/", "splits/", "telemetry_corpus.jsonl")
+
+    def _extract_into(dest_dir: str) -> None:
+        with zipfile.ZipFile(zip_path, "r") as zf:
+            for member in zf.namelist():
+                norm = member.replace("\\", "/")
+                low = norm.lower().lstrip("./")
+                if low.endswith("/") or any(seg in f"/{low}" for seg in blocked_segments) or low.startswith(blocked_prefixes):
+                    continue
+                zf.extract(member, dest_dir)
+
+    if extract_to_root is not None:
+        _extract_into(extract_to_root)
+        return True
+
+    with tempfile.TemporaryDirectory() as tmp_dir:
+        _extract_into(tmp_dir)
+        _route_extracted_artifacts(tmp_dir)
+    return True
 
 
 class TwoWaySyncHTTPRequestHandler(SimpleHTTPRequestHandler):
@@ -5308,16 +5383,7 @@ class TwoWaySyncHTTPRequestHandler(SimpleHTTPRequestHandler):
                 # Chỉ giải nén artifact sạch ra Host (giữ mã độc .ps1 nằm an toàn trong file zip để tránh Windows Defender báo động)
                 extracted_ok = False
                 try:
-                    with zipfile.ZipFile(dest_zip, 'r') as zf:
-                        names = zf.namelist()
-                        has_root_folders = any(n.startswith("data/") or n.startswith("results/") for n in names)
-                        target_root = BASE_DIR if has_root_folders else DATA_DIR
-                        for member in names:
-                            norm = member.replace("\\", "/")
-                            if "/obfuscated/" in norm or norm.startswith("obfuscated/"):
-                                continue
-                            zf.extract(member, target_root)
-                    _route_extracted_artifacts(target_root)
+                    _safe_extract_clean_zip(dest_zip)
                     _record_vm_sync_meta(source="http_upload", session_id=timestamp_tag)
                     extracted_ok = True
                 except Exception:
@@ -5325,12 +5391,7 @@ class TwoWaySyncHTTPRequestHandler(SimpleHTTPRequestHandler):
 
                 # Lưu metadata vào session_dir (chỉ giải nén artifact sạch, giữ nguyên zip gốc trong session)
                 try:
-                    with zipfile.ZipFile(sess_zip, 'r') as zf:
-                        for member in zf.namelist():
-                            norm = member.replace("\\", "/")
-                            if "/obfuscated/" in norm or norm.startswith("obfuscated/"):
-                                continue
-                            zf.extract(member, sess_dir)
+                    _safe_extract_clean_zip(sess_zip, extract_to_root=sess_dir)
                     meta_path = os.path.join(sess_dir, "metadata.json")
                     with open(meta_path, "w", encoding="utf-8") as fm:
                         json.dump({
@@ -5361,7 +5422,10 @@ class TwoWaySyncHTTPRequestHandler(SimpleHTTPRequestHandler):
                 console.print(f"  • Phiên bản lưu trữ: [bold cyan]{sess_dir}[/] [dim](Ngày giờ: {timestamp_tag.replace('_', ' ')})[/]")
                 if extracted_ok:
                     render_vm_upload_tree(timestamp_tag)
-                    console.print(f"[bold green]✔ Đã tự động bung nén vào thư mục [white]{os.path.join(DATA_DIR, 'obfuscated')}[/white] sẵn sàng cho Stage 3![/]\n")
+                    console.print(
+                        f"[bold green]✔ Đã đồng bộ file sạch vào [white]results/vm_pulled/[/white] & [white]data/[/white]; "
+                        f"mã S1–S4 giữ an toàn trong [white]{os.path.basename(dest_zip)}[/white] (chỉ đọc trong RAM) — sẵn sàng cho Stage 3 & 4![/]\n"
+                    )
                 return
 
         self.send_response(400)
@@ -5431,33 +5495,22 @@ def cmd_serve_copy_plain(ip: str, port: int, target_file: str = "vm_pilot_packag
         f'Invoke-WebRequest -Uri "http://{ip}:{port}/{target_file}" -OutFile "C:\\Light-Weight\\{target_file}" -UseBasicParsing\n'
         f'Expand-Archive -Path "C:\\Light-Weight\\{target_file}" -DestinationPath "C:\\Light-Weight" -Force'
     )
-    step2_cmd = "cd C:\\Light-Weight\npowershell -ExecutionPolicy Bypass -File vm_scripts\\obfuscate.ps1"
-    step3_cmd = "powershell -ExecutionPolicy Bypass -File vm_scripts\\deob_batch.ps1"
-    step4_cmd = (
-        f'Compress-Archive -Path "C:\\Light-Weight\\data\\obfuscated" -DestinationPath "C:\\Light-Weight\\obfuscated_results.zip" -Force\n'
-        f'Invoke-RestMethod -Uri "http://{ip}:{port}/upload" -Method Post -InFile "C:\\Light-Weight\\obfuscated_results.zip" -ContentType "application/zip"'
-    )
+    step2_cmd = f"cd C:\\Light-Weight\npowershell -ExecutionPolicy Bypass -File vm_scripts\\vm_cli.ps1 -HostIp {ip} -HostPort {port}"
 
     full_plain_text = f"""# ==============================================================================
-# CÁCH 1: LỆNH 1 DÒNG TỰ ĐỘNG CHẠY TẤT CẢ (KHUYÊN DÙNG - SIÊU TỐC & TỰ ĐẨY VỀ MÁY)
-# Tự động: Tải -> Làm rối S1-S4 -> Giải rối C# -> Tự đẩy kết quả về Máy Thật qua Webserver
+# CÁCH 1: LỆNH 1 DÒNG TỰ ĐỘNG TẢI TOOLKIT & MỞ VMWARE CLI (KHUYÊN DÙNG)
+# Tự động: Tải gói -> Giải nén C:\\Light-Weight -> Mở vm_cli.ps1 (Thu/Clean/Split/S1-S4/C#/Upload)
 # ==============================================================================
 {oneliner_cmd}
 
 # ==============================================================================
-# CÁCH 2: KỊCH BẢN 4 BƯỚC THỰC HIỆN THỦ CÔNG (NẾU MUỐN CHẠY TỪNG LỆNH ĐỂ KIỂM TRA)
+# CÁCH 2: TẢI & MỞ VMWARE CLI THỦ CÔNG (NẾU MUỐN KIỂM TRA TỪNG BƯỚC)
 # ==============================================================================
-# [1/4] Tải và giải nén gói Pilot vào C:\\Light-Weight:
+# [1/2] Tải và giải nén gói công cụ vào C:\\Light-Weight:
 {step1_cmd}
 
-# [2/4] Chạy làm rối 200 script với Invoke-Obfuscation (S1-S4):
+# [2/2] Mở VMware Lab CLI (chạy các bước [1] -> [5] trong VM):
 {step2_cmd}
-
-# [3/4] Chạy giải rối AST bằng bộ C# PowershellDeobfuscation.exe:
-{step3_cmd}
-
-# [4/4] Nén và tự động đẩy ngược kết quả về Máy Thật qua Web Server:
-{step4_cmd}
 # ==============================================================================
 
 # ==============================================================================
@@ -5498,8 +5551,9 @@ def cmd_serve(port: int = 8080, directory: Optional[str] = None):
         os.makedirs(serve_dir, exist_ok=True)
 
     cur_port = port
+    primary_ip = ""
     zip_path = os.path.join(serve_dir, "vm_pilot_package.zip")
-    selected_target = "vm_pilot_package.zip" if os.path.exists(zip_path) else "all"
+    selected_target = "vm_pilot_package.zip"
 
     # Detect local IP addresses
     detected_ips = []
@@ -5920,16 +5974,11 @@ def _pull_and_prepare_host_artifacts():
     os.makedirs(DATA_DIR, exist_ok=True)
     os.makedirs(RESULTS_DIR, exist_ok=True)
 
-    # 1. Nếu VM đã đẩy zip về qua /upload, đảm bảo giải nén & phân loại vào results/vm_pulled + results/evaluation
+    # 1. Nếu VM đã đẩy zip về qua /upload, chỉ giải nén artifact sạch (giữ S1-S4 trong zip đọc RAM)
     received_zip = os.path.join(DATA_DIR, "obfuscated_results.zip")
     if os.path.exists(received_zip):
         try:
-            with zipfile.ZipFile(received_zip, "r") as zf:
-                names = zf.namelist()
-                has_root = any(n.startswith("data/") or n.startswith("results/") for n in names)
-                zf.extractall(BASE_DIR if has_root else DATA_DIR)
-            _route_extracted_artifacts(DATA_DIR)
-            _route_extracted_artifacts(RESULTS_DIR)
+            _safe_extract_clean_zip(received_zip)
             _record_vm_sync_meta(source="host_zip")
         except Exception:
             pass
@@ -5950,19 +5999,16 @@ def _pull_and_prepare_host_artifacts():
         if vm_user:
             vm_root = vm_cfg.get("vm_path", "C:\\Light-Weight")
             guest_zip = f"{vm_root}\\host_artifacts.zip"
-            host_zip = os.path.join(DATA_DIR, "host_artifacts.zip")
+            host_zip = os.path.join(DATA_DIR, "obfuscated_results.zip")
             try:
                 subprocess.run(
                     [vmrun_exe, "-T", "ws", "-gu", vm_user, "-gp", vm_pass, "CopyFileFromGuestToHost", vmx_path, guest_zip, host_zip],
                     check=True,
                     capture_output=True,
                 )
-                with zipfile.ZipFile(host_zip, "r") as zf:
-                    zf.extractall(BASE_DIR)
-                _route_extracted_artifacts(DATA_DIR)
-                _route_extracted_artifacts(RESULTS_DIR)
+                _safe_extract_clean_zip(host_zip)
                 _record_vm_sync_meta(source="vmrun_pull")
-                console.print(f"[bold green]✔ Đã kéo trực tiếp {guest_zip} từ VMware về Host![/]")
+                console.print(f"[bold green]✔ Đã kéo trực tiếp {guest_zip} từ VMware về Host (chỉ bung file sạch, giữ S1–S4 trong ZIP)![/]")
             except Exception as exc:
                 console.print(f"[yellow]⚠ Không kéo được qua vmrun ({exc}). Hãy đảm bảo VM đã chạy xong bước POST /upload.[/]")
 
@@ -7887,6 +7933,9 @@ def _compute_next_step_hint(cfg: Optional[dict] = None) -> Tuple[str, str, str, 
     obf_pairs = count_files(os.path.join(DATA_DIR, "obfuscated"))
     has_stage2_data = obf_pairs > 0 or has_obf_zip or n_feat_rows > 0
     has_tel_jsonl = os.path.isfile(os.path.join(DATA_DIR, "telemetry_corpus.jsonl"))
+    n_tx_b_merged = _count_track_b_tx_records()
+    has_tel_card = _first_existing(os.path.join(DATA_DIR, "TELEMETRY_CARD.md"), os.path.join(VM_PULLED_DIR, "TELEMETRY_CARD.md")) is not None
+    has_track_b_any = bool(has_tel_jsonl or n_tx_b_merged > 0 or has_tel_card)
 
     if "split_repo_overlap" in issue_codes:
         return (
@@ -7904,7 +7953,7 @@ def _compute_next_step_hint(cfg: Optional[dict] = None) -> Tuple[str, str, str, 
             "reset_stale",
             "yellow",
         )
-    if issue_codes & {"duplicate_clean_sha", "duplicate_telemetry_sha", "stale_top_split_manifests", "stale_kaggle_copy", "duplicate_vm_pulled", "duplicate_snapshots", "partial_snapshots"}:
+    if issue_codes & {"duplicate_clean_sha", "duplicate_telemetry_sha", "stale_top_split_manifests", "stale_kaggle_copy", "duplicate_snapshots", "partial_snapshots"}:
         return (
             "⚠ Phát hiện dữ liệu trùng lặp / bản sao lệch",
             "Gõ [bold yellow]reset stale[/] (hoặc [bold green]r[/]) để dọn bản trùng/lệch trước khi chạy bước tiếp theo, hoặc gõ [bold cyan]2 (status)[/] để xem chi tiết.",
@@ -7913,10 +7962,10 @@ def _compute_next_step_hint(cfg: Optional[dict] = None) -> Tuple[str, str, str, 
         )
     if not hygiene.get("has_track_a_data") and not hygiene.get("has_track_b_data"):
         return (
-            "Sẵn sàng khởi chạy Pipeline mới (Workspace đang sạch)",
-            "• [bold cyan]Track A (CCS '19)[/]: Gõ [bold yellow]3a[/] ([bold]collect[/], hoặc [bold green]r[/]) ➔ [bold white]3b (clean)[/] ➔ [bold white]3c (split)[/] ➔ [bold white]4 (pack-vm)[/] ➔ [bold white]5 (serve)[/] ➔ [bold white]6 (train)[/] ➔ [bold white]7 (detect)[/].\n"
-            "• [bold magenta]Track B (Fileless)[/]: Gõ [bold yellow]t[/] ([bold]telemetry[/]) ➔ [bold yellow]7 (detect)[/].",
-            "collect",
+            "Sẵn sàng khởi chạy Pipeline mới (VMware-First · Workspace Host sạch)",
+            "• [bold cyan]Luồng chuẩn VMware (An toàn — khuyến nghị)[/]: Gõ [bold yellow]4[/] ([bold]pack-vm[/], hoặc [bold green]r[/]) ➔ [bold white]5 (serve)[/] ➔ chạy [bold yellow]vm_cli.ps1[/] trong Win10-Lab (Thu thập/Clean/Split/S1–S4/C# cả Track A & B) ➔ [bold white]6 (train)[/] ➔ [bold white]7 (detect)[/].\n"
+            "• [bold dim]Tùy chọn chạy cục bộ trên Host[/]: Mở [bold yellow]data[/] (hoặc [bold yellow]3a collect[/] / [bold magenta]t telemetry[/]).",
+            "pack-vm",
             "cyan",
         )
     if pipe_state["raw_pending_clean"] or ((n_raw > 0 or raw_zip) and n_clean == 0):
@@ -7961,7 +8010,7 @@ def _compute_next_step_hint(cfg: Optional[dict] = None) -> Tuple[str, str, str, 
             "train",
             "yellow",
         )
-    if pipe_state["stage4_stale"] or pipe_state["has_partial_downstream"] or ((has_stage2_data or has_tel_jsonl) and not (pipe_state["has_t5"] and pipe_state["has_t6"])):
+    if pipe_state["stage4_stale"] or pipe_state["has_partial_downstream"] or ((has_stage2_data or has_track_b_any) and not (pipe_state["has_t5"] and pipe_state["has_t6"])):
         return (
             "Tiếp nối: Chờ đánh giá & phát hiện tấn công (Stage 4: detect)",
             "Gõ [bold yellow]7[/] ([bold]detect[/]) hoặc [bold green]r[/] ([bold]resume[/]) để tính Table 5, Table 6A/6C (Track A + Track B) và lưu Archive Snapshot.",
@@ -8041,16 +8090,13 @@ def cmd_interactive():
         "  [bold yellow]f[/]  hoặc [bold white]flow[/]          : [bold magenta]Sơ đồ 2 Track (Track A CCS '19 + Track B Fileless) & chú giải[/]\n"
         "  [bold yellow]p[/]  hoặc [bold white]profile[/]       : [bold cyan]Hồ sơ Dữ liệu (Track A Splits, S1–S4, Track B & VMware)[/]\n"
         "  [bold yellow]v[/]  hoặc [bold white]vmware[/]        : Kiểm tra hạ tầng VMware Win10-Lab & hướng dẫn kết nối\n\n"
-        "[bold cyan]2. CHẠY PIPELINE NGHIÊN CỨU (STAGE 1 ➔ 4)[/]\n"
-        "  [bold yellow]3a[/] hoặc [bold white]collect[/]       : [Stage 1.1] Thu thập script GitHub (Benign / Malicious)\n"
-        "  [bold yellow]3b[/] hoặc [bold white]clean[/]         : [Stage 1.2] Lọc 6 tầng AST tĩnh & khử trùng lặp SHA-256/AST\n"
-        "  [bold yellow]3c[/] hoặc [bold white]split[/]         : [Stage 1.3] Chia tập Train/Val/Test/Pilot leak-free & đồng bộ tỷ lệ\n"
-        "  [bold yellow]t[/]  hoặc [bold white]telemetry[/]     : [bold magenta][Track B][/]   Tạo dữ liệu Fileless (4688/4104) đồng bộ tỷ lệ\n"
-        "  [bold yellow]4[/]  hoặc [bold white]pack-vm[/]       : [Stage 2.1] Đóng gói pilot + C# engine (--stdin) sang VMware\n"
-        "  [bold yellow]5[/]  hoặc [bold white]serve[/]         : [Stage 2.2] [bold green]Bật Server 2 chiều ➔ nhấn Enter kéo file về Host[/]\n"
-        "  [bold yellow]6[/]  hoặc [bold white]train[/]         : [Stage 3]   Huấn luyện Classifier (Kaggle Cloud hoặc Local T4)\n"
-        "  [bold yellow]7[/]  hoặc [bold white]detect[/]        : [Stage 4]   Đo AST Sim (T5) & OOA Track A+B (T6A/T6C)\n"
-        "  [bold yellow]r[/]  hoặc [bold white]resume[/]        : [bold green]Chẩn đoán tiến độ & chạy nối tiếp đúng bước tiếp theo[/]\n\n"
+        "[bold cyan]2. CHẠY PIPELINE NGHIÊN CỨU (VMWARE-FIRST ➔ HOST / KAGGLE)[/]\n"
+        "  [bold yellow]4[/]  hoặc [bold white]pack-vm[/]       : [Stage 1–2 VM] Đóng gói toolkit + C# engine sang VMware (thu/clean/split/S1–S4 trong VM)\n"
+        "  [bold yellow]5[/]  hoặc [bold white]serve[/]         : [Stage 2 Sync] [bold green]Bật Server 2 chiều ➔ chạy vm_cli.ps1 trong VM & nhấn Enter kéo về Host[/]\n"
+        "  [bold yellow]6[/]  hoặc [bold white]train[/]         : [Stage 3]      Huấn luyện Classifier (Kaggle Cloud hoặc Local)\n"
+        "  [bold yellow]7[/]  hoặc [bold white]detect[/]        : [Stage 4]      Đo AST Sim (T5) & OOA Track A+B (T6A/T6C)\n"
+        "  [bold yellow]r[/]  hoặc [bold white]resume[/]        : [bold green]Chẩn đoán tiến độ & chạy nối tiếp đúng bước tiếp theo[/]\n"
+        "  [dim]Tùy chọn chạy Stage 1 cục bộ trên Host (khi không dùng VM):[/] [cyan]data[/] | [cyan]3a collect[/] | [cyan]3b clean[/] | [cyan]3c split[/] | [cyan]t telemetry[/]\n\n"
         "[bold cyan]3. KẾT QUẢ, SOI MẪU & QUẢN LÝ DỮ LIỆU[/]\n"
         "  [bold yellow]8[/]  hoặc [bold white]tree[/]          : [bold green]Cây thư mục dữ liệu & results/ (gồm Archive Snapshots)[/]\n"
         "  [bold yellow]9[/]  hoặc [bold white]clean-results[/] : [bold yellow]Quản lý / khôi phục / xóa Snapshot kết quả trên Host[/]\n"
