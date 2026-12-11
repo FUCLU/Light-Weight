@@ -1,14 +1,16 @@
 ﻿param(
     [string]$InputDir = "C:\Light-Weight\data\pilot",
     [string]$OutputDir = "C:\Light-Weight\data\obfuscated",
-    [switch]$Force
+    [switch]$Force,
+    [switch]$WorkerMode
 )
 
 chcp 65001 | Out-Null
+[Console]::InputEncoding = [System.Text.Encoding]::UTF8
 [Console]::OutputEncoding = [System.Text.Encoding]::UTF8
 $OutputEncoding = [System.Text.Encoding]::UTF8
 $ErrorActionPreference = "SilentlyContinue"
-$ProgressPreference = "SilentlyContinue"
+$ProgressPreference = if ($WorkerMode) { "SilentlyContinue" } else { "Continue" }
 
 # Định nghĩa 4 scheme làm rối theo đúng Table 2 & Figure 1 trong Li et al. (CCS '19)
 function ConvertTo-RandomCase([string]$text) {
@@ -123,7 +125,7 @@ function ConvertTo-S3Launcher([string]$code) {
 function ConvertTo-S4MultiLayer([string]$code) {
     # S4: O1 + O3 (Script block-level, Hex encoding không khóa + Dynamic Launcher - Table 2)
     $bytes = [System.Text.Encoding]::UTF8.GetBytes($code)
-    $hex = ($bytes | ForEach-Object { '{0:X2}' -f $_ }) -join ''
+    $hex = if ($bytes.Length -gt 0) { [System.BitConverter]::ToString($bytes).Replace('-', '') } else { '' }
     $sb = @(
         "# [CCS '19 S4] O1+O3 Script Block-Level (Hex Encoding + Dynamic Launcher)",
         "`$hx = '$hex'",
@@ -132,6 +134,75 @@ function ConvertTo-S4MultiLayer([string]$code) {
         "& `$launcher ([System.Text.Encoding]::UTF8.GetString(`$arr))"
     ) -join "`r`n"
     return $sb
+}
+
+function Write-TextAtomic([string]$TargetPath, [string]$TextContent) {
+    $tmpPath = "$TargetPath.tmp"
+    [System.IO.File]::WriteAllText($tmpPath, $TextContent, [System.Text.UTF8Encoding]::new($true))
+    Move-Item -Path $tmpPath -Destination $TargetPath -Force
+}
+
+function Test-SampleReady([string]$OutSub) {
+    if (-not (Test-Path $OutSub)) { return $false }
+    $reqFiles = @("original.ps1", "S1_token.ps1", "S2_encoding.ps1", "S3_launcher.ps1", "S4_multilayer.ps1")
+    foreach ($rf in $reqFiles) {
+        $rp = Join-Path $OutSub $rf
+        if (-not (Test-Path $rp) -or ((Get-Item $rp).Length -le 0)) {
+            return $false
+        }
+    }
+    return $true
+}
+
+function Invoke-ObfuscateOneScript([string]$InputFile, [string]$OutSub, [switch]$ForceWrite) {
+    if (-not $ForceWrite -and (Test-SampleReady $OutSub)) {
+        return "SKIP"
+    }
+    if (-not (Test-Path $InputFile)) {
+        return "ERR|Missing input file"
+    }
+
+    $rawCode = [System.IO.File]::ReadAllText($InputFile, [System.Text.Encoding]::UTF8)
+    if ([string]::IsNullOrWhiteSpace($rawCode)) {
+        $rawCode = Get-Content -Path $InputFile -Raw
+    }
+    if ([string]::IsNullOrWhiteSpace($rawCode)) {
+        return "SKIP"
+    }
+
+    if (-not (Test-Path $OutSub)) { New-Item -ItemType Directory -Path $OutSub -Force | Out-Null }
+
+    $origTmp = Join-Path $OutSub "original.ps1.tmp"
+    Copy-Item $InputFile -Destination $origTmp -Force
+    Move-Item -Path $origTmp -Destination (Join-Path $OutSub "original.ps1") -Force
+
+    Write-TextAtomic (Join-Path $OutSub "S1_token.ps1") (ConvertTo-S1Token $rawCode)
+    Write-TextAtomic (Join-Path $OutSub "S2_encoding.ps1") (ConvertTo-S2Encoding $rawCode)
+    Write-TextAtomic (Join-Path $OutSub "S3_launcher.ps1") (ConvertTo-S3Launcher $rawCode)
+    Write-TextAtomic (Join-Path $OutSub "S4_multilayer.ps1") (ConvertTo-S4MultiLayer $rawCode)
+    return "OK"
+}
+
+if ($WorkerMode) {
+    [Console]::Out.WriteLine("READY")
+    [Console]::Out.Flush()
+    while ($true) {
+        $line = [Console]::In.ReadLine()
+        if ($null -eq $line) { break }
+        $trimmed = $line.Trim()
+        if ($trimmed -eq "" ) { continue }
+        if ($trimmed -eq "__EXIT__") { break }
+        try {
+            $job = $trimmed | ConvertFrom-Json
+            $status = Invoke-ObfuscateOneScript -InputFile ([string]$job.in) -OutSub ([string]$job.out) -ForceWrite:([bool]$job.force)
+            [Console]::Out.WriteLine($status)
+        } catch {
+            $errMsg = ($_.Exception.Message -replace '[\r\n]+', ' ')
+            [Console]::Out.WriteLine("ERR|$errMsg")
+        }
+        [Console]::Out.Flush()
+    }
+    exit 0
 }
 
 if (-not (Test-Path $OutputDir)) { New-Item -ItemType Directory -Path $OutputDir -Force | Out-Null }
@@ -149,59 +220,28 @@ Write-Host "Mỗi script sẽ sinh ra 4 biến thể: S1 Token, S2 Encoding, S3 
 foreach ($f in $files) {
     $idx++
     $outSub = Join-Path $OutputDir ($f.BaseName)
-    if (-not $Force -and (Test-Path $outSub)) {
-        $reqFiles = @("original.ps1", "S1_token.ps1", "S2_encoding.ps1", "S3_launcher.ps1", "S4_multilayer.ps1")
-        $allReady = $true
-        foreach ($rf in $reqFiles) {
-            $rp = Join-Path $outSub $rf
-            if (-not (Test-Path $rp) -or ((Get-Item $rp).Length -le 0)) {
-                $allReady = $false
-                break
-            }
-        }
-        if ($allReady) {
-            $skipped++
-            continue
-        }
+    if (-not $Force -and (Test-SampleReady $outSub)) {
+        $skipped++
+        continue
     }
 
-    $created++
     $elapsed = ((Get-Date) - $startTime).TotalSeconds
-    $secRemain = if ($created -gt 1) { [math]::Round(($total - $idx) * ($elapsed / ($created - 1))) } else { 0 }
+    $secRemain = if ($created -gt 0) { [math]::Round(($total - $idx) * ($elapsed / $created)) } else { 0 }
     $percent = [math]::Round(($idx / [math]::Max($total, 1)) * 100, 1)
     $remainMin = [int]($secRemain / 60)
     $remainSec = [int]($secRemain % 60)
-    
+
     Write-Progress -Activity "Đang làm rối Scripts (CCS '19 S1-S4)" `
                    -Status "[$idx / $total - $percent%] $($f.Name) | Skip: $skipped" `
                    -PercentComplete $percent `
                    -SecondsRemaining $secRemain
-    
+
     $shortName = if ($f.Name.Length -gt 35) { $f.Name.Substring(0, 32) + "..." } else { $f.Name.PadRight(35) }
     $statusMsg = ("`r  [{0,3}/{1} - {2,5}%] Đang xử lý: {3} | Skip: {4} | Còn lại: {5:D2}:{6:D2}    " -f $idx, $total, $percent, $shortName, $skipped, $remainMin, $remainSec)
     Write-Host -NoNewline $statusMsg
 
-    if (-not (Test-Path $outSub)) { New-Item -ItemType Directory -Path $outSub -Force | Out-Null }
-    
-    Copy-Item $f.FullName -Destination (Join-Path $outSub "original.ps1") -Force
-    
-    $rawCode = Get-Content -Path $f.FullName -Raw -Encoding UTF8
-    if ([string]::IsNullOrWhiteSpace($rawCode)) {
-        $rawCode = Get-Content -Path $f.FullName -Raw
-    }
-    if ([string]::IsNullOrWhiteSpace($rawCode)) { continue }
-
-    $s1 = ConvertTo-S1Token $rawCode
-    Set-Content -Path (Join-Path $outSub "S1_token.ps1") -Value $s1 -Encoding UTF8
-
-    $s2 = ConvertTo-S2Encoding $rawCode
-    Set-Content -Path (Join-Path $outSub "S2_encoding.ps1") -Value $s2 -Encoding UTF8
-
-    $s3 = ConvertTo-S3Launcher $rawCode
-    Set-Content -Path (Join-Path $outSub "S3_launcher.ps1") -Value $s3 -Encoding UTF8
-
-    $s4 = ConvertTo-S4MultiLayer $rawCode
-    Set-Content -Path (Join-Path $outSub "S4_multilayer.ps1") -Value $s4 -Encoding UTF8
+    $res = Invoke-ObfuscateOneScript -InputFile $f.FullName -OutSub $outSub -ForceWrite:$Force
+    if ($res -eq "OK") { $created++ } else { $skipped++ }
 }
 
 Write-Progress -Activity "Đang làm rối Scripts (CCS '19 S1-S4)" -Completed

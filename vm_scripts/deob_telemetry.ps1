@@ -85,6 +85,10 @@ if ($needHeader) {
 
 Write-Host "`n=== TRACK B TẦNG 2 (VMWARE): GIẢI RỐI C# --stdin CHO $total BẢN GHI (Có Resume Checkpoint) ===" -ForegroundColor Cyan
 
+$sandboxDir = Join-Path (Split-Path -Parent $TelemetryJsonl) "_deob_sandbox"
+if (Test-Path $sandboxDir) { Remove-Item $sandboxDir -Recurse -Force -ErrorAction SilentlyContinue }
+New-Item -ItemType Directory -Path $sandboxDir -Force | Out-Null
+
 try {
     for ($i = 0; $i -lt $total; $i++) {
         if ($doneMap.ContainsKey($i)) { continue }
@@ -115,6 +119,7 @@ try {
             $psi = New-Object System.Diagnostics.ProcessStartInfo
             $psi.FileName = $DeobExe
             $psi.Arguments = "--stdin"
+            $psi.WorkingDirectory = $sandboxDir
             $psi.UseShellExecute = $false
             $psi.CreateNoWindow = $true
             $psi.RedirectStandardInput = $true
@@ -168,6 +173,7 @@ try {
     $ckptWriter.Close()
     $timingWriter.Flush()
     $timingWriter.Close()
+    if (Test-Path $sandboxDir) { Remove-Item $sandboxDir -Recurse -Force -ErrorAction SilentlyContinue }
 }
 
 if ($doneMap.Count -ge $total -and $total -gt 0) {

@@ -15,13 +15,17 @@ import csv
 import json
 import os
 import re
+import shutil
 import subprocess
 import sys
+import tempfile
 import threading
 import time
 from concurrent.futures import ThreadPoolExecutor, as_completed
 from pathlib import Path
 from typing import Dict, List, Optional, Set, Tuple
+
+from vm_progress import InterruptMonitor, create_progress_bar, kill_proc_tree
 
 DANGER_REGEX = re.compile(
     r"\b(Stop-Computer|Restart-Computer|shutdown(?:\.exe)?|Win32Shutdown|ExitWindowsEx)\b",
@@ -42,89 +46,122 @@ def _default_workers(requested: int) -> int:
     return max(2, min(4, cpu))
 
 
-def _kill_proc_tree(proc: subprocess.Popen) -> None:
-    try:
-        if os.name == "nt":
-            subprocess.run(
-                ["taskkill", "/F", "/T", "/PID", str(proc.pid)],
-                stdout=subprocess.DEVNULL,
-                stderr=subprocess.DEVNULL,
-                timeout=5,
-            )
-        else:
-            proc.kill()
-    except Exception:
-        try:
-            proc.kill()
-        except Exception:
-            pass
-
-
 def _run_deob_file(
     deob_exe: str,
     in_path: Path,
     out_path: Path,
     timeout_sec: int,
-) -> Tuple[float, int, int]:
-    """Run PowershellDeobfuscation.exe <in> <out> with hard timeout & tree kill."""
+    monitor: Optional[InterruptMonitor] = None,
+    sandbox_root: Optional[Path] = None,
+) -> Tuple[float, int, int, bool]:
+    """Run PowershellDeobfuscation.exe <in> <out> inside an isolated cwd sandbox."""
+    if monitor and monitor.stop_event.is_set():
+        return 0.0, 0, -1, True
     t0 = time.perf_counter()
     timed_out = 0
+    cancelled = False
     rc = -1
     creationflags = getattr(subprocess, "CREATE_NO_WINDOW", 0) if os.name == "nt" else 0
+    task_cwd = tempfile.mkdtemp(
+        prefix="t_",
+        dir=str(sandbox_root) if sandbox_root else None,
+    )
     proc = subprocess.Popen(
-        [deob_exe, str(in_path), str(out_path)],
+        [str(Path(deob_exe).resolve()), str(in_path.resolve()), str(out_path.resolve())],
         stdin=subprocess.DEVNULL,
         stdout=subprocess.DEVNULL,
         stderr=subprocess.DEVNULL,
+        cwd=task_cwd,
         creationflags=creationflags,
     )
+    if monitor:
+        monitor.track_proc(proc)
     try:
         rc = proc.wait(timeout=timeout_sec)
+        if monitor and monitor.stop_event.is_set():
+            cancelled = True
     except subprocess.TimeoutExpired:
-        timed_out = 1
-        _kill_proc_tree(proc)
+        if monitor and monitor.stop_event.is_set():
+            cancelled = True
+        else:
+            timed_out = 1
+        kill_proc_tree(proc)
         try:
             proc.wait(timeout=2)
         except Exception:
             pass
+    finally:
+        if monitor:
+            monitor.untrack_proc(proc)
+        shutil.rmtree(task_cwd, ignore_errors=True)
+    if cancelled:
+        try:
+            if out_path.is_file() and out_path.stat().st_size == 0:
+                out_path.unlink()
+        except Exception:
+            pass
     elapsed_ms = (time.perf_counter() - t0) * 1000.0
-    return elapsed_ms, timed_out, rc
+    return elapsed_ms, timed_out, rc, cancelled
 
 
 def _run_deob_stdin(
     deob_exe: str,
     script_text: str,
     timeout_sec: int,
-) -> Tuple[str, float, int]:
-    """Run PowershellDeobfuscation.exe --stdin with hard timeout & tree kill."""
+    monitor: Optional[InterruptMonitor] = None,
+    sandbox_root: Optional[Path] = None,
+) -> Tuple[str, float, int, bool]:
+    """Run PowershellDeobfuscation.exe --stdin inside an isolated cwd sandbox."""
+    if monitor and monitor.stop_event.is_set():
+        return "", 0.0, 0, True
     t0 = time.perf_counter()
     timed_out = 0
+    cancelled = False
     out_text = ""
     creationflags = getattr(subprocess, "CREATE_NO_WINDOW", 0) if os.name == "nt" else 0
+    task_cwd = tempfile.mkdtemp(
+        prefix="t_",
+        dir=str(sandbox_root) if sandbox_root else None,
+    )
     proc = subprocess.Popen(
-        [deob_exe, "--stdin"],
+        [str(Path(deob_exe).resolve()), "--stdin"],
         stdin=subprocess.PIPE,
         stdout=subprocess.PIPE,
         stderr=subprocess.PIPE,
+        cwd=task_cwd,
         creationflags=creationflags,
     )
+    if monitor:
+        monitor.track_proc(proc)
     try:
         stdout_bytes, _ = proc.communicate(
             input=(script_text or "").encode("utf-8", errors="replace"),
             timeout=timeout_sec,
         )
-        out_text = stdout_bytes.decode("utf-8", errors="replace").strip()
+        if monitor and monitor.stop_event.is_set():
+            cancelled = True
+        else:
+            out_text = stdout_bytes.decode("utf-8", errors="replace").strip()
     except subprocess.TimeoutExpired:
-        timed_out = 1
-        _kill_proc_tree(proc)
+        if monitor and monitor.stop_event.is_set():
+            cancelled = True
+        else:
+            timed_out = 1
+        kill_proc_tree(proc)
         try:
             proc.communicate(timeout=2)
         except Exception:
             pass
     except Exception:
-        _kill_proc_tree(proc)
+        if monitor and monitor.stop_event.is_set():
+            cancelled = True
+        kill_proc_tree(proc)
+    finally:
+        if monitor:
+            monitor.untrack_proc(proc)
+        shutil.rmtree(task_cwd, ignore_errors=True)
     elapsed_ms = (time.perf_counter() - t0) * 1000.0
-    return out_text, elapsed_ms, timed_out
+    return out_text, elapsed_ms, timed_out, cancelled
 
 
 def _load_track_a_recorded(timing_path: Path) -> Set[Tuple[str, str]]:
@@ -239,17 +276,37 @@ def run_track_a(args: argparse.Namespace) -> int:
     to_cnt = 0
     ok_cnt = 0
     t_start = time.perf_counter()
+    print("    (Nhấn [Q] hoặc [Ctrl+C] để ngắt an toàn — có thể Resume/Chạy lại từ menu)", flush=True)
 
-    def _task(pair: Tuple[Path, Path]) -> Tuple[Path, Path, float, int]:
-        in_p, out_p = pair
-        ms, is_to, _ = _run_deob_file(str(deob_exe), in_p, out_p, args.timeout_sec)
-        return in_p, out_p, ms, is_to
+    pbar = create_progress_bar(total=len(pending), desc="Deob Track A", unit="mau")
+    interrupted = False
+    sandbox_root = target_dir.parent / "_deob_sandbox"
+    shutil.rmtree(sandbox_root, ignore_errors=True)
+    sandbox_root.mkdir(parents=True, exist_ok=True)
 
-    try:
-        with ThreadPoolExecutor(max_workers=workers) as pool:
+    with InterruptMonitor() as monitor:
+        def _task(pair: Tuple[Path, Path]) -> Tuple[Path, Path, float, int, bool]:
+            in_p, out_p = pair
+            ms, is_to, _, was_cancelled = _run_deob_file(
+                str(deob_exe), in_p, out_p, args.timeout_sec, monitor=monitor, sandbox_root=sandbox_root
+            )
+            return in_p, out_p, ms, is_to, was_cancelled
+
+        pool = ThreadPoolExecutor(max_workers=workers)
+        try:
             futures = [pool.submit(_task, p) for p in pending]
             for fut in as_completed(futures):
-                in_p, out_p, ms, is_to = fut.result()
+                if monitor.stop_event.is_set():
+                    for f_rem in futures:
+                        f_rem.cancel()
+                    monitor.kill_all()
+                    break
+                in_p, out_p, ms, is_to, was_cancelled = fut.result()
+                if was_cancelled or monitor.stop_event.is_set():
+                    for f_rem in futures:
+                        f_rem.cancel()
+                    monitor.kill_all()
+                    break
                 size_b = in_p.stat().st_size if in_p.is_file() else 0
                 with lock:
                     done_cnt += 1
@@ -262,18 +319,26 @@ def run_track_a(args: argparse.Namespace) -> int:
                     )
                     if done_cnt % 5 == 0 or done_cnt == len(pending):
                         timing_fp.flush()
-                    if done_cnt % 10 == 0 or done_cnt == len(pending):
-                        elapsed = time.perf_counter() - t_start
-                        rate = done_cnt / max(elapsed, 0.001)
-                        eta = int((len(pending) - done_cnt) / max(rate, 0.001))
-                        pct = (done_cnt * 100.0) / len(pending)
-                        print(
-                            f"  [{done_cnt:5d}/{len(pending)} - {pct:5.1f}%] "
-                            f"OK: {ok_cnt} | Timeout: {to_cnt} | Toc do: {rate:.2f} mau/s | ETA: {eta//60:02d}:{eta%60:02d}"
-                        )
-    finally:
-        timing_fp.flush()
-        timing_fp.close()
+                    pbar.set_postfix(ok=ok_cnt, to=to_cnt, refresh=False)
+                    pbar.update(1)
+        except KeyboardInterrupt:
+            monitor.trigger("Ctrl+C")
+            monitor.kill_all()
+        finally:
+            interrupted = monitor.stop_event.is_set()
+            pool.shutdown(wait=not interrupted, cancel_futures=True)
+            pbar.close()
+            timing_fp.flush()
+            timing_fp.close()
+            shutil.rmtree(sandbox_root, ignore_errors=True)
+
+    if interrupted:
+        print(
+            f"\n[!] Đã ngắt giải rối Track A ({monitor.reason}). "
+            f"Đã lưu {done_cnt}/{len(pending)} mẫu trong đợt (OK: {ok_cnt} | Timeout: {to_cnt}).",
+            flush=True,
+        )
+        return 130
 
     total_sec = int(time.perf_counter() - t_start)
     print(
@@ -390,19 +455,38 @@ def run_track_b(args: argparse.Namespace) -> int:
     done_cs = 0
     deob_ok = 0
     to_cnt = 0
-    t_start = time.perf_counter()
+    interrupted = False
+    interrupt_reason = ""
 
-    def _task_b(item: Tuple[int, dict, str]) -> Tuple[int, dict, str, str, float, int]:
-        idx, obj, dec_text = item
-        cand, ms, is_to = _run_deob_stdin(str(deob_exe), dec_text, args.timeout_sec)
-        return idx, obj, dec_text, cand, ms, is_to
+    if pending_csharp:
+        print("    (Nhấn [Q] hoặc [Ctrl+C] để ngắt an toàn — có thể Resume/Chạy lại từ menu)", flush=True)
+        pbar = create_progress_bar(total=len(pending_csharp), desc="Deob Track B", unit="rec")
+        sandbox_root = tel_path.parent / "_deob_sandbox"
+        shutil.rmtree(sandbox_root, ignore_errors=True)
+        sandbox_root.mkdir(parents=True, exist_ok=True)
+        with InterruptMonitor() as monitor:
+            def _task_b(item: Tuple[int, dict, str]) -> Tuple[int, dict, str, str, float, int, bool]:
+                idx, obj, dec_text = item
+                cand, ms, is_to, was_cancelled = _run_deob_stdin(
+                    str(deob_exe), dec_text, args.timeout_sec, monitor=monitor, sandbox_root=sandbox_root
+                )
+                return idx, obj, dec_text, cand, ms, is_to, was_cancelled
 
-    try:
-        if pending_csharp:
-            with ThreadPoolExecutor(max_workers=workers) as pool:
+            pool = ThreadPoolExecutor(max_workers=workers)
+            try:
                 futures = [pool.submit(_task_b, it) for it in pending_csharp]
                 for fut in as_completed(futures):
-                    idx, obj, dec_text, cand, ms, is_to = fut.result()
+                    if monitor.stop_event.is_set():
+                        for f_rem in futures:
+                            f_rem.cancel()
+                        monitor.kill_all()
+                        break
+                    idx, obj, dec_text, cand, ms, is_to, was_cancelled = fut.result()
+                    if was_cancelled or monitor.stop_event.is_set():
+                        for f_rem in futures:
+                            f_rem.cancel()
+                        monitor.kill_all()
+                        break
                     out_script = dec_text
                     with lock:
                         done_cs += 1
@@ -423,16 +507,30 @@ def run_track_b(args: argparse.Namespace) -> int:
                         if done_cs % 5 == 0 or done_cs == len(pending_csharp):
                             ckpt_fp.flush()
                             timing_fp.flush()
-                        if done_cs % 10 == 0 or done_cs == len(pending_csharp):
-                            pct = (done_cs * 100.0) / len(pending_csharp)
-                            print(
-                                f"  [{done_cs}/{len(pending_csharp)} - {pct:5.1f}%] C# ok: {deob_ok} | Timeout: {to_cnt}"
-                            )
-    finally:
-        ckpt_fp.flush()
-        ckpt_fp.close()
-        timing_fp.flush()
-        timing_fp.close()
+                        pbar.set_postfix(ok=deob_ok, to=to_cnt, refresh=False)
+                        pbar.update(1)
+            except KeyboardInterrupt:
+                monitor.trigger("Ctrl+C")
+                monitor.kill_all()
+            finally:
+                interrupted = monitor.stop_event.is_set()
+                interrupt_reason = monitor.reason
+                pool.shutdown(wait=not interrupted, cancel_futures=True)
+                pbar.close()
+                shutil.rmtree(sandbox_root, ignore_errors=True)
+
+    ckpt_fp.flush()
+    ckpt_fp.close()
+    timing_fp.flush()
+    timing_fp.close()
+
+    if interrupted:
+        print(
+            f"\n[!] Đã ngắt giải rối Track B ({interrupt_reason}). "
+            f"Đã lưu checkpoint ({len(done_map)}/{total}) tại {ckpt_path}!",
+            flush=True,
+        )
+        return 130
 
     if len(done_map) >= total and total > 0:
         tmp_path = tel_path.with_suffix(".jsonl.tmp")

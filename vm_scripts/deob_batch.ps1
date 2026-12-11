@@ -72,6 +72,10 @@ if ($needHeader) {
 Write-Host "`n=== BẮT ĐẦU GIẢI RỐI $total MẪU BẰNG POWERSHELLDEOBFUSCATION.EXE (Timeout: ${TimeoutSec}s/mẫu) ===" -ForegroundColor Cyan
 Write-Host "Chế độ Resume & ghi checkpoint CSV liên tục (tự bỏ qua file đã giải mã)`n" -ForegroundColor DarkGray
 
+$sandboxDir = Join-Path (Split-Path -Parent $TargetDir) "_deob_sandbox"
+if (Test-Path $sandboxDir) { Remove-Item $sandboxDir -Recurse -Force -ErrorAction SilentlyContinue }
+New-Item -ItemType Directory -Path $sandboxDir -Force | Out-Null
+
 try {
     foreach ($f in $obfFiles) {
         $idx++
@@ -113,6 +117,7 @@ try {
         $psi = New-Object System.Diagnostics.ProcessStartInfo
         $psi.FileName = $DeobExe
         $psi.Arguments = ('"{0}" "{1}"' -f $f.FullName, $outPath)
+        $psi.WorkingDirectory = $sandboxDir
         $psi.UseShellExecute = $false
         $psi.CreateNoWindow = $true
         $psi.RedirectStandardInput = $true
@@ -141,6 +146,7 @@ try {
 } finally {
     $csvWriter.Flush()
     $csvWriter.Close()
+    if (Test-Path $sandboxDir) { Remove-Item $sandboxDir -Recurse -Force -ErrorAction SilentlyContinue }
 }
 
 $totalElapsed = [math]::Round(((Get-Date) - $startTime).TotalSeconds)
