@@ -3,7 +3,8 @@
     [string]$Exe = "D:\Project\Light-Weight\tools\deobfuscator\PowershellDeobfuscation.exe",
     [string]$OutCsv = "D:\Project\Light-Weight\data\features.csv",
     [string]$TelemetryJsonl = "",
-    [int]$Limit = 0
+    [int]$Limit = 0,
+    [switch]$Resume
 )
 
 $ErrorActionPreference = "Stop"
@@ -16,6 +17,9 @@ if ([Environment]::Is64BitProcess) {
         $fwdArgs = @("-ExecutionPolicy", "Bypass", "-File", $PSCommandPath, "-ObfDir", $ObfDir, "-Exe", $Exe, "-OutCsv", $OutCsv, "-Limit", $Limit)
         if (-not [string]::IsNullOrWhiteSpace($TelemetryJsonl)) {
             $fwdArgs += @("-TelemetryJsonl", $TelemetryJsonl)
+        }
+        if ($Resume) {
+            $fwdArgs += "-Resume"
         }
         & $ps32 @fwdArgs
         exit $LASTEXITCODE
@@ -33,9 +37,76 @@ $probeFb = $fbField.GetValue($probe)
 $nExtra = if ($probeFb) { [int]$probeFb.Count } else { 4 }
 $nTotalFeat = 71 + $nExtra
 
-$w = [System.IO.StreamWriter]::new($OutCsv, $false, [System.Text.Encoding]::UTF8)
+$doneIndexFile = "$OutCsv.done"
+$doneDirs = New-Object 'System.Collections.Generic.HashSet[string]' ([System.StringComparer]::OrdinalIgnoreCase)
+$doneRepos = New-Object 'System.Collections.Generic.HashSet[string]' ([System.StringComparer]::OrdinalIgnoreCase)
+$appendMode = $false
 $featCols = (0..($nTotalFeat - 1) | ForEach-Object { "f_$_" }) -join ","
-$w.WriteLine("repo,$featCols,label")
+$expectedHeader = "repo,$featCols,label"
+
+if ($Resume -and (Test-Path $OutCsv) -and ((Get-Item $OutCsv).Length -gt 0)) {
+    try {
+        $sr = [System.IO.StreamReader]::new($OutCsv, [System.Text.Encoding]::UTF8)
+        try {
+            $firstLine = $sr.ReadLine()
+        } finally {
+            $sr.Dispose()
+        }
+        if ($firstLine -eq $expectedHeader) {
+            if (Test-Path $doneIndexFile) {
+                foreach ($dl in [System.IO.File]::ReadAllLines($doneIndexFile)) {
+                    if (-not [string]::IsNullOrWhiteSpace($dl)) { [void]$doneDirs.Add($dl.Trim()) }
+                }
+                $appendMode = $true
+            } else {
+                # Tương thích ngược với features.csv từ bản cũ (chưa có file .done)
+                $allCsvLines = [System.IO.File]::ReadAllLines($OutCsv)
+                if ($allCsvLines.Count -ge 2) {
+                    $repoCounts = @{}
+                    $lastRepoName = ""
+                    for ($li = 1; $li -lt $allCsvLines.Count; $li++) {
+                        $row = $allCsvLines[$li]
+                        if ([string]::IsNullOrWhiteSpace($row)) { continue }
+                        $rName = ($row.Split(",")[0]).Trim('"')
+                        if ($rName) {
+                            $repoCounts[$rName] = ([int]$repoCounts[$rName]) + 1
+                            $lastRepoName = $rName
+                        }
+                    }
+                    foreach ($kv in $repoCounts.GetEnumerator()) {
+                        if ($kv.Value -ge 5 -or $kv.Key -ne $lastRepoName) {
+                            [void]$doneRepos.Add([string]$kv.Key)
+                        }
+                    }
+                    if ($lastRepoName -and ([int]$repoCounts[$lastRepoName] -lt 5)) {
+                        $trimmed = New-Object 'System.Collections.Generic.List[string]'
+                        $trimmed.Add($allCsvLines[0])
+                        for ($li = 1; $li -lt $allCsvLines.Count; $li++) {
+                            $row = $allCsvLines[$li]
+                            if ([string]::IsNullOrWhiteSpace($row)) { continue }
+                            $rName = ($row.Split(",")[0]).Trim('"')
+                            if ($rName -ne $lastRepoName) { $trimmed.Add($row) }
+                        }
+                        [System.IO.File]::WriteAllLines($OutCsv, $trimmed, [System.Text.UTF8Encoding]::new($false))
+                    }
+                    $appendMode = $true
+                }
+            }
+        }
+    } catch {}
+}
+
+if (-not $appendMode -and (Test-Path $doneIndexFile)) {
+    Remove-Item $doneIndexFile -Force -ErrorAction SilentlyContinue
+}
+
+$utf8NoBom = [System.Text.UTF8Encoding]::new($false)
+$w = [System.IO.StreamWriter]::new($OutCsv, $appendMode, $utf8NoBom)
+$doneW = [System.IO.StreamWriter]::new($doneIndexFile, $appendMode, $utf8NoBom)
+if (-not $appendMode) {
+    $w.WriteLine($expectedHeader)
+    $w.Flush()
+}
 
 function Get-FeatureVector([string]$code) {
     $s2v = [PowershellDeobfuscation.Script2Vector]::new($code)
@@ -79,43 +150,79 @@ if (-not [string]::IsNullOrWhiteSpace($TelemetryJsonl) -and (Test-Path $Telemetr
 }
 else {
     $subdirs = Get-ChildItem -Path $ObfDir -Recurse -Filter "original.ps1" -File | ForEach-Object { $_.Directory }
+    $totalAll = $subdirs.Count
+    if ($appendMode -and ($doneDirs.Count -gt 0 -or $doneRepos.Count -gt 0)) {
+        $migratedCount = 0
+        $subdirs = $subdirs | Where-Object {
+            if ($doneDirs.Contains($_.FullName)) {
+                return $false
+            }
+            if ($doneRepos.Contains($_.Name)) {
+                $doneW.WriteLine($_.FullName)
+                $migratedCount++
+                return $false
+            }
+            return $true
+        }
+        if ($migratedCount -gt 0) { $doneW.Flush() }
+    }
     if ($Limit -gt 0) {
         $subdirs = $subdirs | Select-Object -First $Limit
     }
     $total = $subdirs.Count
-    Write-Host "Tổng số mẫu cần trích xuất: $total (số đặc trưng = $nTotalFeat)"
+    $alreadyDone = $totalAll - ($subdirs.Count)
+    if ($Limit -gt 0 -and $alreadyDone -lt ($doneDirs.Count + $doneRepos.Count)) { $alreadyDone = $doneDirs.Count + $doneRepos.Count }
+    Write-Host "Tổng mẫu: $totalAll | Đã xong (resume): $alreadyDone | Trích xuất đợt này: $total (số đặc trưng = $nTotalFeat)"
     $count = 0
 
-    foreach ($dir in $subdirs) {
-        $count++
-        $repo = $dir.Name
+    try {
+        foreach ($dir in $subdirs) {
+            $count++
+            $repo = $dir.Name
 
-        $origFile = Join-Path $dir.FullName "original.ps1"
-        if (Test-Path $origFile) {
-            try {
-                $code = [System.IO.File]::ReadAllText($origFile)
-                $v = Get-FeatureVector $code
-                $w.WriteLine(('"{0}",{1},0' -f $repo, $v))
-            } catch {}
-        }
-
-        foreach ($variant in @("S1_token.ps1", "S2_encoding.ps1", "S3_launcher.ps1", "S4_multilayer.ps1")) {
-            $vFile = Join-Path $dir.FullName $variant
-            if (Test-Path $vFile) {
+            $origFile = Join-Path $dir.FullName "original.ps1"
+            if (Test-Path $origFile) {
                 try {
-                    $code = [System.IO.File]::ReadAllText($vFile)
+                    $code = [System.IO.File]::ReadAllText($origFile)
                     $v = Get-FeatureVector $code
-                    $w.WriteLine(('"{0}",{1},1' -f $repo, $v))
+                    $w.WriteLine(('"{0}",{1},0' -f $repo, $v))
                 } catch {}
             }
-        }
 
-        if ($count % 50 -eq 0 -or $count -eq $total) {
-            $elapsed = $sw.Elapsed.ToString("mm\:ss")
-            Write-Host "  [$count/$total - $([math]::Round($count*100/$total))%] Đã xử lý $count/$total mẫu | Thời gian: $elapsed"
+            foreach ($variant in @("S1_token.ps1", "S2_encoding.ps1", "S3_launcher.ps1", "S4_multilayer.ps1")) {
+                $vFile = Join-Path $dir.FullName $variant
+                if (Test-Path $vFile) {
+                    try {
+                        $code = [System.IO.File]::ReadAllText($vFile)
+                        $v = Get-FeatureVector $code
+                        $w.WriteLine(('"{0}",{1},1' -f $repo, $v))
+                    } catch {}
+                }
+            }
+
+            $doneW.WriteLine($dir.FullName)
+            if ($count % 25 -eq 0 -or $count -eq $total) {
+                $w.Flush()
+                $doneW.Flush()
+            }
+
+            if ($count % 50 -eq 0 -or $count -eq $total) {
+                $elapsed = $sw.Elapsed.ToString("mm\:ss")
+                Write-Host "  [$count/$total - $([math]::Round($count*100/[math]::Max($total,1)))%] Đã xử lý $count/$total mẫu | Thời gian: $elapsed"
+            }
         }
+    } finally {
+        $w.Flush()
+        $w.Close()
+        $doneW.Flush()
+        $doneW.Close()
     }
 }
 
-$w.Close()
+if ($w -and $w.BaseStream) {
+    try { $w.Flush(); $w.Close() } catch {}
+}
+if ($doneW -and $doneW.BaseStream) {
+    try { $doneW.Flush(); $doneW.Close() } catch {}
+}
 Write-Host "`n[+] HOÀN TẤT! Đã lưu $nTotalFeat đặc trưng vào $OutCsv ($($sw.Elapsed.ToString('mm\:ss')))"

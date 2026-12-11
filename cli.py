@@ -24,6 +24,7 @@ import contextlib
 import functools
 from datetime import datetime
 from http.server import HTTPServer, SimpleHTTPRequestHandler
+from urllib.parse import urlparse, parse_qs, quote
 from typing import Optional, List, Dict, Tuple
 from collections import defaultdict
 
@@ -961,11 +962,38 @@ def _inspect_active_pipeline_state(cfg: Optional[dict] = None) -> dict:
     stage1_upstream_dirty = bool(raw_pending_clean or clean_pending_split or split_pending_pack)
 
     vm_pack = _first_existing(os.path.join(VM_BRIDGE_DIR, "vm_pilot_package.zip"), os.path.join(RESULTS_DIR, "vm_pilot_package.zip"))
+    has_vm_pack = bool(vm_pack and os.path.isfile(vm_pack))
     cur_pack_sha = _file_sha256_fast(vm_pack or "")
+    pack_code_stale = False
+    if has_vm_pack and packed_ts > 0:
+        code_watch_paths = (
+            glob.glob(os.path.join(VM_SCRIPTS_DIR, "*"))
+            + glob.glob(os.path.join(SCRIPTS_DIR, "*"))
+            + glob.glob(os.path.join(SRC_DIR, "**", "*.py"), recursive=True)
+        )
+        pack_code_stale = any(os.path.isfile(p) and os.path.getmtime(p) > packed_ts for p in code_watch_paths)
+
     obf_pairs = count_files(os.path.join(DATA_DIR, "obfuscated"))
     has_obf_zip = bool(fp_info["obf_zip_path"])
     n_feat_rows, _ = _inspect_features_stats()
     has_stage2_data = bool(obf_pairs > 0 or has_obf_zip or n_feat_rows > 0)
+
+    ckpt_status_path = _first_existing(
+        os.path.join(DATA_DIR, "checkpoint_status.json"),
+        os.path.join(VM_PULLED_DIR, "checkpoint_status.json"),
+    )
+    vm_ckpt_status = _read_json_dict(ckpt_status_path) if ckpt_status_path else {}
+    vm_checkpoint_partial = False
+    if vm_ckpt_status and vm_ckpt_status.get("checkpoint_only"):
+        ta_tot = int(vm_ckpt_status.get("track_a_total") or 0)
+        ta_done = int(vm_ckpt_status.get("track_a_done") or 0)
+        ta_to = int(vm_ckpt_status.get("track_a_timeout") or 0)
+        tb_tot = int(vm_ckpt_status.get("track_b_total") or 0)
+        tb_done = int(vm_ckpt_status.get("track_b_done") or 0)
+        still_running_vm = (ta_tot > 0 and (ta_done + ta_to) < ta_tot) or (tb_tot > 0 and tb_done < tb_tot)
+        is_full_sync = bool(sync_meta and sync_meta.get("source") in ("http_upload", "host_zip", "vmrun_pull") and has_obf_zip)
+        if still_running_vm and not is_full_sync:
+            vm_checkpoint_partial = True
 
     latest_s1_ts = max(raw_ts, clean_ts, split_ts)
     stage2_behind_s1 = bool(
@@ -975,19 +1003,23 @@ def _inspect_active_pipeline_state(cfg: Optional[dict] = None) -> dict:
         )
     )
     stage2_waiting_new_pack = bool(
-        pack_meta and cur_pack_sha and (
-            (sync_meta and sync_meta.get("pack_zip_sha256") and sync_meta.get("pack_zip_sha256") != cur_pack_sha)
+        has_vm_pack and (
+            (not has_stage2_data)
             or (
-                not sync_meta
-                and has_stage2_data
-                and (
-                    (pack_meta.get("obf_zip_sha256_at_pack") and pack_meta.get("obf_zip_sha256_at_pack") == fp_info["obf_zip_sha256"])
-                    or (pack_meta.get("features_sha256_at_pack") and pack_meta.get("features_sha256_at_pack") == fp_info["features_sha256"])
+                pack_meta and cur_pack_sha and (
+                    (sync_meta and sync_meta.get("pack_zip_sha256") and sync_meta.get("pack_zip_sha256") != cur_pack_sha)
+                    or (
+                        not sync_meta
+                        and (
+                            (pack_meta.get("obf_zip_sha256_at_pack") and pack_meta.get("obf_zip_sha256_at_pack") == fp_info["obf_zip_sha256"])
+                            or (pack_meta.get("features_sha256_at_pack") and pack_meta.get("features_sha256_at_pack") == fp_info["features_sha256"])
+                        )
+                    )
                 )
             )
         )
     )
-    s2_stale = bool(stage2_behind_s1 or (has_stage2_data and stage2_waiting_new_pack))
+    s2_stale = bool(stage2_behind_s1 or (has_stage2_data and stage2_waiting_new_pack and not vm_checkpoint_partial))
 
     has_t4 = _first_existing(os.path.join(EVAL_DIR, "table4_results.json"), os.path.join(EVAL_DIR, "table4_results.csv"), os.path.join(RESULTS_DIR, "table4_results.csv")) is not None
     has_weights = _first_existing(os.path.join(EVAL_DIR, "lr_weights.json"), os.path.join(KAGGLE_RES_DIR, "lr_weights.json"), os.path.join(RESULTS_DIR, "lr_weights.json")) is not None
@@ -1083,6 +1115,12 @@ def _inspect_active_pipeline_state(cfg: Optional[dict] = None) -> dict:
         "clean_pending_split": clean_pending_split,
         "split_pending_pack": split_pending_pack,
         "stage1_upstream_dirty": stage1_upstream_dirty,
+        "has_vm_pack": has_vm_pack,
+        "vm_pack_path": vm_pack or "",
+        "pack_code_stale": pack_code_stale,
+        "has_stage2_data": has_stage2_data,
+        "vm_ckpt_status": vm_ckpt_status,
+        "vm_checkpoint_partial": vm_checkpoint_partial,
         "stage2_waiting_new_pack": stage2_waiting_new_pack,
         "stage2_stale": s2_stale,
         "track_b_needs_tx": track_b_needs_tx,
@@ -1302,7 +1340,9 @@ def cmd_vmware_guide(interactive: bool = True) -> None:
         "  • [bold white]Bước 2 (Host)[/]: Chạy [bold green]4 (pack-vm)[/] để đóng gói toolkit + C# engine (và pilot nếu có) vào [italic]results/vm_bridge/vm_pilot_package.zip[/].\n"
         "  • [bold white]Bước 3 (Host ➔ VM)[/]: Chạy [bold green]5 (serve)[/] ➔ chọn [bold green]1 (start)[/]. Trong VM mở PowerShell (Admin) và dán lệnh 1 dòng:\n"
         f"       [bold green]irm http://{vm['primary_ip']}:8080/vm_run_pipeline.ps1 | iex[/]\n"
-        "  • [bold white]Bước 4 (VM ➔ Host)[/]: Trong [cyan]vm_cli.ps1[/], chạy [bold white][1] Thu thập -> [2] Clean & Split -> [3] S1–S4 & C# -> [4] Extract -> [5] Đẩy về Host[/]; nhấn [bold green]Enter[/] trên Host để đồng bộ.\n\n"
+        "       [dim](Tự kiểm tra SHA-256 trên VM: chỉ tải file code/tools/pilot mới hoặc thiếu, giữ nguyên toàn bộ data cũ đang chạy dở!)[/]\n"
+        "  • [bold white]Bước 4 (VM ➔ Host)[/]: Trong [cyan]vm_cli.ps1[/], chạy [bold white][1] Thu thập -> [2] Clean & Split -> [B] Chạy theo LÔ[/] (đa luồng C#, trích feature & tự đẩy checkpoint mỗi lô về Host).\n"
+        "       [dim]• Nếu VM bị ngắt giữa chừng: mở lại [cyan]vm_cli.ps1[/] chọn [bold cyan][R] Resume[/] (tự kiểm tra [V] dọn file 0-byte/cụt và chạy tiếp). Gõ [bold cyan]U / reload[/] để tự cập nhật code mới từ Host.[/]\n\n"
         "[bold yellow]3. Mẹo kiểm tra lỗi nhanh:[/]\n"
         "  • Nếu VM không tải được từ Host: trong menu [bold cyan]5 serve[/] gõ [bold yellow]ip[/] để chọn đúng card mạng NAT (`192.168.200.1`) hoặc Host-Only.\n"
         "  • Muốn xem trước mọi câu lệnh thủ công hoặc giải thích cú pháp: trong [bold cyan]5 serve[/] gõ [bold yellow]copy[/] hoặc [bold yellow]5 (syntax)[/]."
@@ -1484,31 +1524,48 @@ def cmd_status():
         st1 = f"[bold yellow]CLEAN READY ({n_clean:,}) — Cần split[/]"
     elif n_raw > 0 or raw_zip:
         st1 = f"[bold yellow]RAW READY ({n_raw:,} scripts)[/]"
+    elif has_vm_pack and not has_stage2_data:
+        st1 = "[bold cyan]VMWARE-FIRST (Đã pack)[/]"
     else:
         st1 = "[dim]NOT RUN (Empty)[/]"
-    disk1 = f"clean:{n_clean:,} | tr:{n_train:,} | p:{n_pilot}" if (n_clean or n_train or n_pilot) else (f"raw:{n_raw:,}" if n_raw else "[dim]0 scripts[/]")
+    disk1 = f"clean:{n_clean:,} | tr:{n_train:,} | p:{n_pilot}" if (n_clean or n_train or n_pilot) else (f"raw:{n_raw:,}" if n_raw else ("[dim]Trong VMware[/]" if has_vm_pack else "[dim]0 scripts[/]"))
     pipe_table.add_row("Stage 1: Data & Splits", "Crawler, 6-Stage Clean, GroupSplit", st1, disk1)
 
     # Phase 2: Stage 2 Obf & Deob
+    vm_ckpt = pipe_state.get("vm_ckpt_status") or {}
     if "orphan_stage2" in issue_codes:
         st2 = "[bold red]✘ ORPHANED (Thiếu S1)[/]"
     elif pipe_state["stage1_upstream_dirty"]:
         st2 = "[bold yellow]↻ STALE (S1 mới — Cần pack-vm)[/]"
+    elif pipe_state.get("vm_checkpoint_partial"):
+        ta_d = int(vm_ckpt.get("track_a_done") or 0)
+        ta_t = int(vm_ckpt.get("track_a_total") or 0)
+        tb_d = int(vm_ckpt.get("track_b_done") or 0)
+        tb_t = int(vm_ckpt.get("track_b_total") or 0)
+        st2 = f"[bold yellow]⏳ ĐANG CHẠY VM (A:{ta_d}/{ta_t} B:{tb_d}/{tb_t})[/]"
     elif pipe_state["stage2_stale"]:
         st2 = "[bold yellow]↻ STALE (Chờ serve VM mới)[/]"
     elif pipe_state["stage2_waiting_new_pack"] and has_vm_pack:
-        st2 = "[bold yellow]PACK MỚI (Chờ serve VM)[/]"
+        if has_stage2_data:
+            st2 = "[bold yellow]PACK MỚI (Chờ serve VM)[/]"
+        elif pipe_state.get("pack_code_stale"):
+            st2 = "[bold yellow]PACK CŨ (Có script mới — serve/pack)[/]"
+        else:
+            st2 = "[bold cyan]ĐÃ PACK (Chờ 5 serve)[/]"
     elif obf_pairs > 0 or has_obf_zip:
         st2 = f"[bold green]SYNCED ({obf_pairs:,} .ps1)[/]" if obf_pairs > 0 else "[bold green]ZIP READY (An toàn)[/]"
     elif n_feat_rows > 0:
         st2 = f"[bold green]FEATURES READY ({n_feat_rows:,})[/]"
     elif has_vm_pack:
-        st2 = "[bold yellow]PILOT PACKED (Chờ VM)[/]"
+        st2 = "[bold cyan]ĐÃ PACK (Chờ 5 serve)[/]"
     else:
         st2 = "[dim]NOT RUN[/]"
     disk2 = (
-        f"zip + {obf_pairs:,} .ps1" if (has_obf_zip and obf_pairs > 0)
-        else ("obfuscated_results.zip" if has_obf_zip else (f"{obf_pairs:,} .ps1" if obf_pairs > 0 else (os.path.basename(vm_pack) if vm_pack else "[dim]NONE[/]")))
+        f"ckpt ({n_feat_rows:,} feat)" if pipe_state.get("vm_checkpoint_partial")
+        else (
+            f"zip + {obf_pairs:,} .ps1" if (has_obf_zip and obf_pairs > 0)
+            else ("obfuscated_results.zip" if has_obf_zip else (f"{obf_pairs:,} .ps1" if obf_pairs > 0 else (os.path.basename(vm_pack) if vm_pack else "[dim]NONE[/]")))
+        )
     )
     pipe_table.add_row("Stage 2: Obf & Deob", "VMware S1-S4 & C# Deob (--stdin)", st2, disk2)
 
@@ -1604,7 +1661,8 @@ def cmd_status():
     # Section 4: Data Hygiene & Overwrite Policy
     render_hygiene_summary(console, hygiene)
 
-    # Section 5: Unified Sync & Next Actions Panel (matching Next-Gen & llmxcpg)
+    # Section 5: Unified Current Stage & Next Step (synchronized with _compute_next_step_hint / resume)
+    hint_title, hint_body, hint_cmd, hint_style = _compute_next_step_hint(cfg)
     sync_notes = []
     if pipe_state["has_unfinished_run"]:
         for r in pipe_state["reasons"]:
@@ -1615,18 +1673,14 @@ def cmd_status():
         sync_notes.append(f"• [yellow][{it['severity']}] {it['scope']}:[/] {it['detail']} ➔ [dim]{it['fix_hint']}[/]")
 
     if sync_notes:
-        console.print(Panel("\n".join(sync_notes), title="[bold yellow]Trạng Thái Đồng Bộ & Việc Cần Chạy Tiếp[/]", border_style="yellow", box=box.ROUNDED))
-    elif not hygiene.get("has_track_a_data") and not hygiene.get("has_track_b_data"):
-        console.print(Panel(
-            "• Workspace hiện đang sạch (0 data trên đĩa Host).\n"
-            "• Quy trình chuẩn (VMware-First): [bold cyan]4 (pack-vm)[/] ➔ [bold cyan]5 (serve)[/] [dim](thu thập, clean/split, S1–S4 & C# trong Win10-Lab)[/] ➔ [bold cyan]6 (train)[/] ➔ [bold cyan]7 (detect)[/]\n"
-            "• Tùy chọn chạy cục bộ trên Host (nếu muốn): [bold yellow]data[/] / [bold yellow]3a..3c[/] / [bold magenta]t (telemetry)[/]",
-            title="[bold cyan]Sẵn Sàng Khởi Chạy Pipeline Mới[/]",
-            border_style="cyan",
-            box=box.ROUNDED,
-        ))
-    else:
-        console.print("[dim green]✔ Toàn bộ dữ liệu, cấu hình & kết quả trên đĩa đang ĐỒNG BỘ tới Stage 4 (không có rò rỉ hay dữ liệu mồ côi).[/]")
+        console.print(Panel("\n".join(sync_notes), title="[bold yellow]Cảnh Báo Đồng Bộ & Mục Cần Lưu Ý[/]", border_style="yellow", box=box.ROUNDED))
+
+    console.print(Panel(
+        f"{hint_body}\n[dim]• Lệnh kế tiếp gợi ý: [bold {hint_style}]{hint_cmd}[/] (hoặc gõ [bold green]r[/] để tự chạy tiếp)[/]",
+        title=f"[bold {hint_style}]📍 GIAI ĐOẠN HIỆN TẠI: {hint_title}[/]",
+        border_style=hint_style,
+        box=box.ROUNDED,
+    ))
 
     console.print("[dim]➔ Lệnh hữu ích: [bold green]r[/] (resume bước tiếp) | [bold cyan]p[/] (profile) | [bold green]8 tree[/] | [bold yellow]check[/] | [bold blue]v[/] (vmware) | [bold magenta]f[/] (flow) | [bold cyan]10 report[/] | [bold red]reset[/][/]\n")
 
@@ -1819,6 +1873,9 @@ def cmd_check():
     elif has_stage2_data:
         st1_badge = "[bold green]✔ ĐỒNG BỘ TỪ VM[/]"
         st1_msg = "Dữ liệu Stage 1+2 đã được thu và xử lý an toàn trong VMware Win10-Lab"
+    elif has_vm_pack and not has_stage2_data:
+        st1_badge = "[bold cyan]● VMWARE-FIRST (ĐÃ PACK)[/]"
+        st1_msg = "Thu/Clean/Split sẽ chạy trong VMware ➔ Mở '5 (serve)' để kết nối VM"
     else:
         st1_badge = "[dim]○ CHỜ VMWARE / STAGE 1[/]"
         st1_msg = "Gõ '4 (pack-vm)' để đẩy toolkit sang VMware thu thập & xử lý (hoặc 'data' nếu chạy cục bộ)"
@@ -1831,18 +1888,33 @@ def cmd_check():
     )
 
     # Stage 2 Checks
+    vm_ckpt = pipe_state.get("vm_ckpt_status") or {}
     if "orphan_stage2" in issue_codes:
         st2_badge = "[bold red]✘ MỒ CÔI (ORPHAN)[/]"
         st2_msg = "Có file Stage 2 cũ nhưng thiếu Stage 1 ➔ Chạy 'reset stale'"
     elif pipe_state["stage1_upstream_dirty"]:
         st2_badge = "[bold yellow]⚠ CẦN ĐÓNG GÓI LẠI[/]"
         st2_msg = "Stage 1 vừa có dữ liệu/chia tập mới ➔ Cần '4 (pack-vm)' & chạy VM"
+    elif pipe_state.get("vm_checkpoint_partial"):
+        ta_d = int(vm_ckpt.get("track_a_done") or 0)
+        ta_t = int(vm_ckpt.get("track_a_total") or 0)
+        tb_d = int(vm_ckpt.get("track_b_done") or 0)
+        tb_t = int(vm_ckpt.get("track_b_total") or 0)
+        st2_badge = "[bold yellow]⏳ ĐANG CHẠY VM (PARTIAL)[/]"
+        st2_msg = f"Đã nhận checkpoint ({n_feat_rows:,} features | Track A: {ta_d}/{ta_t} | Track B: {tb_d}/{tb_t}) ➔ Mở '5 (serve)' & chọn [R] Resume trên VM"
     elif pipe_state["stage2_stale"]:
         st2_badge = "[bold yellow]⚠ ĐÃ CŨ (STALE)[/]"
         st2_msg = "Đã pack gói mới — cần mở '5 (serve)' & chạy lại trong VMware"
     elif pipe_state["stage2_waiting_new_pack"] and has_vm_pack:
-        st2_badge = "[bold yellow]⏳ CHỜ CHẠY VM MỚI[/]"
-        st2_msg = "Gói vm_pilot_package.zip mới đã sẵn sàng ➔ Cần '5 (serve)'"
+        if has_stage2_data:
+            st2_badge = "[bold yellow]⏳ CHỜ CHẠY VM MỚI[/]"
+            st2_msg = "Gói vm_pilot_package.zip mới đã sẵn sàng ➔ Cần '5 (serve)'"
+        elif pipe_state.get("pack_code_stale"):
+            st2_badge = "[bold yellow]⚠ PACK CŨ (CÓ SCRIPT MỚI)[/]"
+            st2_msg = "Đã pack zip nhưng script mới sửa ➔ Mở '5 (serve)' (tự đồng bộ SHA-256) hoặc '4 (pack-vm)' nén lại"
+        else:
+            st2_badge = "[bold cyan]⏳ ĐÃ PACK — CHỜ '5 serve'[/]"
+            st2_msg = "Đã đóng gói vm_pilot_package.zip ➔ Mở '5 (serve)' để kết nối VMware"
     elif has_obf_zip and obf_pairs == 0:
         st2_badge = "[bold green]✔ ĐÃ HOÀN THÀNH (ZIP)[/]"
         st2_msg = "Đã lưu an toàn trong data/obfuscated_results.zip (không bung file độc ra đĩa)"
@@ -4835,6 +4907,62 @@ def cmd_pack_vm(prompt_serve: bool = True):
         pass
 
     zip_target = os.path.join(VM_BRIDGE_DIR, "vm_pilot_package.zip")
+    pipe_state_pack = _inspect_active_pipeline_state()
+    zip_exists = pipe_state_pack["has_vm_pack"]
+    pack_meta = pipe_state_pack["pack_meta"]
+    cur_sig = pipe_state_pack["fingerprint"].get("pilot_sig", "")
+    sig_changed = bool(cur_sig and pack_meta.get("pilot_sig") and cur_sig != pack_meta.get("pilot_sig"))
+    code_newer = bool(pipe_state_pack.get("pack_code_stale"))
+    feat_csv, obf_zip, tx_path = _active_stage2_files()
+    feat_rows = _inspect_features_stats()[0] if feat_csv else 0
+    vm_ckpt = pipe_state_pack.get("vm_ckpt_status") or {}
+
+    if prompt_serve and sys.stdin.isatty() and (zip_exists or feat_csv or obf_zip):
+        zip_sz = f"{os.path.getsize(zip_target)/(1024*1024):.2f} MB" if zip_exists else "Chưa có"
+        pack_time = pack_meta.get("packed_at") or "—"
+        if not zip_exists:
+            pack_state = "[yellow]Chưa có gói zip[/]"
+        elif sig_changed or code_newer:
+            why = "tập split thay đổi" if sig_changed else "có script mới sửa"
+            pack_state = f"[bold yellow]⚠ Đã cũ ({why}) — nên đóng gói lại[/]"
+        else:
+            pack_state = "[bold green]✔ Còn khớp (sẵn sàng dùng ngay)[/]"
+
+        if pipe_state_pack.get("vm_checkpoint_partial"):
+            ta_d = int(vm_ckpt.get("track_a_done") or 0)
+            ta_t = int(vm_ckpt.get("track_a_total") or 0)
+            feat_state = f"[bold yellow]{feat_rows:,} dòng (Checkpoint VM A:{ta_d}/{ta_t})[/]"
+        else:
+            feat_state = f"[bold green]{feat_rows:,} dòng[/]" if feat_rows > 0 else "[dim]Chưa có[/]"
+        tx_state = "[bold green]Đã có[/]" if tx_path else "[dim]Chưa có[/]"
+        obf_state = "[bold green]Đã có[/]" if obf_zip else "[dim]Chưa có[/]"
+
+        has_stage2_done = bool(feat_csv and feat_rows > 0 and not pipe_state_pack.get("vm_checkpoint_partial"))
+        default_opt = "3" if (has_stage2_done and not sig_changed and not code_newer) else ("2" if (not zip_exists or sig_changed or code_newer) else "1")
+        opt_lines = (
+            f"  [bold white]• Gói VM hiện có :[/] {zip_sz} (lúc {pack_time}) — {pack_state}\n"
+            f"  [bold white]• Kết quả từ VM  :[/] features.csv: {feat_state} | transactions.json: {tx_state} | zip: {obf_state}\n\n"
+            f"  [bold cyan]Gợi ý bước tiếp theo:[/]\n"
+            f"    [bold green]1[/] : Mở ngay [bold cyan]5 (serve)[/] để kết nối / đồng bộ thông minh sang VMware\n"
+            f"    [bold yellow]2[/] : Đóng gói lại [bold]vm_pilot_package.zip[/] theo script & pilot mới nhất\n"
+        )
+        valid_choices = ["0", "1", "2"]
+        if has_stage2_done:
+            opt_lines += "    [bold magenta]3[/] : Sang bước tiếp theo [bold]6 (train)[/] — Huấn luyện Stage 3 trên dữ liệu hiện có\n"
+            valid_choices.append("3")
+        opt_lines += "    [bold white]0[/] : Quay lại Menu chính"
+
+        console.print(Panel(opt_lines, title="[bold cyan]TRẠNG THÁI PACK-VM & GỢI Ý BƯỚC TIẾP THEO[/]", box=box.ROUNDED, border_style="cyan"))
+        next_act = Prompt.ask("Chọn thao tác", choices=valid_choices, default=default_opt).strip()
+        if next_act == "0":
+            return
+        if next_act == "1":
+            cmd_serve()
+            return
+        if next_act == "3" and has_stage2_done:
+            cmd_train()
+            return
+
     console.print(Panel(
         f"[bold cyan]── ĐÓNG GÓI BỘ CÔNG CỤ & SCRIPT CHO MÁY ẢO VMWARE ─────[/]\n"
         f"Mục tiêu: Đóng gói script VM ([yellow]{VM_SCRIPTS_DIR}[/]), script thu thập/trích xuất ([yellow]{SCRIPTS_DIR}[/]) "
@@ -4907,6 +5035,12 @@ def cmd_pack_vm(prompt_serve: bool = True):
                 zf.write(tf, arcname)
                 progress.advance(task)
 
+            deob_data_dir = os.path.join(DEOB_DIR, "Data")
+            if os.path.isdir(deob_data_dir):
+                for df in glob.glob(os.path.join(deob_data_dir, "*")):
+                    if os.path.isfile(df):
+                        zf.write(df, os.path.join("tools", "Data", os.path.basename(df)))
+
             req_file = os.path.join(BASE_DIR, "requirements.txt")
             if os.path.isfile(req_file):
                 zf.write(req_file, "requirements.txt")
@@ -4914,14 +5048,16 @@ def cmd_pack_vm(prompt_serve: bool = True):
     _record_pack_meta(zip_target, pilot_count=len(pilot_files))
     sz_mb = os.path.getsize(zip_target) / (1024 * 1024)
     pilot_note = f"[bold]{len(pilot_files)} script pilot[/], " if pilot_files else "[dim]0 script pilot (thu trực tiếp trong VM)[/], "
+    vm_info = _inspect_vmware_readiness()
+    vm_ip_disp = vm_info.get("primary_ip") or "192.168.200.1"
     console.print(Panel(
         f"[bold green]✔ ĐÃ ĐÓNG GÓI THÀNH CÔNG BỘ CÔNG CỤ CHO VMWARE![/]\n\n"
         f"• File nén: [bold yellow]{zip_target}[/] ({sz_mb:.2f} MB)\n"
         f"• Chứa: {pilot_note}[bold]{len(vm_script_files)} vm_scripts[/], [bold]{len(py_ps_scripts)} scripts[/], và [bold]{len(tool_files)} binary C#[/].\n\n"
-        f"[bold cyan]Các bước tiếp theo trong VMware Win10-Lab:[/]\n"
-        f"1. Mở Web Server ([bold green]python cli.py serve[/]).\n"
-        f"2. Trong VMware Win10, dán lệnh: [bold yellow]irm http://192.168.200.1:8080/vm_run_pipeline.ps1 | iex[/]\n"
-        f"3. Sau khi VM chạy xong, nhấn [bold green]Enter[/] trên máy Host để kéo/nhận các file sạch về đẩy lên Kaggle!",
+        f"[bold cyan]Các bước tiếp theo:[/]\n"
+        f"1. Bật Web Server ([bold green]5 serve[/]).\n"
+        f"2. Trong VMware Win10, chạy 1 dòng: [bold yellow]irm http://{vm_ip_disp}:8080/vm_run_pipeline.ps1 | iex[/] (tự giữ data cũ & mở `vm_cli.ps1`).\n"
+        f"3. Trong `vm_cli.ps1`, chọn [bold yellow][B] Chạy theo LÔ[/] hoặc [bold cyan][R] Resume[/], rồi nhấn [bold green]Enter[/] trên Host để đồng bộ!",
         border_style="green"
     ))
 
@@ -5203,15 +5339,16 @@ def cmd_serve_guide():
     guide_text = (
         "[bold cyan]── CẨM NANG VẬN HÀNH WEB SERVER 2 CHIỀU & THỰC THI TRONG VMWARE ────[/]\n\n"
         "[bold yellow]1. Bản chất Web Server 2 chiều trong Light-Weight:[/]\n"
-        "• [bold green]Chiều đi (Host ➔ VM):[/] Máy thật mở socket HTTP để máy ảo tải gói dữ liệu [cyan]vm_pilot_package.zip[/] và script tự động.\n"
-        "• [bold green]Chiều về (VM ➔ Host):[/] Sau khi giải rối xong, máy ảo tự nén và gửi kết quả về máy thật qua [bold yellow]POST /upload[/].\n"
-        "• [bold white]Ưu điểm:[/][dim] Không cần cài driver VMware Tools, không bị lỗi clipboard hay kéo thả file giữa máy thật và máy ảo.[/]\n\n"
+        "• [bold green]Chiều đi (Host ➔ VM):[/] Máy thật mở HTTP Serve hỗ trợ [bold cyan]đồng bộ thông minh SHA-256[/] ([cyan]GET /vm_manifest.json[/] + [cyan]/vm_sync_file[/]) hoặc tải trọn gói [cyan]vm_pilot_package.zip[/] — tự giữ lại toàn bộ dữ liệu hợp lệ trên VM.\n"
+        "• [bold green]Chiều về (VM ➔ Host):[/] Máy ảo đẩy checkpoint nhẹ (`features.csv` + `transactions.json`) theo từng lô qua [bold yellow]POST /upload_checkpoint[/], và đẩy gói đầy đủ cuối cùng qua [bold yellow]POST /upload[/].\n"
+        "• [bold white]Ưu điểm:[/][dim] Không cần VMware Tools/clipboard; hỗ trợ giải rối đa luồng, Resume khi sụp VM và tự Reload khi sửa code trên Host.[/]\n\n"
         "[bold yellow]2. Quy trình thực hiện chuẩn 3 bước:[/]\n"
         "  [bold white]Bước 1 (Máy thật):[/] Bấm [bold green]1[/] (hoặc gõ [bold green]start[/]) để kích hoạt Web Server lắng nghe trên máy thật.\n"
-        "  [bold white]Bước 2 (Máy ảo):[/] Mở PowerShell (Run as Administrator) trong VMware Win10, dán duy nhất câu lệnh 1 dòng:\n"
+        "  [bold white]Bước 2 (Máy ảo):[/] Mở PowerShell (Run as Administrator) trong VMware Win10, dán lệnh 1 dòng:\n"
         "       [bold green]irm http://192.168.200.1:8080/vm_run_pipeline.ps1 | iex[/]\n"
-        "  [bold white]Bước 3 (Tự động hoàn toàn & Nhận kết quả):[/]\n"
-        "       • Máy ảo thực thi qua [bold cyan]vm_cli.ps1[/]: [Thu thập] ➔ [Clean & Split] ➔ [S1–S4 & C#] ➔ [Trích xuất] ➔ [POST /upload].\n"
+        "  [bold white]Bước 3 (Chạy theo LÔ, Resume & Nhận kết quả):[/]\n"
+        "       • Trong [bold cyan]vm_cli.ps1[/]: [1] Thu thập ➔ [2] Clean & Split ➔ [bold yellow][B] Chạy theo LÔ[/] (đa luồng 2–4 workers ➔ trích feature ➔ tự đẩy checkpoint về Host).\n"
+        "       • Nếu VM bị sụp giữa chừng: mở lại [bold cyan]vm_cli.ps1[/] chọn [bold cyan][R] Resume[/] (tự kiểm tra file lỗi `[V]` và chạy tiếp). Nếu vừa sửa code trên Host, gõ [bold cyan]U[/] hoặc [bold cyan]reload[/] để tự đồng bộ & Reload ngay.\n"
         "       • Máy thật giữ [bold cyan]S1–S4[/] an toàn trong [bold cyan]data/obfuscated_results.zip[/] (chỉ đọc RAM) và đồng bộ file sạch vào [bold cyan]results/vm_pulled/[/] & [bold cyan]data/[/].\n\n"
         "[bold yellow]3. Kết thúc Stage 2 & Trở về Menu chính:[/]\n"
         "• Sau khi máy thật báo nhận file sạch thành công, nhấn [bold green]Enter[/] trên máy thật để dừng Web Server.\n"
@@ -5282,6 +5419,7 @@ def _route_extracted_artifacts(extract_root: str):
     pulled_names = {
         "features.csv", "DATA_CARD.md", "TELEMETRY_CARD.md", "SPLIT_SUMMARY.md",
         "split_ratios.json", "transactions.json", "deob_timings.csv", "deob_telemetry_timings.csv",
+        "checkpoint_status.json",
     }
     data_sync_names = pulled_names | {"manifest_clean.jsonl", "manifest_train.jsonl", "manifest_val.jsonl", "manifest_test.jsonl", "manifest_pilot.jsonl"}
     for root, _, files in os.walk(extract_root):
@@ -5329,8 +5467,69 @@ def _safe_extract_clean_zip(zip_path: str, extract_to_root: Optional[str] = None
     return True
 
 
+def _build_vm_sync_manifest() -> Tuple[dict, Dict[str, str]]:
+    """Build SHA-256 manifest and strict allowlist path map for differential VM sync."""
+    files_meta: Dict[str, dict] = {}
+    path_map: Dict[str, str] = {}
+
+    def _add_file(host_path: str, vm_rel: str, category: str) -> None:
+        if not os.path.isfile(host_path):
+            return
+        norm_rel = vm_rel.replace("\\", "/").lstrip("/")
+        if "__pycache__" in norm_rel or norm_rel.endswith(".pyc"):
+            return
+        files_meta[norm_rel] = {
+            "sha256": _file_sha256_fast(host_path),
+            "size": os.path.getsize(host_path),
+            "category": category,
+        }
+        path_map[norm_rel] = host_path
+
+    if os.path.isdir(VM_SCRIPTS_DIR):
+        for p in glob.glob(os.path.join(VM_SCRIPTS_DIR, "*")):
+            _add_file(p, f"vm_scripts/{os.path.basename(p)}", "code")
+
+    if os.path.isdir(SCRIPTS_DIR):
+        for p in glob.glob(os.path.join(SCRIPTS_DIR, "*")):
+            _add_file(p, f"scripts/{os.path.basename(p)}", "code")
+
+    if os.path.isdir(SRC_DIR):
+        for p in glob.glob(os.path.join(SRC_DIR, "**", "*.py"), recursive=True):
+            _add_file(p, os.path.relpath(p, BASE_DIR), "code")
+
+    req_file = os.path.join(BASE_DIR, "requirements.txt")
+    _add_file(req_file, "requirements.txt", "code")
+
+    if os.path.isdir(DEOB_DIR):
+        for p in glob.glob(os.path.join(DEOB_DIR, "*")):
+            _add_file(p, f"tools/{os.path.basename(p)}", "tools")
+        deob_data_dir = os.path.join(DEOB_DIR, "Data")
+        if os.path.isdir(deob_data_dir):
+            for p in glob.glob(os.path.join(deob_data_dir, "*")):
+                _add_file(p, f"tools/Data/{os.path.basename(p)}", "tools")
+
+    pilot_count = 0
+    if os.path.isdir(PILOT_DIR):
+        for p in glob.glob(os.path.join(PILOT_DIR, "**", "*.ps1"), recursive=True):
+            if os.path.isfile(p):
+                pilot_count += 1
+                _add_file(p, f"data/splits/pilot/{os.path.relpath(p, PILOT_DIR)}", "pilot")
+        _add_file(os.path.join(PILOT_DIR, "manifest_pilot.jsonl"), "data/splits/pilot/manifest_pilot.jsonl", "pilot")
+
+    _add_file(os.path.join(DATA_DIR, "split_ratios.json"), "data/split_ratios.json", "pilot")
+
+    manifest = {
+        "generated_at": time.strftime("%Y-%m-%d %H:%M:%S"),
+        "split_fingerprint": _compute_split_fingerprint(),
+        "pilot_count": pilot_count,
+        "total_files": len(files_meta),
+        "files": files_meta,
+    }
+    return manifest, path_map
+
+
 class TwoWaySyncHTTPRequestHandler(SimpleHTTPRequestHandler):
-    """Máy chủ HTTP nội bộ 2 chiều: Vừa chia sẻ file sang VM (GET), vừa nhận file zip kết quả từ VM gửi ngược về (POST /upload)."""
+    """Máy chủ HTTP nội bộ 2 chiều: Chia sẻ file/manifest sang VM (GET), nhận checkpoint & zip kết quả (POST)."""
     def __init__(self, *args, directory=None, **kwargs):
         super().__init__(*args, directory=directory, **kwargs)
 
@@ -5340,7 +5539,93 @@ class TwoWaySyncHTTPRequestHandler(SimpleHTTPRequestHandler):
             return "text/plain; charset=utf-8"
         return ctype
 
+    def do_GET(self):
+        parsed = urlparse(self.path)
+        if parsed.path == "/vm_manifest.json":
+            manifest, _ = _build_vm_sync_manifest()
+            payload = json.dumps(manifest, ensure_ascii=False).encode("utf-8")
+            self.send_response(200)
+            self.send_header("Content-Type", "application/json; charset=utf-8")
+            self.send_header("Content-Length", str(len(payload)))
+            self.end_headers()
+            self.wfile.write(payload)
+            return
+
+        if parsed.path == "/vm_sync_file":
+            qs = parse_qs(parsed.query)
+            req_path = (qs.get("path", [""])[0] or "").replace("\\", "/").lstrip("/")
+            _, path_map = _build_vm_sync_manifest()
+            host_path = path_map.get(req_path)
+            if not host_path or not os.path.isfile(host_path):
+                self.send_response(404)
+                self.end_headers()
+                return
+            try:
+                fsize = os.path.getsize(host_path)
+                self.send_response(200)
+                self.send_header("Content-Type", "application/octet-stream")
+                self.send_header("Content-Length", str(fsize))
+                self.end_headers()
+                with open(host_path, "rb") as fp:
+                    while True:
+                        chunk = fp.read(64 * 1024)
+                        if not chunk:
+                            break
+                        self.wfile.write(chunk)
+            except Exception:
+                pass
+            return
+
+        super().do_GET()
+
     def do_POST(self):
+        if self.path.startswith("/upload_checkpoint"):
+            content_length = int(self.headers.get("Content-Length", 0))
+            if content_length > 0:
+                os.makedirs(DATA_DIR, exist_ok=True)
+                ckpt_zip = os.path.join(DATA_DIR, "vm_checkpoint_latest.zip")
+                with open(ckpt_zip, "wb") as f_ckpt:
+                    remaining = content_length
+                    while remaining > 0:
+                        chunk = self.rfile.read(min(remaining, 64 * 1024))
+                        if not chunk:
+                            break
+                        f_ckpt.write(chunk)
+                        remaining -= len(chunk)
+
+                extracted_ok = False
+                try:
+                    extracted_ok = _safe_extract_clean_zip(ckpt_zip)
+                    if extracted_ok:
+                        _record_vm_sync_meta(source="checkpoint_partial")
+                except Exception:
+                    pass
+
+                status_note = ""
+                status_file = os.path.join(DATA_DIR, "checkpoint_status.json")
+                if os.path.isfile(status_file):
+                    try:
+                        with open(status_file, "r", encoding="utf-8") as sf:
+                            st = json.load(sf)
+                        status_note = (
+                            f"{st.get('note', '')} | Track A: {st.get('track_a_done', 0)}/{st.get('track_a_total', 0)} "
+                            f"(TO: {st.get('track_a_timeout', 0)}) | Track B: {st.get('track_b_done', 0)}/{st.get('track_b_total', 0)}"
+                        ).strip(" |")
+                    except Exception:
+                        pass
+
+                self.send_response(200)
+                self.send_header("Content-Type", "application/json; charset=utf-8")
+                self.end_headers()
+                self.wfile.write(json.dumps({
+                    "status": "success",
+                    "type": "checkpoint",
+                    "extracted": extracted_ok,
+                }).encode("utf-8"))
+
+                console.print(f"[bold cyan][VM CHECKPOINT][/] Đã đồng bộ features/transactions tạm từ VM ({status_note or 'OK'}).")
+                return
+
         if self.path.startswith("/upload"):
             content_length = int(self.headers.get("Content-Length", 0))
             if content_length > 0:
@@ -5433,12 +5718,14 @@ class TwoWaySyncHTTPRequestHandler(SimpleHTTPRequestHandler):
 
 
 def generate_vm_pipeline_script(ip: str, port: int, target_file: str = "vm_pilot_package.zip") -> str:
-    """Sinh file script PowerShell tự động hóa trọn gói cho máy ảo VMware Win10 (Track A CCS '19 + Track B)."""
+    """Sinh file script PowerShell đồng bộ thông minh (SHA-256 diff, giữ dữ liệu hợp lệ trên VM) cho VMware Win10."""
     os.makedirs(VM_BRIDGE_DIR, exist_ok=True)
     script_path = os.path.join(VM_BRIDGE_DIR, "vm_run_pipeline.ps1")
-    content = f"""# ==============================================================
-# KỊCH BẢN TỰ ĐỘNG CHẠY TRỌN GÓI TRONG VMWARE WIN10 (CCS '19)
-# Tự động: Tải toolkit -> Chuẩn bị thư mục Track A/B -> Làm rối/Giải rối -> Đẩy về Host
+    template = r"""# ==============================================================
+# KỊCH BẢN ĐỒNG BỘ THÔNG MINH & TỰ ĐỘNG HÓA VMWARE WIN10 (CCS '19)
+# - Kiểm tra trước toàn bộ file/thư mục đang có trên C:\Light-Weight
+# - Chỉ tải về các file code/tools/pilot bị thiếu hoặc khác SHA-256
+# - Giữ nguyên toàn bộ dữ liệu làm dở hợp lệ để Resume ngay
 # ==============================================================
 chcp 65001 | Out-Null
 $ProgressPreference = "SilentlyContinue"
@@ -5446,40 +5733,136 @@ $ErrorActionPreference = "Continue"
 [Console]::OutputEncoding = [System.Text.Encoding]::UTF8
 $OutputEncoding = [System.Text.Encoding]::UTF8
 
-Write-Host "`n==========================================================" -ForegroundColor Cyan
-Write-Host "   QUY TRÌNH TỰ ĐỘNG HÓA LIGHT-WEIGHT (Li et al., CCS '19) " -ForegroundColor Cyan
-Write-Host "==========================================================" -ForegroundColor Cyan
+$HostIp = "__HOST_IP__"
+$HostPort = __HOST_PORT__
+$TargetFile = "__TARGET_FILE__"
+$VmRoot = "C:\Light-Weight"
 
-# [0/5] KHỞI TẠO CẤU TRÚC THƯ MỤC SẠCH TRONG VM
-Write-Host "`n>>> [0/5] Đang chuẩn bị thư mục làm việc trong C:\\Light-Weight\\data..." -ForegroundColor Yellow
+Write-Host "`n==================================================================" -ForegroundColor Cyan
+Write-Host "   LIGHT-WEIGHT VMWARE SMART SYNC (Kiểm tra & Cập nhật thông minh)" -ForegroundColor Cyan
+Write-Host "==================================================================" -ForegroundColor Cyan
+
 $vmDirs = @(
-    'C:\\Light-Weight\\data\\benign',
-    'C:\\Light-Weight\\data\\malicious',
-    'C:\\Light-Weight\\data\\obfuscated\\benign',
-    'C:\\Light-Weight\\data\\obfuscated\\malicious'
+    "$VmRoot\data\benign",
+    "$VmRoot\data\malicious",
+    "$VmRoot\data\obfuscated\benign",
+    "$VmRoot\data\obfuscated\malicious",
+    "$VmRoot\data\splits",
+    "$VmRoot\vm_scripts",
+    "$VmRoot\scripts",
+    "$VmRoot\tools"
 )
-foreach ($d in $vmDirs) {{
-    if (!(Test-Path $d)) {{ New-Item -ItemType Directory -Path $d -Force | Out-Null }}
-}}
-if (Test-Path 'C:\\Light-Weight\\host_artifacts.zip') {{
-    Remove-Item -Path 'C:\\Light-Weight\\host_artifacts.zip' -Force -ErrorAction SilentlyContinue
-}}
+foreach ($d in $vmDirs) {
+    if (!(Test-Path $d)) { New-Item -ItemType Directory -Path $d -Force | Out-Null }
+}
 
-# [1/5] TẢI VÀ GIẢI NÉN TOOLKIT TỪ HOST
-Write-Host "`n>>> [1/5] Đang tải và giải nén gói công cụ từ Host ({ip}:{port})..." -ForegroundColor Yellow
-$pkgUrl = "http://{ip}:{port}/{target_file}"
-$pkgDest = "C:\\Light-Weight\\{target_file}"
-Invoke-WebRequest -Uri $pkgUrl -OutFile $pkgDest -UseBasicParsing
-if ("{target_file}".EndsWith(".zip")) {{
-    Expand-Archive -Path $pkgDest -DestinationPath "C:\\Light-Weight" -Force
-    Write-Host "[+] Đã giải nén thành công vào C:\\Light-Weight" -ForegroundColor Green
-}}
+function Get-LocalSha256([string]$FilePath) {
+    if (!(Test-Path $FilePath)) { return "" }
+    try {
+        return (Get-FileHash -Path $FilePath -Algorithm SHA256 -ErrorAction Stop).Hash.ToLowerInvariant()
+    } catch { return "" }
+}
 
-cd C:\\Light-Weight
-powershell -ExecutionPolicy Bypass -File vm_scripts\\vm_cli.ps1 -HostIp "{ip}" -HostPort {port}
+# 1. Khảo sát nhanh dữ liệu đang có sẵn trên VM (không bao giờ tự xóa)
+$existingObf = (Get-ChildItem "$VmRoot\data\obfuscated" -Recurse -Filter "S*.ps1" -File -ErrorAction SilentlyContinue | Where-Object { $_.Name -notlike "*_deob.ps1" }).Count
+$existingDeob = (Get-ChildItem "$VmRoot\data\obfuscated" -Recurse -Filter "*_deob.ps1" -File -ErrorAction SilentlyContinue | Where-Object { $_.Length -gt 0 }).Count
+$existingTrain = (Get-ChildItem "$VmRoot\data\splits\train" -Recurse -Filter "*.ps1" -File -ErrorAction SilentlyContinue).Count
+$hasFeat = Test-Path "$VmRoot\data\features.csv"
+$hasTel = Test-Path "$VmRoot\data\telemetry_corpus.jsonl"
+$hasCkpt = Test-Path "$VmRoot\data\telemetry_corpus.deob.ckpt.jsonl"
+
+Write-Host "`n[1/3] Kiểm tra hiện trạng dữ liệu trên VM ($VmRoot):" -ForegroundColor Yellow
+Write-Host ("  • Track A (obfuscated/deob): {0} S*.ps1 | {1} *_deob.ps1 hợp lệ | train={2}" -f $existingObf, $existingDeob, $existingTrain) -ForegroundColor White
+Write-Host ("  • Features / Track B       : features.csv={0} | telemetry={1} | ckpt={2}" -f $hasFeat, $hasTel, $hasCkpt) -ForegroundColor White
+
+# 2. Tải Manifest SHA-256 từ Host để so sánh từng file
+$manifestUrl = "http://${HostIp}:${HostPort}/vm_manifest.json"
+$manifest = $null
+try {
+    $manifest = Invoke-RestMethod -Uri $manifestUrl -Method Get -TimeoutSec 15 -UseBasicParsing
+} catch {
+    Write-Host "[!] Không lấy được /vm_manifest.json ($_). Dùng fallback tải gói ZIP..." -ForegroundColor Yellow
+}
+
+if ($null -ne $manifest -and $null -ne $manifest.files) {
+    $syncStatePath = "$VmRoot\data\.host_sync_state.json"
+    $prevFp = ""
+    if (Test-Path $syncStatePath) {
+        try { $prevFp = [string]((Get-Content $syncStatePath -Raw | ConvertFrom-Json).split_fingerprint) } catch {}
+    }
+    $hostFp = [string]$manifest.split_fingerprint
+    $syncPilot = $true
+
+    if (-not [string]::IsNullOrWhiteSpace($prevFp) -and -not [string]::IsNullOrWhiteSpace($hostFp) -and $prevFp -ne $hostFp -and ($existingObf -gt 0 -or $existingTrain -gt 0)) {
+        Write-Host "`n[!] PHÁT HIỆN TẬP SPLIT TRÊN HOST ĐÃ THAY ĐỔI SO VỚI LẦN ĐỒNG BỘ TRƯỚC!" -ForegroundColor Yellow
+        Write-Host "    VM đang có dữ liệu làm dở ($existingDeob file *_deob.ps1)." -ForegroundColor Yellow
+        Write-Host "    [1] Chỉ nâng cấp code/scripts & tools, GIỮ NGUYÊN toàn bộ data VM hiện tại (Khuyên dùng khi đang chạy dở)" -ForegroundColor Green
+        Write-Host "    [2] Nâng cấp code/tools + đồng bộ cả pilot mới từ Host (không xóa train/val/obfuscated cũ)" -ForegroundColor White
+        $ans = (Read-Host "Chọn [1/2, mặc định 1]").Trim()
+        if ($ans -ne "2") { $syncPilot = $false }
+    }
+
+    $matched = 0
+    $toDownload = New-Object 'System.Collections.Generic.List[object]'
+    foreach ($prop in $manifest.files.PSObject.Properties) {
+        $rel = [string]$prop.Name
+        $meta = $prop.Value
+        $cat = [string]$meta.category
+        if ($cat -eq "pilot" -and -not $syncPilot) { continue }
+
+        $localPath = Join-Path $VmRoot ($rel -replace '/', '\')
+        $localSha = Get-LocalSha256 $localPath
+        if ($localSha -and $localSha -eq ([string]$meta.sha256).ToLowerInvariant()) {
+            $matched++
+        } else {
+            $toDownload.Add([PSCustomObject]@{ rel = $rel; local = $localPath; cat = $cat; size = [long]$meta.size })
+        }
+    }
+
+    Write-Host "`n[2/3] Kết quả đối chiếu SHA-256 với Host:" -ForegroundColor Yellow
+    Write-Host ("  • Đã khớp sẵn (bỏ qua tải lại): {0} files" -f $matched) -ForegroundColor Green
+    Write-Host ("  • Cần tải / nâng cấp           : {0} files" -f $toDownload.Count) -ForegroundColor Cyan
+
+    if ($toDownload.Count -gt 0) {
+        $dlIdx = 0
+        foreach ($item in $toDownload) {
+            $dlIdx++
+            $parent = Split-Path -Parent $item.local
+            if (!(Test-Path $parent)) { New-Item -ItemType Directory -Path $parent -Force | Out-Null }
+            $encPath = [System.Uri]::EscapeDataString($item.rel)
+            $fileUrl = "http://${HostIp}:${HostPort}/vm_sync_file?path=$encPath"
+            Write-Host ("  [{0}/{1}] Tải ({2}): {3}" -f $dlIdx, $toDownload.Count, $item.cat, $item.rel) -ForegroundColor DarkCyan
+            Invoke-WebRequest -Uri $fileUrl -OutFile $item.local -UseBasicParsing
+        }
+    }
+
+    if ($syncPilot -and -not [string]::IsNullOrWhiteSpace($hostFp)) {
+        $stateObj = @{ split_fingerprint = $hostFp; synced_at = (Get-Date).ToString("yyyy-MM-dd HH:mm:ss") } | ConvertTo-Json
+        [System.IO.File]::WriteAllText($syncStatePath, $stateObj, [System.Text.UTF8Encoding]::new($false))
+    }
+    Write-Host "[+] Đồng bộ thông minh hoàn tất — dữ liệu hợp lệ trên VM được giữ nguyên!" -ForegroundColor Green
+} else {
+    Write-Host "`n[2/3] Đang tải gói $TargetFile từ Host (${HostIp}:${HostPort})..." -ForegroundColor Yellow
+    $pkgUrl = "http://${HostIp}:${HostPort}/${TargetFile}"
+    $pkgDest = "$VmRoot\$TargetFile"
+    Invoke-WebRequest -Uri $pkgUrl -OutFile $pkgDest -UseBasicParsing
+    if ($TargetFile.EndsWith(".zip")) {
+        Expand-Archive -Path $pkgDest -DestinationPath $VmRoot -Force
+        Write-Host "[+] Đã giải nén vào $VmRoot" -ForegroundColor Green
+    }
+}
+
+Write-Host "`n[3/3] Mở VMware Lab CLI..." -ForegroundColor Yellow
+Set-Location $VmRoot
+powershell -ExecutionPolicy Bypass -File vm_scripts\vm_cli.ps1 -HostIp "$HostIp" -HostPort $HostPort
 """
+    content = (
+        template.replace("__HOST_IP__", ip)
+        .replace("__HOST_PORT__", str(port))
+        .replace("__TARGET_FILE__", target_file)
+    )
     try:
-        with open(script_path, "w", encoding="utf-8") as f:
+        with open(script_path, "w", encoding="utf-8-sig") as f:
             f.write(content)
     except Exception:
         pass
@@ -5498,8 +5881,8 @@ def cmd_serve_copy_plain(ip: str, port: int, target_file: str = "vm_pilot_packag
     step2_cmd = f"cd C:\\Light-Weight\npowershell -ExecutionPolicy Bypass -File vm_scripts\\vm_cli.ps1 -HostIp {ip} -HostPort {port}"
 
     full_plain_text = f"""# ==============================================================================
-# CÁCH 1: LỆNH 1 DÒNG TỰ ĐỘNG TẢI TOOLKIT & MỞ VMWARE CLI (KHUYÊN DÙNG)
-# Tự động: Tải gói -> Giải nén C:\\Light-Weight -> Mở vm_cli.ps1 (Thu/Clean/Split/S1-S4/C#/Upload)
+# CÁCH 1: LỆNH 1 DÒNG ĐỒNG BỘ THÔNG MINH & MỞ VMWARE CLI (KHUYÊN DÙNG)
+# Tự động: Đối chiếu SHA-256 (chỉ tải file mới/thiếu, giữ nguyên data cũ) -> Mở vm_cli.ps1 (Đa luồng / Chạy lô / Resume / Auto-Reload)
 # ==============================================================================
 {oneliner_cmd}
 
@@ -5588,106 +5971,44 @@ def cmd_serve(port: int = 8080, directory: Optional[str] = None):
 
         net_name = "VMware NAT (VMnet8)" if "192.168.200." in primary_ip else ("VMware Host-Only (VMnet1)" if primary_ip == "192.168.1.1" else ("Host-Only (VMnet2)" if "10.0.2." in primary_ip else "Wi-Fi / LAN"))
 
-        target_desc = f"{selected_target} ({os.path.getsize(sel_path)/(1024*1024):.2f} MB)" if (selected_target and selected_target != "all" and sel_exists) else (selected_target if selected_target != "all" else "Toàn bộ thư mục results/ (Duyệt web)")
-        status_badge = "[bold green]● SẴN SÀNG KẾT NỐI (READY)[/]" if is_ready else "[bold red]● CHƯA ĐỦ FILE (Gõ 'pack' để đóng gói ngay)[/]"
+        target_desc = f"{selected_target} ({os.path.getsize(sel_path)/(1024*1024):.2f} MB)" if (selected_target and selected_target != "all" and sel_exists) else (selected_target if selected_target != "all" else "Toàn bộ results/")
+        status_badge = "[bold green]● SẴN SÀNG[/]" if is_ready else "[bold red]● CHƯA CÓ FILE (gõ 'pack')[/]"
+        pipeline_target = selected_target if (selected_target and selected_target != "all") else "vm_pilot_package.zip"
+        generate_vm_pipeline_script(primary_ip, cur_port, pipeline_target)
+        oneliner_cmd = f"irm http://{primary_ip}:{cur_port}/vm_run_pipeline.ps1 | iex"
 
-        # 1. BẢNG TRẠNG THÁI TỔNG QUAN TINH GỌN (Compact Status Panel)
-        overview_content = (
-            f" [bold white]Đánh giá[/] : {status_badge}\n"
-            f" [bold white]Tệp chọn[/] : [bold green]{target_desc}[/]\n"
-            f" [bold white]Máy chủ[/]  : [bold yellow]{primary_ip}:{cur_port}[/] [dim]({net_name})[/]  [dim]• Gõ [bold cyan]ip[/] để đổi card mạng • Gõ [bold cyan]port[/] để đổi cổng[/]\n"
-            f" [bold white]Đích VM[/]  : [bold cyan]C:\\Light-Weight[/]"
-        )
-        console.print(Panel(overview_content, title="[bold cyan]BẢNG ĐIỀU KHIỂN WEB SERVER (HOST ➔ VMWARE TRANSFER)[/]", box=box.ROUNDED, border_style="cyan"))
-
-        # 2. DANH SÁCH TỆP NHANH (Compact File Selector)
         all_files = [f for f in sorted(os.listdir(serve_dir)) if os.path.isfile(os.path.join(serve_dir, f))]
         all_subdirs = [d for d in sorted(os.listdir(serve_dir)) if os.path.isdir(os.path.join(serve_dir, d))]
-
-        file_tbl = Table(box=box.SIMPLE, show_header=True, header_style="bold cyan", pad_edge=False)
-        file_tbl.add_column("Phím", style="bold cyan", width=8, justify="center")
-        file_tbl.add_column("Tên tệp / Thư mục chia sẻ", style="bold white")
-        file_tbl.add_column("Kích thước", style="dim cyan", justify="right")
-        file_tbl.add_column("Trạng thái", width=22)
-
         file_key_map = {}
         idx_counter = 1
         for fn in all_files:
-            fkey = f"f{idx_counter}"
-            fpath = os.path.join(serve_dir, fn)
-            sz = os.path.getsize(fpath)
-            sz_str = f"{sz/1024:.1f} KB" if sz < 1024*1024 else f"{sz/(1024*1024):.2f} MB"
-            is_sel = (fn == selected_target)
-            st_text = "[bold green]✔ ĐANG CHỌN[/]" if is_sel else ("📦 Gói Pilot zip" if fn == "vm_pilot_package.zip" else "📄 Script")
-            file_tbl.add_row(fkey, fn, sz_str, st_text)
-            file_key_map[fkey] = fn
+            file_key_map[f"f{idx_counter}"] = fn
             idx_counter += 1
-
         for dn in all_subdirs:
-            fkey = f"f{idx_counter}"
-            dpath = os.path.join(serve_dir, dn)
-            sub_cnt = len(os.listdir(dpath))
-            is_sel = (dn == selected_target)
-            st_text = "[bold green]✔ ĐANG CHỌN[/]" if is_sel else "📁 Thư mục con"
-            file_tbl.add_row(fkey, f"📁 {dn}/", f"{sub_cnt} mục con", st_text)
-            file_key_map[fkey] = dn
+            file_key_map[f"f{idx_counter}"] = dn
             idx_counter += 1
-
-        is_all_sel = (selected_target == "all")
-        file_tbl.add_row("fa", "Chia sẻ TOÀN BỘ thư mục results/", "—", "[bold green]✔ ĐANG CHỌN[/]" if is_all_sel else "Duyệt web tự do")
         file_key_map["fa"] = "all"
 
-        console.print(file_tbl)
-
-        # 3. KỊCH BẢN THỰC THI TRỌN GÓI TRONG VMWARE
-        pipeline_target = selected_target if (selected_target and selected_target != "all") else "vm_pilot_package.zip"
-        generate_vm_pipeline_script(primary_ip, cur_port, pipeline_target)
-
-        oneliner_cmd = f"irm http://{primary_ip}:{cur_port}/vm_run_pipeline.ps1 | iex"
-        step1_cmd = (
-            f"if (!(Test-Path 'C:\\Light-Weight')) {{ New-Item -ItemType Directory -Path 'C:\\Light-Weight' -Force | Out-Null }}\n"
-            f'Invoke-WebRequest -Uri "http://{primary_ip}:{cur_port}/{pipeline_target}" -OutFile "C:\\Light-Weight\\{pipeline_target}" -UseBasicParsing\n'
-            f'Expand-Archive -Path "C:\\Light-Weight\\{pipeline_target}" -DestinationPath "C:\\Light-Weight" -Force'
+        overview_content = (
+            f" [bold white]Trạng thái[/] : {status_badge}  |  [bold white]Host:[/] [bold yellow]{primary_ip}:{cur_port}[/] [dim]({net_name})[/]\n"
+            f" [bold white]Tệp chia sẻ[/]: [bold green]{target_desc}[/]\n\n"
+            f" [bold yellow]⚡ Lệnh 1 dòng chạy trong PowerShell (Admin) của VMware:[/]\n"
+            f"    [bold green]{oneliner_cmd}[/]\n"
+            f" [dim]➔ Tự đồng bộ SHA-256 (giữ nguyên data cũ trên VM) & mở vm_cli.ps1 ([B] Lô | [R] Resume | [U] Reload).[/]"
         )
+        console.print(Panel(overview_content, title="[bold cyan]WEB SERVER KẾT NỐI VMWARE (HOST ↔ VM)[/]", box=box.ROUNDED, border_style="cyan"))
 
-        scenario_box_text = (
-            f"[bold yellow]⚡ CÁCH 1: LỆNH 1 DÒNG TẢI TOOLKIT & MỞ VMWARE CLI (Khuyên dùng):[/]\n"
-            f"  [bold green]{oneliner_cmd}[/]\n"
-            f"  [dim]➔ Tự động tải {pipeline_target}, giải nén vào C:\\Light-Weight và mở giao diện [bold cyan]vm_cli.ps1[/] (PowerShell 5.1).[/]\n\n"
-            f"[bold cyan]⚡ CÁCH 2: TẢI & MỞ VMWARE CLI THỦ CÔNG:[/]\n"
-            f"  [bold white][1/2 Tải & Giải nén]:[/]\n"
-            f"       [green]{step1_cmd}[/]\n"
-            f"  [bold white][2/2 Mở VMware CLI]:[/]  [green]cd C:\\Light-Weight; powershell -ExecutionPolicy Bypass -File vm_scripts\\vm_cli.ps1 -HostIp {primary_ip} -HostPort {cur_port}[/]\n\n"
-            f"[bold yellow]👉 MẸO SAO CHÉP:[/] Gõ [bold green]copy[/] bên dưới để in khối Plain Text sạch sẽ bôi đen copy tức thì!"
-        )
-        console.print(Panel(
-            scenario_box_text,
-            title=f"[bold green]KỊCH BẢN THỰC THI TRỌN GÓI TRONG VM (Ghép tệp: {pipeline_target})[/]",
-            box=box.ROUNDED,
-            border_style="green"
-        ))
+        action_tbl = Table(box=box.ROUNDED, pad_edge=False, show_header=True, header_style="bold cyan")
+        action_tbl.add_column("Phím", style="bold cyan", width=12, justify="center")
+        action_tbl.add_column("Thao tác", style="bold white", width=28)
+        action_tbl.add_column("Ghi chú nhanh", style="dim white")
 
-        # 4. DANH SÁCH LỰA CHỌN THAO TÁC DẠNG LIST RÕ RÀNG (SỐ THỨ TỰ PHÍA TRƯỚC)
-        action_tbl = Table(title="[bold cyan]DANH SÁCH LỰA CHỌN THAO TÁC[/]", box=box.ROUNDED, pad_edge=False, show_header=True, header_style="bold cyan")
-        action_tbl.add_column("Số thứ tự / Phím", style="bold cyan", width=18)
-        action_tbl.add_column("Thao tác thực hiện", style="bold white", width=26)
-        action_tbl.add_column("Mô tả chi tiết", style="white")
-
-        action_tbl.add_row("copy [dim]hoặc script[/]", "Sao chép kịch bản VM", "In text thuần sạch sẽ để quét chuột copy không dính viền")
-        action_tbl.add_row("1 [dim]hoặc start[/]", "Bật kết nối Server", "Khởi động socket 0.0.0.0 để máy ảo tải về")
-        action_tbl.add_row("2 [dim]hoặc file[/]", "Chọn tệp chi tiết", "Mở danh sách tệp & thư mục để chọn theo số STT")
-        action_tbl.add_row("3 [dim]hoặc port[/]", "Đổi cổng kết nối", f"Thay đổi cổng TCP Server lắng nghe (Hiện tại: {cur_port})")
-        action_tbl.add_row("4 [dim]hoặc builder[/]", "Bộ tập điền câu lệnh", "Tập điền câu lệnh tương tác (One-Liner / Tải / Đẩy kết quả)")
-        action_tbl.add_row("5 [dim]hoặc syntax[/]", "Khám phá cú pháp", "Giải thích cú pháp (irm | iex, POST /upload, tải & nén)")
-        action_tbl.add_row("6 [dim]hoặc guide[/]", "Cẩm nang quy trình", "Quy trình kết nối 2 chiều Host ➔ VM và xử lý sự cố mạng")
-        action_tbl.add_row("7 [dim]hoặc restart[/]", "Khởi động lại (Restart)", "Reset data cũ, đóng gói lại zip mới nhất để chạy phiên mới")
-        action_tbl.add_row("f1, f2, fa", "Đổi tệp chia sẻ nhanh", "Chọn trực tiếp tệp theo mã phím trên bảng tệp")
-        action_tbl.add_row("ip [dim]hoặc net[/]", "Đổi card mạng Host", f"Chuyển giữa NAT (192.168.200.1) và Host-Only (192.168.1.1)")
-        if not has_zip:
-            action_tbl.add_row("pack", "Đóng gói Pilot Zip", "Tự động đóng gói vm_pilot_package.zip")
-        if has_zip:
-            action_tbl.add_row("del-zip", "Xóa file gói zip", "Xóa file vm_pilot_package.zip để dọn dẹp ổ đĩa")
-        action_tbl.add_row("0 [dim]hoặc back[/]", "Quay lại", "Trở về menu chính của Light-Weight CLI")
+        action_tbl.add_row("1 / Enter", "[bold green]Bật Web Server ngay[/]", "Mở kết nối để VM đồng bộ & gửi kết quả về Host")
+        action_tbl.add_row("copy", "In lệnh sạch để Copy", "Xuất lệnh thuần không viền (cả lệnh 1 dòng & thủ công)")
+        action_tbl.add_row("ip / port", "Đổi IP / Cổng Server", f"Hiện tại: {primary_ip}:{cur_port}")
+        action_tbl.add_row("pack / file", "Đóng gói lại / Đổi tệp", "Tạo lại vm_pilot_package.zip hoặc chọn tệp khác")
+        action_tbl.add_row("more", "Tùy chọn nâng cao", "Xem cẩm nang (guide), giải thích cú pháp, reset / xóa zip")
+        action_tbl.add_row("0", "Quay lại Menu chính", "Thoát màn hình Serve")
 
         console.print(action_tbl)
 
@@ -5695,6 +6016,20 @@ def cmd_serve(port: int = 8080, directory: Optional[str] = None):
 
         if choice in ["0", "back", "b", "q"]:
             return
+
+        elif choice in ["more", "adv", "advanced"]:
+            more_tbl = Table(title="[bold yellow]TÙY CHỌN NÂNG CAO (Gõ trực tiếp ở dấu nhắc serve ❯)[/]", box=box.ROUNDED)
+            more_tbl.add_column("Lệnh", style="bold cyan", width=16)
+            more_tbl.add_column("Chức năng", style="white")
+            more_tbl.add_row("2 / file", "Chọn file / thư mục cụ thể trong results/ (hoặc f1, f2, fa)")
+            more_tbl.add_row("4 / builder", "Trình ghép câu lệnh từng bước")
+            more_tbl.add_row("5 / syntax", "Giải thích cú pháp irm | iex và POST /upload")
+            more_tbl.add_row("6 / guide", "Cẩm nang chi tiết kết nối 2 chiều & xử lý lỗi mạng")
+            more_tbl.add_row("7 / restart", "Reset data cũ trên Host & đóng gói lại zip mới")
+            more_tbl.add_row("del-zip", "Xóa file vm_pilot_package.zip để giải phóng ổ đĩa")
+            console.print(more_tbl)
+            Prompt.ask("\n[dim]Nhấn Enter để quay lại...[/]", default="")
+            continue
 
         elif choice in ["copy", "c", "script", "clipboard", "cmds", "all-cmds"]:
             cmd_serve_copy_plain(primary_ip, cur_port, pipeline_target)
@@ -5911,37 +6246,20 @@ def cmd_serve(port: int = 8080, directory: Optional[str] = None):
     generate_vm_pipeline_script(primary_ip, actual_port, pipeline_target)
 
     oneliner_cmd = f"irm http://{primary_ip}:{actual_port}/vm_run_pipeline.ps1 | iex"
-    step1_cmd = (
-        f"if (!(Test-Path 'C:\\Light-Weight')) {{ New-Item -ItemType Directory -Path 'C:\\Light-Weight' -Force | Out-Null }}\n"
-        f'Invoke-WebRequest -Uri "http://{primary_ip}:{actual_port}/{pipeline_target}" -OutFile "C:\\Light-Weight\\{pipeline_target}" -UseBasicParsing\n'
-        f'Expand-Archive -Path "C:\\Light-Weight\\{pipeline_target}" -DestinationPath "C:\\Light-Weight" -Force'
-    )
-
-    ps_section = (
-        f"[bold yellow]⚡ CÁCH 1: LỆNH 1 DÒNG TẢI TOOLKIT & MỞ VMWARE CLI (Khuyên dùng):[/]\n"
-        f"  [bold green]{oneliner_cmd}[/]\n"
-        f"  [dim]➔ Tự động tải {pipeline_target}, giải nén vào C:\\Light-Weight và mở giao diện [bold cyan]vm_cli.ps1[/] (PowerShell 5.1).[/]\n\n"
-        f"[bold cyan]⚡ CÁCH 2: TẢI & MỞ VMWARE CLI THỦ CÔNG:[/]\n"
-        f"  [bold white][1/2 Tải & Giải nén]:[/]\n"
-        f"       [green]{step1_cmd}[/]\n"
-        f"  [bold white][2/2 Mở VMware CLI]:[/]  [green]cd C:\\Light-Weight; powershell -ExecutionPolicy Bypass -File vm_scripts\\vm_cli.ps1 -HostIp {primary_ip} -HostPort {actual_port}[/]\n\n"
-    )
-
     render_header()
-    target_display = selected_target if (selected_target and selected_target != "all") else "TOÀN BỘ THƯ MỤC RESULTS/ (Duyệt web tải file bất kỳ)"
+    target_display = selected_target if (selected_target and selected_target != "all") else "TOÀN BỘ THƯ MỤC RESULTS/"
     panel_content = (
-        f"[bold green]● TRẠNG THÁI KẾT NỐI:[/] [bold green on #12281a] ĐANG LẮNG NGHE KẾT NỐI (SERVER RUNNING) [/]\n"
-        f"• Thư mục phục vụ : [cyan]{serve_dir}[/]\n"
-        f"• Cổng hoạt động  : [bold yellow]{actual_port}[/] (TCP Socket 0.0.0.0:{actual_port})\n"
-        f"• Tệp chia sẻ     : [bold green]{target_display}[/]\n\n"
-        f"[bold cyan]🌐 Địa chỉ truy cập từ máy ảo VMware (Trình duyệt Edge/Chrome):[/]\n"
+        f"[bold green]● SERVER ĐANG CHẠY[/] • Cổng [bold yellow]{actual_port}[/] • Chia sẻ: [bold green]{target_display}[/]\n\n"
+        f"[bold cyan]🌐 Địa chỉ truy cập từ VM:[/]\n"
         f"{ip_list_text}\n\n"
-        f"{ps_section}"
-        f"[bold white on #331111] [Nhấn Enter] để dừng Server & kéo các file sạch (features.csv, kết quả...) về Host chuẩn bị đẩy lên Kaggle [/]\n"
-        f"[dim]• Gợi ý: Gõ [bold magenta]r[/] hoặc [bold magenta]restart[/] rồi Enter nếu muốn Reset data và Đóng gói lại ngay.[/]"
+        f"[bold yellow]⚡ Dán lệnh này vào PowerShell (Admin) trong VMware:[/]\n"
+        f"  [bold green]{oneliner_cmd}[/]\n"
+        f"[dim]• Nếu VM đã mở sẵn vm_cli.ps1 bản mới: gõ [bold cyan]U[/] hoặc [bold cyan]reload[/] để đồng bộ code mới.[/]\n"
+        f"[dim]• Trong vm_cli.ps1: chọn [bold yellow][B][/] Chạy theo LÔ, [bold cyan][R][/] Resume nếu chạy dở, [bold green][5][/] Đẩy full về Host.[/]\n\n"
+        f"[bold white on #331111] Sau khi VM đẩy xong (hoặc đã nhận checkpoint), nhấn [Enter] để dừng Server & tổng hợp kết quả [/]"
     )
 
-    console.print(Panel(panel_content, title="[bold cyan]TRẠNG THÁI WEB SERVER HIỆN TẠI (STATUS DASHBOARD)[/]", box=box.ROUNDED, border_style="green"))
+    console.print(Panel(panel_content, title="[bold cyan]WEB SERVER ĐANG HOẠT ĐỘNG (HOST ↔ VM)[/]", box=box.ROUNDED, border_style="green"))
 
     try:
         srv_cmd = Prompt.ask("\n[bold green]Server đang chạy... Nhấn Enter để kéo kết quả về Host & ngắt kết nối (hoặc gõ 'restart')[/]", default="").strip().lower()
@@ -7960,7 +8278,7 @@ def _compute_next_step_hint(cfg: Optional[dict] = None) -> Tuple[str, str, str, 
             "reset_stale",
             "yellow",
         )
-    if not hygiene.get("has_track_a_data") and not hygiene.get("has_track_b_data"):
+    if not hygiene.get("has_track_a_data") and not hygiene.get("has_track_b_data") and not pipe_state.get("has_vm_pack"):
         return (
             "Sẵn sàng khởi chạy Pipeline mới (VMware-First · Workspace Host sạch)",
             "• [bold cyan]Luồng chuẩn VMware (An toàn — khuyến nghị)[/]: Gõ [bold yellow]4[/] ([bold]pack-vm[/], hoặc [bold green]r[/]) ➔ [bold white]5 (serve)[/] ➔ chạy [bold yellow]vm_cli.ps1[/] trong Win10-Lab (Thu thập/Clean/Split/S1–S4/C# cả Track A & B) ➔ [bold white]6 (train)[/] ➔ [bold white]7 (detect)[/].\n"
@@ -7989,7 +8307,27 @@ def _compute_next_step_hint(cfg: Optional[dict] = None) -> Tuple[str, str, str, 
             "pack-vm",
             "yellow",
         )
+    if pipe_state.get("vm_checkpoint_partial"):
+        ckpt = pipe_state.get("vm_ckpt_status") or {}
+        ta_d = int(ckpt.get("track_a_done") or 0)
+        ta_t = int(ckpt.get("track_a_total") or 0)
+        tb_d = int(ckpt.get("track_b_done") or 0)
+        tb_t = int(ckpt.get("track_b_total") or 0)
+        return (
+            f"Tiếp nối: VMware đang chạy dở (Track A: {ta_d}/{ta_t} | Track B: {tb_d}/{tb_t})",
+            f"Host đã nhận checkpoint tạm ({n_feat_rows:,} AST vectors), nhưng VM chưa giải rối xong hết.\n"
+            "Gõ [bold yellow]5[/] ([bold]serve[/]) hoặc [bold green]r[/] ([bold]resume[/]) để mở Server cho VM chạy tiếp [bold cyan][R] Resume[/] và đẩy bản hoàn chỉnh về Host.",
+            "serve",
+            "yellow",
+        )
     if pipe_state["stage2_stale"] or pipe_state["stage2_waiting_new_pack"] or (vm_pack and not has_stage2_data):
+        if pipe_state.get("pack_code_stale"):
+            return (
+                "Tiếp nối: Đã đóng gói VM (có script mới trên Host) ➔ Chờ mở '5 serve'",
+                "Đã có `vm_pilot_package.zip` (nhưng code trên Host mới chỉnh sửa). Gõ [bold yellow]5[/] ([bold]serve[/]) hoặc [bold green]r[/] — VM sẽ tự đối chiếu SHA-256 tải script mới mà không mất data cũ (hoặc gõ `4 pack-vm` nếu muốn nén lại zip).",
+                "serve",
+                "yellow",
+            )
         return (
             "Tiếp nối: Đã đóng gói VM ➔ Chờ chạy Stage 2 trong VMware",
             "Gõ [bold yellow]5[/] ([bold]serve[/]) hoặc [bold green]r[/] ([bold]resume[/]) để mở HTTP Server cho Win10-Lab làm rối S1–S4, giải rối C# và đẩy `features.csv` về Host.",
@@ -8250,11 +8588,13 @@ def cmd_interactive():
                     cmd_inspect(target_sample)
                 elif base_cmd in ["restart", "reboot", "clean-restart"]:
                     cmd_restart()
+                    watcher.refresh_data_baseline()
                 elif base_cmd in ["builder", "fill", "build-cmd", "slot"]:
                     cmd_interactive_command_builder()
                 elif base_cmd in ["reset"]:
                     scope_arg = parts[1].lower() if len(parts) > 1 else "interactive"
                     cmd_reset_data(scope_arg)
+                    watcher.refresh_data_baseline()
                 elif base_cmd in ["cleanup"]:
                     cmd_cleanup()
                 else:

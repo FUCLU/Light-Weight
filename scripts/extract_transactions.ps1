@@ -162,10 +162,30 @@ if ([string]::IsNullOrWhiteSpace($TelemetryJsonl)) {
     if (Test-Path $candTel) { $TelemetryJsonl = $candTel }
 }
 if (-not [string]::IsNullOrWhiteSpace($TelemetryJsonl) -and (Test-Path $TelemetryJsonl)) {
+    # Nếu Track B đang chạy dở (có file .deob.ckpt.jsonl), tự động hợp nhất phần đã giải rối vào RAM
+    $ckptMap = @{}
+    $ckptCand = [System.IO.Path]::ChangeExtension($TelemetryJsonl, ".deob.ckpt.jsonl")
+    if (Test-Path $ckptCand) {
+        foreach ($cln in [System.IO.File]::ReadLines($ckptCand)) {
+            if ([string]::IsNullOrWhiteSpace($cln)) { continue }
+            try {
+                $cobj = $cln | ConvertFrom-Json
+                if ($null -ne $cobj._idx) {
+                    $ckptMap[[int]$cobj._idx] = $cobj
+                }
+            } catch {}
+        }
+        if ($ckptMap.Count -gt 0) {
+            Write-Host "[*] Hợp nhất $($ckptMap.Count) bản ghi Track B từ checkpoint $ckptCand" -ForegroundColor DarkCyan
+        }
+    }
+
+    $lineIdx = -1
     foreach ($ln in [System.IO.File]::ReadLines($TelemetryJsonl)) {
+        $lineIdx++
         if ([string]::IsNullOrWhiteSpace($ln)) { continue }
         try {
-            $obj = $ln | ConvertFrom-Json
+            $obj = if ($ckptMap.ContainsKey($lineIdx)) { $ckptMap[$lineIdx] } else { $ln | ConvertFrom-Json }
             $rawCmds = Get-AstCommandSetFromText ([string]$obj.raw_text)
             $records.Add([ordered]@{
                 id          = [string]$obj.id
@@ -214,5 +234,7 @@ if (-not (Test-Path $outParent)) { New-Item -ItemType Directory -Path $outParent
 $jsonText = $records | ConvertTo-Json -Depth 5
 if ($records.Count -eq 1) { $jsonText = "[$jsonText]" }
 if ($records.Count -eq 0) { $jsonText = "[]" }
-[System.IO.File]::WriteAllText($OutJson, $jsonText, [System.Text.UTF8Encoding]::new($false))
+$tmpOut = "$OutJson.tmp"
+[System.IO.File]::WriteAllText($tmpOut, $jsonText, [System.Text.UTF8Encoding]::new($false))
+Move-Item -Path $tmpOut -Destination $OutJson -Force
 Write-Host "[+] Đã trích xuất $($records.Count) bản ghi AST commands -> $OutJson" -ForegroundColor Green

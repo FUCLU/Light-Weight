@@ -1,11 +1,16 @@
 ﻿# =====================================================================
 # LIGHT-WEIGHT VMWARE CLI (Windows PowerShell 5.1 Compatible)
 # Giao diện tương tác chạy trong VM Win10-Lab (Li et al., CCS '19)
+# Hỗ trợ: Đa luồng multi-process, Resume thật sự, Micro-batch & Checkpoint về Host
 # =====================================================================
 param(
     [string]$HostIp = "192.168.200.1",
     [int]$HostPort = 8080,
-    [switch]$Auto
+    [switch]$Auto,
+    [int]$Workers = 0,
+    [int]$TimeoutSec = 15,
+    [int]$BatchSize = 100,
+    [switch]$SkipStartupSync
 )
 
 chcp 65001 | Out-Null
@@ -20,12 +25,145 @@ if (-not (Test-Path $RootDir)) {
 }
 Set-Location $RootDir
 
+function Get-DefaultWorkers([int]$Requested) {
+    if ($Requested -gt 0) { return $Requested }
+    $cpu = [Environment]::ProcessorCount
+    if ($cpu -le 0) { $cpu = 2 }
+    return [Math]::Max(2, [Math]::Min(4, $cpu))
+}
+
+$script:CfgPath = Join-Path $RootDir "data\.vm_pipeline_cfg.json"
+
+function Get-VmPipelineSettings {
+    $defaults = [ordered]@{
+        workers              = (Get-DefaultWorkers $Workers)
+        timeout_sec          = $(if ($TimeoutSec -gt 0) { $TimeoutSec } else { 15 })
+        batch_size           = $(if ($BatchSize -gt 0) { $BatchSize } else { 100 })
+        auto_push_checkpoint = $true
+        last_split           = "all"
+    }
+    if (Test-Path $script:CfgPath) {
+        try {
+            $raw = [System.IO.File]::ReadAllText($script:CfgPath) | ConvertFrom-Json
+            if ($raw.workers -and [int]$raw.workers -gt 0 -and $Workers -le 0) { $defaults.workers = [int]$raw.workers }
+            if ($raw.timeout_sec -and [int]$raw.timeout_sec -gt 0 -and $TimeoutSec -eq 15) { $defaults.timeout_sec = [int]$raw.timeout_sec }
+            if ($raw.batch_size -and [int]$raw.batch_size -gt 0 -and $BatchSize -eq 100) { $defaults.batch_size = [int]$raw.batch_size }
+            if ($null -ne $raw.auto_push_checkpoint) { $defaults.auto_push_checkpoint = [bool]$raw.auto_push_checkpoint }
+            if (-not [string]::IsNullOrWhiteSpace([string]$raw.last_split)) { $defaults.last_split = [string]$raw.last_split }
+        } catch {}
+    }
+    return $defaults
+}
+
+function Save-VmPipelineSettings([hashtable]$Cfg) {
+    try {
+        $parent = Split-Path -Parent $script:CfgPath
+        if (-not (Test-Path $parent)) { New-Item -ItemType Directory -Path $parent -Force | Out-Null }
+        $json = $Cfg | ConvertTo-Json -Depth 3
+        [System.IO.File]::WriteAllText($script:CfgPath, $json, [System.Text.UTF8Encoding]::new($false))
+    } catch {}
+}
+
+function Resolve-DeobExe {
+    $p1 = Join-Path $RootDir "tools\deobfuscator\PowershellDeobfuscation.exe"
+    if (Test-Path $p1) { return $p1 }
+    return (Join-Path $RootDir "tools\PowershellDeobfuscation.exe")
+}
+
+function Get-TrackADeobStats {
+    $obfDir = Join-Path $RootDir "data\obfuscated"
+    $timingPath = Join-Path $RootDir "data\deob_timings.csv"
+    $totalS = 0
+    $doneDeob = 0
+    $remaining = 0
+
+    $toSet = New-Object 'System.Collections.Generic.HashSet[string]'
+    if (Test-Path $timingPath) {
+        try {
+            foreach ($r in (Import-Csv -Path $timingPath -ErrorAction SilentlyContinue)) {
+                if ($r.timed_out -eq "1") {
+                    [void]$toSet.Add("$($r.sample)|$($r.scheme)")
+                }
+            }
+        } catch {}
+    }
+
+    if (Test-Path $obfDir) {
+        $sFiles = Get-ChildItem -Path $obfDir -Recurse -Filter "S*.ps1" -File -ErrorAction SilentlyContinue | Where-Object { $_.Name -notlike "*_deob.ps1" }
+        $totalS = $sFiles.Count
+        foreach ($f in $sFiles) {
+            $outP = Join-Path $f.DirectoryName ($f.BaseName + "_deob.ps1")
+            if ((Test-Path $outP) -and ((Get-Item $outP).Length -gt 0)) {
+                $doneDeob++
+            } elseif (-not $toSet.Contains("$($f.Directory.Name)|$($f.BaseName)")) {
+                $remaining++
+            }
+        }
+    }
+
+    return [ordered]@{
+        total     = $totalS
+        done      = $doneDeob
+        timeouts  = $toSet.Count
+        remaining = $remaining
+    }
+}
+
+function Get-TrackBDeobStats {
+    $telPath = Join-Path $RootDir "data\telemetry_corpus.jsonl"
+    $ckptPath = Join-Path $RootDir "data\telemetry_corpus.deob.ckpt.jsonl"
+    $total = 0
+    $done = 0
+    $remaining = 0
+
+    if (Test-Path $telPath) {
+        $ckptIdx = New-Object 'System.Collections.Generic.HashSet[int]'
+        if (Test-Path $ckptPath) {
+            foreach ($cln in [System.IO.File]::ReadLines($ckptPath)) {
+                if ([string]::IsNullOrWhiteSpace($cln)) { continue }
+                try {
+                    $co = $cln | ConvertFrom-Json
+                    if ($null -ne $co._idx) { [void]$ckptIdx.Add([int]$co._idx) }
+                } catch {}
+            }
+        }
+
+        $idx = -1
+        foreach ($ln in [System.IO.File]::ReadLines($telPath)) {
+            $idx++
+            if ([string]::IsNullOrWhiteSpace($ln)) { continue }
+            $total++
+            if ($ckptIdx.Contains($idx)) {
+                $done++
+                continue
+            }
+            try {
+                $obj = $ln | ConvertFrom-Json
+                if (($obj.deob_tier -in @("vmware_csharp", "host_static_unwrap")) -and ($null -ne $obj.deob_script)) {
+                    $done++
+                } else {
+                    $remaining++
+                }
+            } catch {}
+        }
+    }
+
+    return [ordered]@{
+        total     = $total
+        done      = $done
+        remaining = $remaining
+        has_ckpt  = (Test-Path $ckptPath)
+    }
+}
+
 function Show-VmBanner {
     Clear-Host
-    Write-Host "=================================================================" -ForegroundColor Cyan
-    Write-Host "   LIGHT-WEIGHT VMWARE LAB CLI (PowerShell $($PSVersionTable.PSVersion.Major).$($PSVersionTable.PSVersion.Minor))   " -ForegroundColor Cyan
-    Write-Host "   Host Server: http://${HostIp}:${HostPort}  |  Thư mục: $RootDir" -ForegroundColor DarkGray
-    Write-Host "=================================================================" -ForegroundColor Cyan
+    $cfg = Get-VmPipelineSettings
+    $pushTag = if ($cfg.auto_push_checkpoint) { "BẬT" } else { "TẮT" }
+    Write-Host "========================================================================" -ForegroundColor Cyan
+    Write-Host "   LIGHT-WEIGHT VMWARE LAB CLI (PowerShell $($PSVersionTable.PSVersion.Major).$($PSVersionTable.PSVersion.Minor) | Resume + Đa luồng)  " -ForegroundColor Cyan
+    Write-Host "   Host: http://${HostIp}:${HostPort} | Workers: $($cfg.workers) | Timeout: $($cfg.timeout_sec)s | Lô: $($cfg.batch_size) | AutoPush: $pushTag" -ForegroundColor DarkGray
+    Write-Host "========================================================================" -ForegroundColor Cyan
 }
 
 function Test-VmEnvironment {
@@ -45,8 +183,7 @@ function Test-VmEnvironment {
         }
     }
 
-    $deobExe = Join-Path $RootDir "tools\deobfuscator\PowershellDeobfuscation.exe"
-    if (-not (Test-Path $deobExe)) { $deobExe = Join-Path $RootDir "tools\PowershellDeobfuscation.exe" }
+    $deobExe = Resolve-DeobExe
     $hasDeob = Test-Path $deobExe
     $deobRunOk = $false
     if ($hasDeob) {
@@ -151,13 +288,23 @@ function Get-Ps1Count([string]$SubPath) {
 }
 
 function Show-VmDataSummary {
-    Write-Host "`n=== TRẠNG THÁI DỮ LIỆU TRÊN VMWARE ($RootDir\data) ===" -ForegroundColor Cyan
+    $ta = Get-TrackADeobStats
+    $tb = Get-TrackBDeobStats
+    $featCsv = Join-Path $RootDir "data\features.csv"
+    $featRows = 0
+    if (Test-Path $featCsv) {
+        try { $featRows = [Math]::Max(0, ([System.IO.File]::ReadAllLines($featCsv).Count - 1)) } catch {}
+    }
+    $txJson = Join-Path $RootDir "data\transactions.json"
+    $txStatus = if (Test-Path $txJson) { "$([Math]::Round((Get-Item $txJson).Length / 1KB, 1)) KB" } else { "Chưa có" }
+
+    Write-Host "`n=== TRẠNG THÁI DỮ LIỆU & TIẾN ĐỘ RESUME ($RootDir\data) ===" -ForegroundColor Cyan
     Write-Host ("  • Dữ liệu thô : benign_raw = {0} | malicious_raw = {1}" -f (Get-Ps1Count "data\benign_raw"), (Get-Ps1Count "data\malicious_raw")) -ForegroundColor White
     Write-Host ("  • Track A Sạch: benign = {0} | malicious = {1}" -f (Get-Ps1Count "data\benign"), (Get-Ps1Count "data\malicious")) -ForegroundColor Green
     Write-Host ("  • Tập chia    : train = {0} | val = {1} | test = {2} | pilot = {3}" -f (Get-Ps1Count "data\splits\train"), (Get-Ps1Count "data\splits\val"), (Get-Ps1Count "data\splits\test"), (Get-Ps1Count "data\splits\pilot")) -ForegroundColor Yellow
-    $featStatus = if (Test-Path (Join-Path $RootDir "data\features.csv")) { "ĐÃ CÓ (data\features.csv)" } else { "Chưa có" }
-    $telStatus = if (Test-Path (Join-Path $RootDir "data\telemetry_corpus.jsonl")) { "ĐÃ CÓ (Track B JSONL)" } else { "Chưa có" }
-    Write-Host ("  • Làm rối/Feat: obfuscated = {0} files | features.csv = {1} | Track B = {2}" -f (Get-Ps1Count "data\obfuscated"), $featStatus, $telStatus) -ForegroundColor Magenta
+    Write-Host ("  • Giải rối A  : {0}/{1} S*.ps1 đã xong | Timeout: {2} | Còn lại: {3}" -f $ta.done, $ta.total, $ta.timeouts, $ta.remaining) -ForegroundColor Magenta
+    Write-Host ("  • Giải rối B  : {0}/{1} bản ghi đã xong | Còn lại: {2}" -f $tb.done, $tb.total, $tb.remaining) -ForegroundColor Magenta
+    Write-Host ("  • Features/TX : features.csv = {0} dòng | transactions.json = {1}" -f $featRows, $txStatus) -ForegroundColor Cyan
 }
 
 function Invoke-VmCollect {
@@ -231,25 +378,55 @@ function Invoke-VmCleanAndSplit {
     }
 }
 
-function Invoke-VmObfAndDeob {
-    param([string]$SplitChoice = "")
+function Clear-VmObfAndCheckpoints {
+    $targets = @(
+        (Join-Path $RootDir "data\obfuscated"),
+        (Join-Path $RootDir "data\deob_timings.csv"),
+        (Join-Path $RootDir "data\features.csv"),
+        (Join-Path $RootDir "data\features.csv.done"),
+        (Join-Path $RootDir "data\transactions.json"),
+        (Join-Path $RootDir "data\telemetry_corpus.deob.ckpt.jsonl"),
+        (Join-Path $RootDir "data\deob_telemetry_timings.csv")
+    )
+    foreach ($t in $targets) {
+        if (Test-Path $t) {
+            Remove-Item -Path $t -Recurse -Force -ErrorAction SilentlyContinue
+        }
+    }
+    Write-Host "[+] Đã dọn sạch dữ liệu obfuscated & checkpoint cũ để chạy mới từ đầu." -ForegroundColor Yellow
+}
+
+function Select-SplitChoice([string]$DefaultSplit = "all") {
+    Write-Host "`nChọn tập dữ liệu:" -ForegroundColor Yellow
+    Write-Host "  1. pilot (Test nhanh cân bằng 1:1)"
+    Write-Host "  2. train (Chỉ tập huấn luyện)"
+    Write-Host "  3. all   (Đầy đủ train + val + test — khuyến nghị cho đánh giá cuối)"
+    $sc = (Read-Host "Chọn [1/2/3, Enter = $DefaultSplit]").Trim()
+    if ($sc -eq "1") { return "pilot" }
+    if ($sc -eq "2") { return "train" }
+    if ($sc -eq "3") { return "all" }
+    return $DefaultSplit
+}
+
+function Invoke-VmObfuscateOnly {
+    param([string]$SplitChoice = "", [switch]$Fresh)
+
+    $cfg = Get-VmPipelineSettings
     if ([string]::IsNullOrWhiteSpace($SplitChoice)) {
-        Write-Host "`nChọn tập dữ liệu để làm rối & giải rối:" -ForegroundColor Yellow
-        Write-Host "  1. pilot (Test nhanh cân bằng 1:1 theo Train/Val/Test)"
-        Write-Host "  2. train (Chỉ tập huấn luyện)"
-        Write-Host "  3. all   (Đầy đủ train + val + test — khuyến nghị cho đánh giá cuối)"
-        $sc = (Read-Host "Chọn [1/2/3, mặc định 3]").Trim()
-        $SplitChoice = if ($sc -eq "1") { "pilot" } elseif ($sc -eq "2") { "train" } else { "all" }
+        $SplitChoice = Select-SplitChoice -DefaultSplit $cfg.last_split
+    }
+    $cfg.last_split = $SplitChoice
+    Save-VmPipelineSettings $cfg
+
+    if ($Fresh) {
+        Clear-VmObfAndCheckpoints
     }
 
-    Write-Host "`n>>> Đang chạy làm rối S1-S4 và giải rối AST bằng C# cho tập [$SplitChoice]..." -ForegroundColor Yellow
+    Write-Host "`n>>> Đang làm rối S1-S4 cho tập [$SplitChoice] (tự bỏ qua mẫu đã có)..." -ForegroundColor Yellow
     $obfBase = Join-Path $RootDir "data\obfuscated"
     $legacyPilot = Join-Path $RootDir "data\pilot"
-
     $splitsToProcess = if ($SplitChoice -eq "all") { @("train", "val", "test") } else { @($SplitChoice) }
-    if (Test-Path $obfBase) {
-        Remove-Item -Path $obfBase -Recurse -Force -ErrorAction SilentlyContinue
-    }
+
     $processedAny = $false
     foreach ($sp in $splitsToProcess) {
         $splitRoot = Join-Path $RootDir "data\splits\$sp"
@@ -260,16 +437,20 @@ function Invoke-VmObfAndDeob {
                     $flatFiles = Get-ChildItem $catDir -Filter "*.ps1" -File -ErrorAction SilentlyContinue
                     if ($flatFiles.Count -gt 0) {
                         $outDir = Join-Path $obfBase $cat
-                        Write-Host "  [*] Xử lý Track A ($sp/$cat): $($flatFiles.Count) scripts" -ForegroundColor Cyan
-                        powershell -ExecutionPolicy Bypass -File vm_scripts\obfuscate.ps1 -InputDir $catDir -OutputDir $outDir
+                        Write-Host "  [*] Làm rối Track A ($sp/$cat): $($flatFiles.Count) scripts" -ForegroundColor Cyan
+                        $obfArgs = @("-ExecutionPolicy", "Bypass", "-File", "vm_scripts\obfuscate.ps1", "-InputDir", $catDir, "-OutputDir", $outDir)
+                        if ($Fresh) { $obfArgs += "-Force" }
+                        powershell @obfArgs
                         $processedAny = $true
                     } else {
                         foreach ($gran in @("full_scripts", "execution_oneliners")) {
                             $inDir = Join-Path $catDir $gran
                             $outDir = Join-Path $obfBase "$cat\$gran"
                             if ((Test-Path $inDir) -and ((Get-ChildItem $inDir -Filter "*.ps1" -ErrorAction SilentlyContinue).Count -gt 0)) {
-                                Write-Host "  [*] Xử lý ($sp/$cat/$gran)" -ForegroundColor Cyan
-                                powershell -ExecutionPolicy Bypass -File vm_scripts\obfuscate.ps1 -InputDir $inDir -OutputDir $outDir
+                                Write-Host "  [*] Làm rối ($sp/$cat/$gran)" -ForegroundColor Cyan
+                                $obfArgs = @("-ExecutionPolicy", "Bypass", "-File", "vm_scripts\obfuscate.ps1", "-InputDir", $inDir, "-OutputDir", $outDir)
+                                if ($Fresh) { $obfArgs += "-Force" }
+                                powershell @obfArgs
                                 $processedAny = $true
                             }
                         }
@@ -280,46 +461,111 @@ function Invoke-VmObfAndDeob {
     }
     if (-not $processedAny) {
         if ($SplitChoice -eq "pilot" -and (Test-Path $legacyPilot)) {
-            powershell -ExecutionPolicy Bypass -File vm_scripts\obfuscate.ps1 -InputDir $legacyPilot -OutputDir $obfBase
+            $obfArgs = @("-ExecutionPolicy", "Bypass", "-File", "vm_scripts\obfuscate.ps1", "-InputDir", $legacyPilot, "-OutputDir", $obfBase)
+            if ($Fresh) { $obfArgs += "-Force" }
+            powershell @obfArgs
+            $processedAny = $true
         } else {
             Write-Host "[!] Không tìm thấy dữ liệu tại data\splits\$SplitChoice" -ForegroundColor Red
-            return
+            return $false
         }
     }
+    return $true
+}
 
-    $deobExe = Join-Path $RootDir "tools\deobfuscator\PowershellDeobfuscation.exe"
-    if (-not (Test-Path $deobExe)) { $deobExe = Join-Path $RootDir "tools\PowershellDeobfuscation.exe" }
-    powershell -ExecutionPolicy Bypass -File vm_scripts\deob_batch.ps1 -DeobExe $deobExe -TargetDir (Join-Path $RootDir "data\obfuscated")
+function Invoke-VmObfAndDeob {
+    param([string]$SplitChoice = "", [switch]$Fresh)
+
+    $ok = Invoke-VmObfuscateOnly -SplitChoice $SplitChoice -Fresh:$Fresh
+    if (-not $ok) { return }
+
+    $cfg = Get-VmPipelineSettings
+    $deobExe = Resolve-DeobExe
+
+    $deobArgs = @(
+        "-ExecutionPolicy", "Bypass", "-File", "vm_scripts\deob_batch.ps1",
+        "-DeobExe", $deobExe,
+        "-TargetDir", (Join-Path $RootDir "data\obfuscated"),
+        "-TimeoutSec", $cfg.timeout_sec,
+        "-Workers", $cfg.workers
+    )
+    if ($Fresh) { $deobArgs += "-Fresh" }
+    powershell @deobArgs
+
     if (Test-Path (Join-Path $RootDir "data\telemetry_corpus.jsonl")) {
-        powershell -ExecutionPolicy Bypass -File vm_scripts\deob_telemetry.ps1 -DeobExe $deobExe -TelemetryJsonl (Join-Path $RootDir "data\telemetry_corpus.jsonl")
+        $tbArgs = @(
+            "-ExecutionPolicy", "Bypass", "-File", "vm_scripts\deob_telemetry.ps1",
+            "-DeobExe", $deobExe,
+            "-TelemetryJsonl", (Join-Path $RootDir "data\telemetry_corpus.jsonl"),
+            "-TimeoutSec", $cfg.timeout_sec,
+            "-Workers", $cfg.workers
+        )
+        if ($Fresh) { $tbArgs += "-Fresh" }
+        powershell @tbArgs
     }
 }
 
 function Invoke-VmExtractFeatures {
+    param([switch]$Fresh)
+
     Write-Host "`n>>> Đang trích xuất đặc trưng AST -> data\features.csv & data\transactions.json..." -ForegroundColor Yellow
     $obfBase = Join-Path $RootDir "data\obfuscated"
-    $exePath = Join-Path $RootDir "tools\deobfuscator\PowershellDeobfuscation.exe"
-    if (-not (Test-Path $exePath)) { $exePath = Join-Path $RootDir "tools\PowershellDeobfuscation.exe" }
+    $exePath = Resolve-DeobExe
     $outCsv = Join-Path $RootDir "data\features.csv"
     if ((Test-Path $obfBase) -and ((Get-ChildItem $obfBase -Recurse -Filter "original.ps1" -File -ErrorAction SilentlyContinue).Count -gt 0)) {
-        powershell -ExecutionPolicy Bypass -File scripts\extract_features.ps1 -ObfDir $obfBase -Exe $exePath -OutCsv $outCsv
+        $efArgs = @("-ExecutionPolicy", "Bypass", "-File", "scripts\extract_features.ps1", "-ObfDir", $obfBase, "-Exe", $exePath, "-OutCsv", $outCsv)
+        if (-not $Fresh) { $efArgs += "-Resume" }
+        powershell @efArgs
     }
     $outTx = Join-Path $RootDir "data\transactions.json"
     powershell -ExecutionPolicy Bypass -File scripts\extract_transactions.ps1 -DataDir (Join-Path $RootDir "data") -OutJson $outTx
 }
 
 function Push-ArtifactsToHost {
-    Write-Host "`n>>> Đang đóng gói các file sạch + cặp AST (chỉ nén ZIP, không bung mã độc ra đĩa Host) & đẩy về Server Host (${HostIp}:${HostPort})..." -ForegroundColor Yellow
+    param([switch]$CheckpointOnly, [string]$ProgressNote = "")
+
     $stageDir = Join-Path $RootDir "_host_stage"
     if (Test-Path $stageDir) { Remove-Item -Path $stageDir -Recurse -Force -ErrorAction SilentlyContinue }
     New-Item -ItemType Directory -Path (Join-Path $stageDir "data") -Force | Out-Null
     New-Item -ItemType Directory -Path (Join-Path $stageDir "results") -Force | Out-Null
 
-    # Chỉ đẩy dữ liệu sạch & các cặp S1-S4 nén trong ZIP (KHÔNG đẩy telemetry_corpus.jsonl, benign_raw/malicious_raw hay splits thô về Host)
     $cleanItems = Get-ChildItem -Path (Join-Path $RootDir "data") -Recurse -Include "features.csv","DATA_CARD.md","TELEMETRY_CARD.md","SPLIT_SUMMARY.md","split_ratios.json","manifest_*.jsonl","transactions.json","deob_timings.csv","deob_telemetry_timings.csv" -File -ErrorAction SilentlyContinue | Sort-Object LastWriteTime
     foreach ($ci in $cleanItems) {
         Copy-Item -Path $ci.FullName -Destination (Join-Path $stageDir ("data\" + $ci.Name)) -Force
     }
+
+    $ta = Get-TrackADeobStats
+    $tb = Get-TrackBDeobStats
+    $ckptStatus = [ordered]@{
+        timestamp       = (Get-Date).ToString("yyyy-MM-dd HH:mm:ss")
+        checkpoint_only = [bool]$CheckpointOnly
+        note            = $ProgressNote
+        track_a_total   = $ta.total
+        track_a_done    = $ta.done
+        track_a_timeout = $ta.timeouts
+        track_b_total   = $tb.total
+        track_b_done    = $tb.done
+    }
+    [System.IO.File]::WriteAllText((Join-Path $stageDir "data\checkpoint_status.json"), ($ckptStatus | ConvertTo-Json -Depth 3), [System.Text.UTF8Encoding]::new($false))
+
+    if ($CheckpointOnly) {
+        $outZip = Join-Path $RootDir "host_checkpoint.zip"
+        if (Test-Path $outZip) { Remove-Item $outZip -Force -ErrorAction SilentlyContinue }
+        Compress-Archive -Path "$stageDir\*" -DestinationPath $outZip -Force
+        Remove-Item -Path $stageDir -Recurse -Force -ErrorAction SilentlyContinue
+
+        $uploadUrl = "http://${HostIp}:${HostPort}/upload_checkpoint"
+        try {
+            Invoke-RestMethod -Uri $uploadUrl -Method Post -InFile $outZip -ContentType "application/zip" -TimeoutSec 15 | Out-Null
+            Write-Host "[+] Đã đồng bộ checkpoint nhẹ (features + transactions) về Host (${HostIp}:${HostPort})." -ForegroundColor DarkGreen
+            return $true
+        } catch {
+            Write-Host "[!] Chưa gửi checkpoint về Host ($_). Dữ liệu vẫn an toàn trên VM." -ForegroundColor DarkYellow
+            return $false
+        }
+    }
+
+    Write-Host "`n>>> Đang đóng gói các file sạch + cặp AST (chỉ nén ZIP, không bung mã độc ra đĩa Host) & đẩy về Server Host (${HostIp}:${HostPort})..." -ForegroundColor Yellow
     $obfDir = Join-Path $RootDir "data\obfuscated"
     if ((Test-Path $obfDir) -and ((Get-ChildItem -Path $obfDir -Recurse -Filter "*.ps1" -File -ErrorAction SilentlyContinue).Count -gt 0)) {
         Copy-Item -Path $obfDir -Destination (Join-Path $stageDir "data\obfuscated") -Recurse -Force
@@ -338,51 +584,437 @@ function Push-ArtifactsToHost {
     try {
         Invoke-RestMethod -Uri $uploadUrl -Method Post -InFile $outZip -ContentType "application/zip" | Out-Null
         Write-Host "[+] ĐÃ ĐẨY THÀNH CÔNG host_artifacts.zip VỀ HOST! Hãy nhấn Enter trên máy Host." -ForegroundColor Green
+        return $true
     } catch {
         Write-Host "[!] Chưa gửi qua HTTP được ($_). File vẫn nằm tại: $outZip" -ForegroundColor Yellow
+        return $false
     }
+}
+
+function Repair-AndAuditVmData {
+    param([switch]$Silent)
+
+    $fixedZeroDeob = 0
+    $fixedZeroObf = 0
+    $trimmedCsvLines = 0
+    $fixedCkptLines = 0
+
+    $obfDir = Join-Path $RootDir "data\obfuscated"
+    if (Test-Path $obfDir) {
+        $allS = Get-ChildItem -Path $obfDir -Recurse -Filter "S*.ps1" -File -ErrorAction SilentlyContinue
+        foreach ($f in $allS) {
+            if ($f.Length -le 0) {
+                Remove-Item $f.FullName -Force -ErrorAction SilentlyContinue
+                if ($f.Name -like "*_deob.ps1") { $fixedZeroDeob++ } else { $fixedZeroObf++ }
+            }
+        }
+    }
+
+    # Kiểm tra features.csv xem dòng cuối có bị cắt cụt do sụp giữa chừng không
+    $featCsv = Join-Path $RootDir "data\features.csv"
+    if ((Test-Path $featCsv) -and ((Get-Item $featCsv).Length -gt 0)) {
+        try {
+            $lines = [System.IO.File]::ReadAllLines($featCsv)
+            if ($lines.Count -ge 2) {
+                $expectedCommas = ($lines[0].Split(",")).Count
+                $lastCommas = ($lines[$lines.Count - 1].Split(",")).Count
+                if ($lastCommas -ne $expectedCommas) {
+                    $truncRepo = ($lines[$lines.Count - 1].Split(",")[0]).Trim('"')
+                    $validLines = $lines[0..($lines.Count - 2)]
+                    [System.IO.File]::WriteAllLines($featCsv, $validLines, [System.Text.UTF8Encoding]::new($false))
+                    $trimmedCsvLines++
+                    # Chỉ bỏ dòng cuối trong features.csv.done nếu đúng là repo của dòng bị cắt cụt
+                    $doneFile = "$featCsv.done"
+                    if ($truncRepo -and (Test-Path $doneFile)) {
+                        $dLines = [System.IO.File]::ReadAllLines($doneFile)
+                        if ($dLines.Count -ge 1) {
+                            $lastDoneName = [System.IO.Path]::GetFileName($dLines[$dLines.Count - 1])
+                            if ($lastDoneName -eq $truncRepo) {
+                                $keepDone = if ($dLines.Count -gt 1) { $dLines[0..($dLines.Count - 2)] } else { @() }
+                                [System.IO.File]::WriteAllLines($doneFile, $keepDone, [System.Text.UTF8Encoding]::new($false))
+                            }
+                        }
+                    }
+                }
+            }
+        } catch {}
+    }
+
+    # Kiểm tra deob_timings.csv
+    $timCsv = Join-Path $RootDir "data\deob_timings.csv"
+    if ((Test-Path $timCsv) -and ((Get-Item $timCsv).Length -gt 0)) {
+        try {
+            $tLines = [System.IO.File]::ReadAllLines($timCsv)
+            if ($tLines.Count -ge 2) {
+                $expC = ($tLines[0].Split(",")).Count
+                $lastC = ($tLines[$tLines.Count - 1].Split(",")).Count
+                if ($lastC -ne $expC) {
+                    [System.IO.File]::WriteAllLines($timCsv, $tLines[0..($tLines.Count - 2)], [System.Text.UTF8Encoding]::new($false))
+                    $trimmedCsvLines++
+                }
+            }
+        } catch {}
+    }
+
+    # Kiểm tra telemetry_corpus.deob.ckpt.jsonl loại bỏ dòng JSON cụt (nếu crash khi đang flush)
+    $ckptPath = Join-Path $RootDir "data\telemetry_corpus.deob.ckpt.jsonl"
+    if ((Test-Path $ckptPath) -and ((Get-Item $ckptPath).Length -gt 0)) {
+        try {
+            $rawCkpt = [System.IO.File]::ReadAllLines($ckptPath)
+            $validCkpt = New-Object 'System.Collections.Generic.List[string]'
+            foreach ($cln in $rawCkpt) {
+                if ([string]::IsNullOrWhiteSpace($cln)) { continue }
+                try {
+                    $null = $cln | ConvertFrom-Json
+                    $validCkpt.Add($cln)
+                } catch {
+                    $fixedCkptLines++
+                }
+            }
+            if ($fixedCkptLines -gt 0) {
+                [System.IO.File]::WriteAllLines($ckptPath, $validCkpt, [System.Text.UTF8Encoding]::new($false))
+            }
+        } catch {}
+    }
+
+    $totalFixed = $fixedZeroDeob + $fixedZeroObf + $trimmedCsvLines + $fixedCkptLines
+    if (-not $Silent -or $totalFixed -gt 0) {
+        Write-Host "`n=== KIỂM TRA TOÀN VẸN DỮ LIỆU TRÊN VM ===" -ForegroundColor Cyan
+        if ($totalFixed -eq 0) {
+            Write-Host "  [+] Toàn bộ file trên VM đều hợp lệ (không có file 0-byte hoặc dòng ghi dở) — sẵn sàng Resume!" -ForegroundColor Green
+        } else {
+            Write-Host ("  [!] Đã tự dọn phần lỗi do ngắt đột ngột (giữ nguyên dữ liệu sạch): 0-byte deob={0} | 0-byte obf={1} | dòng CSV cụt={2} | dòng ckpt lỗi={3}" -f $fixedZeroDeob, $fixedZeroObf, $trimmedCsvLines, $fixedCkptLines) -ForegroundColor Yellow
+        }
+    }
+}
+
+function Invoke-VmCliReload {
+    Write-Host "`n[*] Đang tự động Reload vm_cli.ps1 phiên bản mới nhất..." -ForegroundColor Cyan
+    $psSelf = (Get-Process -Id $PID -ErrorAction SilentlyContinue).Path
+    if (-not $psSelf -or -not (Test-Path $psSelf)) {
+        $psSelf = Join-Path $env:WINDIR "System32\WindowsPowerShell\v1.0\powershell.exe"
+    }
+    $relaunchArgs = @(
+        "-ExecutionPolicy", "Bypass",
+        "-File", $PSCommandPath,
+        "-HostIp", $HostIp,
+        "-HostPort", $HostPort,
+        "-Workers", $Workers,
+        "-TimeoutSec", $TimeoutSec,
+        "-BatchSize", $BatchSize,
+        "-SkipStartupSync"
+    )
+    if ($Auto) { $relaunchArgs += "-Auto" }
+    & $psSelf @relaunchArgs
+    exit $LASTEXITCODE
+}
+
+function Get-HostCodeUpdates {
+    $changed = New-Object 'System.Collections.Generic.List[string]'
+    try {
+        $manifest = Invoke-RestMethod -Uri "http://${HostIp}:${HostPort}/vm_manifest.json" -Method Get -TimeoutSec 2 -UseBasicParsing -ErrorAction Stop
+        if ($null -eq $manifest -or $null -eq $manifest.files) { return @() }
+        foreach ($prop in $manifest.files.PSObject.Properties) {
+            $rel = [string]$prop.Name
+            $meta = $prop.Value
+            if ([string]$meta.category -ne "code") { continue }
+            $localPath = Join-Path $RootDir ($rel -replace '/', '\')
+            $localSha = ""
+            if (Test-Path $localPath) {
+                try { $localSha = (Get-FileHash -Path $localPath -Algorithm SHA256 -ErrorAction Stop).Hash.ToLowerInvariant() } catch {}
+            }
+            if (-not $localSha -or $localSha -ne ([string]$meta.sha256).ToLowerInvariant()) {
+                $changed.Add($rel)
+            }
+        }
+    } catch {
+        return @()
+    }
+    return @($changed)
+}
+
+function Sync-FromHostSmart {
+    param(
+        [switch]$CodeOnly,
+        [switch]$AutoReload,
+        [switch]$QuietIfUpToDate
+    )
+
+    if (-not $QuietIfUpToDate) {
+        Write-Host "`n=== ĐỒNG BỘ THÔNG MINH TỪ HOST (http://${HostIp}:${HostPort}) ===" -ForegroundColor Cyan
+    }
+    $manifestUrl = "http://${HostIp}:${HostPort}/vm_manifest.json"
+    $manifest = $null
+    try {
+        $timeout = if ($QuietIfUpToDate) { 2 } else { 15 }
+        $manifest = Invoke-RestMethod -Uri $manifestUrl -Method Get -TimeoutSec $timeout -UseBasicParsing -ErrorAction Stop
+    } catch {
+        if (-not $QuietIfUpToDate) {
+            Write-Host "[!] Không kết nối được Host ($manifestUrl): $_" -ForegroundColor Red
+            Write-Host "    Hãy chạy 'python cli.py serve' trên máy Host trước." -ForegroundColor Yellow
+        }
+        return
+    }
+    if ($null -eq $manifest -or $null -eq $manifest.files) {
+        if (-not $QuietIfUpToDate) { Write-Host "[!] Manifest từ Host không hợp lệ." -ForegroundColor Red }
+        return
+    }
+
+    $syncStatePath = Join-Path $RootDir "data\.host_sync_state.json"
+    $prevFp = ""
+    if (Test-Path $syncStatePath) {
+        try { $prevFp = [string]((Get-Content $syncStatePath -Raw | ConvertFrom-Json).split_fingerprint) } catch {}
+    }
+    $hostFp = [string]$manifest.split_fingerprint
+    $ta = Get-TrackADeobStats
+    $syncPilot = -not $CodeOnly
+
+    if ($syncPilot -and -not [string]::IsNullOrWhiteSpace($prevFp) -and -not [string]::IsNullOrWhiteSpace($hostFp) -and $prevFp -ne $hostFp -and $ta.total -gt 0) {
+        Write-Host "`n[!] Tập split trên Host đã thay đổi so với lần đồng bộ trước!" -ForegroundColor Yellow
+        Write-Host "    VM đang có $($ta.done)/$($ta.total) mẫu *_deob.ps1." -ForegroundColor Yellow
+        Write-Host "    [1] Chỉ nâng cấp code/scripts & tools, GIỮ NGUYÊN dữ liệu VM hiện tại" -ForegroundColor Green
+        Write-Host "    [2] Nâng cấp code/tools + đồng bộ pilot mới từ Host" -ForegroundColor White
+        $ans = (Read-Host "Chọn [1/2, mặc định 1]").Trim()
+        if ($ans -ne "2") { $syncPilot = $false }
+    }
+
+    $matched = @{ code = 0; tools = 0; pilot = 0 }
+    $outdated = New-Object 'System.Collections.Generic.List[object]'
+    foreach ($prop in $manifest.files.PSObject.Properties) {
+        $rel = [string]$prop.Name
+        $meta = $prop.Value
+        $cat = [string]$meta.category
+        if (-not $matched.ContainsKey($cat)) { $matched[$cat] = 0 }
+        if ($CodeOnly -and $cat -ne "code") { continue }
+        if ($cat -eq "pilot" -and -not $syncPilot) { continue }
+
+        $localPath = Join-Path $RootDir ($rel -replace '/', '\')
+        $localSha = ""
+        if (Test-Path $localPath) {
+            try { $localSha = (Get-FileHash -Path $localPath -Algorithm SHA256 -ErrorAction Stop).Hash.ToLowerInvariant() } catch {}
+        }
+        if ($localSha -and $localSha -eq ([string]$meta.sha256).ToLowerInvariant()) {
+            $matched[$cat]++
+        } else {
+            $outdated.Add([PSCustomObject]@{ rel = $rel; local = $localPath; cat = $cat; size = [long]$meta.size })
+        }
+    }
+
+    if ($outdated.Count -eq 0) {
+        if (-not $QuietIfUpToDate) {
+            Write-Host ("  • Code/Scripts : {0} khớp | 0 cần cập nhật" -f $matched["code"]) -ForegroundColor White
+            Write-Host ("  • Tools C#     : {0} khớp | 0 cần cập nhật" -f $matched["tools"]) -ForegroundColor White
+            Write-Host ("  • Pilot Data   : {0} khớp | 0 cần cập nhật" -f $matched["pilot"]) -ForegroundColor White
+            Write-Host "`n[+] VM đã đồng bộ 100% với Host — không cần tải thêm file nào!" -ForegroundColor Green
+        }
+        return
+    }
+
+    $outCode = ($outdated | Where-Object { $_.cat -eq "code" }).Count
+    $outTools = ($outdated | Where-Object { $_.cat -eq "tools" }).Count
+    $outPilot = ($outdated | Where-Object { $_.cat -eq "pilot" }).Count
+    Write-Host "`n[*] Phát hiện $($outdated.Count) file mới trên Host (Code: $outCode | Tools: $outTools | Pilot: $outPilot) — đang đồng bộ..." -ForegroundColor Cyan
+
+    $cliUpdated = $false
+    $dlIdx = 0
+    foreach ($item in $outdated) {
+        $dlIdx++
+        $parent = Split-Path -Parent $item.local
+        if (!(Test-Path $parent)) { New-Item -ItemType Directory -Path $parent -Force | Out-Null }
+        $encPath = [System.Uri]::EscapeDataString($item.rel)
+        $fileUrl = "http://${HostIp}:${HostPort}/vm_sync_file?path=$encPath"
+        Write-Host ("  [{0}/{1}] Cập nhật ({2}): {3}" -f $dlIdx, $outdated.Count, $item.cat, $item.rel) -ForegroundColor Cyan
+        Invoke-WebRequest -Uri $fileUrl -OutFile $item.local -UseBasicParsing
+        if ($item.rel -eq "vm_scripts/vm_cli.ps1") { $cliUpdated = $true }
+    }
+
+    if ($syncPilot -and -not [string]::IsNullOrWhiteSpace($hostFp)) {
+        $stateObj = @{ split_fingerprint = $hostFp; synced_at = (Get-Date).ToString("yyyy-MM-dd HH:mm:ss") } | ConvertTo-Json
+        [System.IO.File]::WriteAllText($syncStatePath, $stateObj, [System.Text.UTF8Encoding]::new($false))
+    }
+    Write-Host "`n[+] Đã nâng cấp $($outdated.Count) file — toàn bộ dữ liệu đang làm dở được giữ nguyên!" -ForegroundColor Green
+    if ($cliUpdated) {
+        if ($AutoReload) {
+            Invoke-VmCliReload
+        } else {
+            Write-Host "[!] vm_cli.ps1 vừa được cập nhật bản mới — gõ 'reload' hoặc chạy lại để dùng bản mới nhất." -ForegroundColor Yellow
+        }
+    }
+}
+
+function Invoke-VmBatchPipeline {
+    param(
+        [string]$SplitChoice = "",
+        [switch]$ResumeOnly,
+        [switch]$Fresh
+    )
+
+    Initialize-VmDataLayout
+    if (-not $Fresh) {
+        Repair-AndAuditVmData -Silent
+    }
+    $cfg = Get-VmPipelineSettings
+    $deobExe = Resolve-DeobExe
+
+    if (-not $ResumeOnly) {
+        $ok = Invoke-VmObfuscateOnly -SplitChoice $SplitChoice -Fresh:$Fresh
+        if (-not $ok) { return }
+    } elseif (-not (Test-Path (Join-Path $RootDir "data\obfuscated"))) {
+        $ok = Invoke-VmObfuscateOnly -SplitChoice $(if ($SplitChoice) { $SplitChoice } else { $cfg.last_split })
+        if (-not $ok) { return }
+    }
+
+    # Trích xuất ngay features.csv (Stage 3 chỉ cần original + S1..S4, có Resume nên không mất nếu sụp giữa chừng)
+    $obfBase = Join-Path $RootDir "data\obfuscated"
+    $outCsv = Join-Path $RootDir "data\features.csv"
+    if ((Test-Path $obfBase) -and ((Get-ChildItem $obfBase -Recurse -Filter "original.ps1" -File -ErrorAction SilentlyContinue).Count -gt 0)) {
+        powershell -ExecutionPolicy Bypass -File scripts\extract_features.ps1 -ObfDir $obfBase -Exe $deobExe -OutCsv $outCsv -Resume
+    }
+
+    $batchNo = 0
+    while ($true) {
+        $ta = Get-TrackADeobStats
+        if ($ta.remaining -le 0) { break }
+        $batchNo++
+        Write-Host ("`n=== [LÔ TRACK A #{0}] Còn {1}/{2} mẫu S*.ps1 — chạy {3} mẫu/lô ({4} workers) ===" -f $batchNo, $ta.remaining, $ta.total, $cfg.batch_size, $cfg.workers) -ForegroundColor Cyan
+        powershell -ExecutionPolicy Bypass -File vm_scripts\deob_batch.ps1 `
+            -DeobExe $deobExe `
+            -TargetDir $obfBase `
+            -TimeoutSec $cfg.timeout_sec `
+            -Workers $cfg.workers `
+            -MaxSamples $cfg.batch_size
+
+        $outTx = Join-Path $RootDir "data\transactions.json"
+        powershell -ExecutionPolicy Bypass -File scripts\extract_transactions.ps1 -DataDir (Join-Path $RootDir "data") -OutJson $outTx
+        if ($cfg.auto_push_checkpoint) {
+            Push-ArtifactsToHost -CheckpointOnly -ProgressNote ("Track A Batch #$batchNo") | Out-Null
+        }
+    }
+
+    $telPath = Join-Path $RootDir "data\telemetry_corpus.jsonl"
+    if (Test-Path $telPath) {
+        $tbBatchNo = 0
+        while ($true) {
+            $tb = Get-TrackBDeobStats
+            if ($tb.remaining -le 0) { break }
+            $tbBatchNo++
+            Write-Host ("`n=== [LÔ TRACK B #{0}] Còn {1}/{2} bản ghi — chạy {3} mẫu/lô ({4} workers) ===" -f $tbBatchNo, $tb.remaining, $tb.total, $cfg.batch_size, $cfg.workers) -ForegroundColor Magenta
+            powershell -ExecutionPolicy Bypass -File vm_scripts\deob_telemetry.ps1 `
+                -DeobExe $deobExe `
+                -TelemetryJsonl $telPath `
+                -TimeoutSec $cfg.timeout_sec `
+                -Workers $cfg.workers `
+                -MaxSamples $cfg.batch_size
+
+            $outTx = Join-Path $RootDir "data\transactions.json"
+            powershell -ExecutionPolicy Bypass -File scripts\extract_transactions.ps1 -DataDir (Join-Path $RootDir "data") -OutJson $outTx
+            if ($cfg.auto_push_checkpoint) {
+                Push-ArtifactsToHost -CheckpointOnly -ProgressNote ("Track B Batch #$tbBatchNo") | Out-Null
+            }
+        }
+    }
+
+    # Chốt transactions.json lần cuối và đẩy full host_artifacts.zip
+    $outTx = Join-Path $RootDir "data\transactions.json"
+    powershell -ExecutionPolicy Bypass -File scripts\extract_transactions.ps1 -DataDir (Join-Path $RootDir "data") -OutJson $outTx
+    Push-ArtifactsToHost | Out-Null
+}
+
+function Edit-VmPipelineSettings {
+    $cfg = Get-VmPipelineSettings
+    Write-Host "`n=== CẤU HÌNH CHẠY SONG SONG & LÔ TRÊN VMWARE ===" -ForegroundColor Cyan
+    Write-Host "  1. Số luồng giải rối (Workers)      : $($cfg.workers)"
+    Write-Host "  2. Timeout mỗi mẫu (giây)           : $($cfg.timeout_sec)s"
+    Write-Host "  3. Kích thước mỗi lô (BatchSize)    : $($cfg.batch_size) mẫu S*.ps1/lô"
+    Write-Host "  4. Tự đẩy checkpoint về Host mỗi lô : $(if ($cfg.auto_push_checkpoint) { 'BẬT' } else { 'TẮT' })"
+
+    $wIn = (Read-Host "`nNhập số Workers mới (khuyên dùng 2-4, Enter giữ $($cfg.workers))").Trim()
+    if ($wIn -match '^\d+$' -and [int]$wIn -ge 1) { $cfg.workers = [int]$wIn }
+
+    $tIn = (Read-Host "Nhập TimeoutSec mới (Enter giữ $($cfg.timeout_sec))").Trim()
+    if ($tIn -match '^\d+$' -and [int]$tIn -ge 3) { $cfg.timeout_sec = [int]$tIn }
+
+    $bIn = (Read-Host "Nhập BatchSize mới (Enter giữ $($cfg.batch_size))").Trim()
+    if ($bIn -match '^\d+$' -and [int]$bIn -ge 10) { $cfg.batch_size = [int]$bIn }
+
+    $pIn = (Read-Host "Tự động đẩy checkpoint nhẹ (features + transactions) về Host sau mỗi lô? [Y/n, Enter giữ nguyên]").Trim().ToLower()
+    if ($pIn -eq "y" -or $pIn -eq "yes") { $cfg.auto_push_checkpoint = $true }
+    elseif ($pIn -eq "n" -or $pIn -eq "no") { $cfg.auto_push_checkpoint = $false }
+
+    Save-VmPipelineSettings $cfg
+    Write-Host "[+] Đã lưu cấu hình!" -ForegroundColor Green
 }
 
 if ($Auto) {
     Initialize-VmDataLayout
-    Invoke-VmObfAndDeob -SplitChoice "pilot"
-    Invoke-VmExtractFeatures
-    Push-ArtifactsToHost
+    Invoke-VmBatchPipeline -SplitChoice "pilot"
     exit 0
 }
 
 $firstBootCheck = $true
 while ($true) {
+    if ($firstBootCheck -and -not $SkipStartupSync) {
+        Initialize-VmDataLayout
+        Sync-FromHostSmart -CodeOnly -AutoReload -QuietIfUpToDate
+    }
     Show-VmBanner
     if ($firstBootCheck) {
         Test-VmEnvironment -OfferInstall -QuietIfOk
         $firstBootCheck = $false
     }
+    $hostDiff = Get-HostCodeUpdates
+    if ($hostDiff.Count -gt 0) {
+        $preview = ($hostDiff | Select-Object -First 3) -join ", "
+        Write-Host ("  [!] PHÁT HIỆN CODE MỚI TRÊN HOST ({0} file: {1}) — gõ [U] hoặc 'reload' để đồng bộ & tự Reload!" -f $hostDiff.Count, $preview) -ForegroundColor Yellow
+    }
     Write-Host "  [1] Thu thập dữ liệu (Track A CCS '19 .ps1 / Track B Online Atomic + CI/CD)" -ForegroundColor White
     Write-Host "  [2] Làm sạch & Chia tập Track A (Group Split) + Tạo Track B Telemetry (JSONL)" -ForegroundColor White
-    Write-Host "  [3] Làm rối S1-S4 (Track A) & Giải rối C# (Track A + Track B --stdin)" -ForegroundColor White
-    Write-Host "  [4] Trích xuất AST -> features.csv & transactions.json (Track A + B)" -ForegroundColor White
-    Write-Host "  [5] Đóng gói file sạch (không gửi mã độc thô) & Đẩy về Host" -ForegroundColor Green
-    Write-Host "  [6] Xem trạng thái & đường dẫn data trên VM (C:\Light-Weight\data)" -ForegroundColor Cyan
+    Write-Host "  [3] Làm rối S1-S4 & Giải rối C# đa luồng (Có Resume — giữ dữ liệu cũ)" -ForegroundColor White
+    Write-Host "  [4] Trích xuất AST -> features.csv & transactions.json (Có Resume)" -ForegroundColor White
+    Write-Host "  [5] Đóng gói & Đẩy về Host (hỗ trợ gửi cả phần đã xong nếu chạy dở)" -ForegroundColor Green
+    Write-Host "  [B] Chạy theo LÔ an toàn (Đa luồng -> Extract -> Checkpoint Host mỗi lô)" -ForegroundColor Yellow
+    Write-Host "  [R] Resume nhanh phần còn dang dở (tự kiểm tra file lỗi & chạy tiếp)" -ForegroundColor Cyan
+    Write-Host "  [U] Kiểm tra & Đồng bộ thông minh từ Host (chỉ tải file mới/thiếu, giữ data)" -ForegroundColor Cyan
+    Write-Host "  [V] Kiểm tra toàn vẹn & Dọn file 0-byte/cụt (giữ nguyên dữ liệu sạch)" -ForegroundColor White
+    Write-Host "  [P] Đẩy nhanh Checkpoint nhẹ (chỉ features.csv + transactions.json) về Host" -ForegroundColor Green
+    Write-Host "  [S] Cấu hình Workers (luồng), Timeout, BatchSize & Auto-Push" -ForegroundColor Magenta
+    Write-Host "  [F] Dọn sạch & Chạy lại từ đầu (Fresh Rebuild obfuscated + checkpoints)" -ForegroundColor Red
+    Write-Host "  [6] Xem trạng thái & tiến độ chi tiết trên VM (C:\Light-Weight\data)" -ForegroundColor Cyan
     Write-Host "  [C] Kiểm tra môi trường, Defender & tự động cài gói Python còn thiếu" -ForegroundColor Magenta
-    Write-Host "  [A] Chạy tự động bước [3 -> 4 -> 5]" -ForegroundColor Yellow
+    Write-Host "  [A] Chạy tự động Pilot theo lô (B -> Push Host)" -ForegroundColor Yellow
     Write-Host "  [0] Thoát" -ForegroundColor DarkGray
-    Write-Host "-----------------------------------------------------------------" -ForegroundColor DarkGray
+    Write-Host "------------------------------------------------------------------------" -ForegroundColor DarkGray
 
-    $choice = (Read-Host "vm-cli >").Trim().ToUpper()
+    $rawChoice = Read-Host "vm-cli >"
+    if ($null -eq $rawChoice) { break }
+    $choice = $rawChoice.Trim().ToUpper()
     switch ($choice) {
         "1" { Invoke-VmCollect; Read-Host "`nNhấn Enter để tiếp tục" | Out-Null }
         "2" { Invoke-VmCleanAndSplit; Show-VmDataSummary; Read-Host "`nNhấn Enter để tiếp tục" | Out-Null }
         "3" { Invoke-VmObfAndDeob; Show-VmDataSummary; Read-Host "`nNhấn Enter để tiếp tục" | Out-Null }
         "4" { Invoke-VmExtractFeatures; Show-VmDataSummary; Read-Host "`nNhấn Enter để tiếp tục" | Out-Null }
         "5" { Push-ArtifactsToHost; Read-Host "`nNhấn Enter để tiếp tục" | Out-Null }
+        "B" { Initialize-VmDataLayout; Invoke-VmBatchPipeline; Show-VmDataSummary; Read-Host "`nNhấn Enter để tiếp tục" | Out-Null }
+        "R" { Initialize-VmDataLayout; Invoke-VmBatchPipeline -ResumeOnly; Show-VmDataSummary; Read-Host "`nNhấn Enter để tiếp tục" | Out-Null }
+        "U" { Initialize-VmDataLayout; Sync-FromHostSmart -AutoReload; Show-VmDataSummary; Read-Host "`nNhấn Enter để tiếp tục" | Out-Null }
+        "RELOAD" { Initialize-VmDataLayout; Sync-FromHostSmart -AutoReload; Show-VmDataSummary; Read-Host "`nNhấn Enter để tiếp tục" | Out-Null }
+        "V" { Initialize-VmDataLayout; Repair-AndAuditVmData; Show-VmDataSummary; Read-Host "`nNhấn Enter để tiếp tục" | Out-Null }
+        "P" { Invoke-VmExtractFeatures; Push-ArtifactsToHost -CheckpointOnly -ProgressNote "Manual checkpoint"; Read-Host "`nNhấn Enter để tiếp tục" | Out-Null }
+        "S" { Edit-VmPipelineSettings; Read-Host "`nNhấn Enter để tiếp tục" | Out-Null }
+        "F" {
+            $confirm = (Read-Host "Xác nhận XÓA toàn bộ data\obfuscated, features.csv và checkpoints cũ để chạy lại từ đầu? [y/N]").Trim().ToLower()
+            if ($confirm -eq "y" -or $confirm -eq "yes") {
+                Initialize-VmDataLayout
+                Invoke-VmBatchPipeline -Fresh
+                Show-VmDataSummary
+            }
+            Read-Host "`nNhấn Enter để tiếp tục" | Out-Null
+        }
         "6" { Show-VmDataSummary; Read-Host "`nNhấn Enter để tiếp tục" | Out-Null }
         "C" { Test-VmEnvironment -OfferInstall; Read-Host "`nNhấn Enter để tiếp tục" | Out-Null }
         "A" {
             Initialize-VmDataLayout
-            Invoke-VmObfAndDeob -SplitChoice "pilot"
-            Invoke-VmExtractFeatures
-            Push-ArtifactsToHost
+            Invoke-VmBatchPipeline -SplitChoice "pilot"
             Read-Host "`nNhấn Enter để tiếp tục" | Out-Null
         }
         "0" { break }

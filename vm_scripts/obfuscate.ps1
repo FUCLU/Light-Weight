@@ -1,6 +1,7 @@
 ﻿param(
     [string]$InputDir = "C:\Light-Weight\data\pilot",
-    [string]$OutputDir = "C:\Light-Weight\data\obfuscated"
+    [string]$OutputDir = "C:\Light-Weight\data\obfuscated",
+    [switch]$Force
 )
 
 chcp 65001 | Out-Null
@@ -138,29 +139,48 @@ if (-not (Test-Path $OutputDir)) { New-Item -ItemType Directory -Path $OutputDir
 $files = Get-ChildItem -Path $InputDir -Filter "*.ps1"
 $total = $files.Count
 $idx = 0
+$skipped = 0
+$created = 0
 $startTime = Get-Date
 
 Write-Host "`n=== BẮT ĐẦU LÀM RỐI $total SCRIPTS (INVOKE-OBFUSCATION S1-S4) ===" -ForegroundColor Cyan
-Write-Host "Mỗi script sẽ sinh ra 4 biến thể: S1 Token, S2 Encoding, S3 Launcher, S4 Multi-Layer`n" -ForegroundColor DarkGray
+Write-Host "Mỗi script sẽ sinh ra 4 biến thể: S1 Token, S2 Encoding, S3 Launcher, S4 Multi-Layer (tự động skip mẫu đã làm rối)`n" -ForegroundColor DarkGray
 
 foreach ($f in $files) {
     $idx++
+    $outSub = Join-Path $OutputDir ($f.BaseName)
+    if (-not $Force -and (Test-Path $outSub)) {
+        $reqFiles = @("original.ps1", "S1_token.ps1", "S2_encoding.ps1", "S3_launcher.ps1", "S4_multilayer.ps1")
+        $allReady = $true
+        foreach ($rf in $reqFiles) {
+            $rp = Join-Path $outSub $rf
+            if (-not (Test-Path $rp) -or ((Get-Item $rp).Length -le 0)) {
+                $allReady = $false
+                break
+            }
+        }
+        if ($allReady) {
+            $skipped++
+            continue
+        }
+    }
+
+    $created++
     $elapsed = ((Get-Date) - $startTime).TotalSeconds
-    $secRemain = if ($idx -gt 0) { [math]::Round(($total - $idx) * ($elapsed / $idx)) } else { 0 }
-    $percent = [math]::Round(($idx / $total) * 100, 1)
+    $secRemain = if ($created -gt 1) { [math]::Round(($total - $idx) * ($elapsed / ($created - 1))) } else { 0 }
+    $percent = [math]::Round(($idx / [math]::Max($total, 1)) * 100, 1)
     $remainMin = [int]($secRemain / 60)
     $remainSec = [int]($secRemain % 60)
     
     Write-Progress -Activity "Đang làm rối Scripts (CCS '19 S1-S4)" `
-                   -Status "[$idx / $total - $percent%] $($f.Name)" `
+                   -Status "[$idx / $total - $percent%] $($f.Name) | Skip: $skipped" `
                    -PercentComplete $percent `
                    -SecondsRemaining $secRemain
     
     $shortName = if ($f.Name.Length -gt 35) { $f.Name.Substring(0, 32) + "..." } else { $f.Name.PadRight(35) }
-    $statusMsg = ("`r  [{0,3}/{1} - {2,5}%] Đang xử lý: {3} | Còn lại: {4:D2}:{5:D2}    " -f $idx, $total, $percent, $shortName, $remainMin, $remainSec)
+    $statusMsg = ("`r  [{0,3}/{1} - {2,5}%] Đang xử lý: {3} | Skip: {4} | Còn lại: {5:D2}:{6:D2}    " -f $idx, $total, $percent, $shortName, $skipped, $remainMin, $remainSec)
     Write-Host -NoNewline $statusMsg
 
-    $outSub = Join-Path $OutputDir ($f.BaseName)
     if (-not (Test-Path $outSub)) { New-Item -ItemType Directory -Path $outSub -Force | Out-Null }
     
     Copy-Item $f.FullName -Destination (Join-Path $outSub "original.ps1") -Force
@@ -189,5 +209,5 @@ $totalElapsed = [math]::Round(((Get-Date) - $startTime).TotalSeconds)
 $totalMin = [int]($totalElapsed / 60)
 $totalSec = [int]($totalElapsed % 60)
 $totalObf = $total * 4
-Write-Host ("`n`n[+] HOÀN TẤT LÀM RỐI $total SCRIPTS THÀNH CÔNG TRONG {0:D2}:{1:D2}!" -f $totalMin, $totalSec) -ForegroundColor Green
+Write-Host ("`n`n[+] HOÀN TẤT LÀM RỐI $total SCRIPTS TRONG {0:D2}:{1:D2}! (Tạo mới: $created | Bỏ qua sẵn có: $skipped)" -f $totalMin, $totalSec) -ForegroundColor Green
 Write-Host "Tổng cộng $totalObf mẫu biến thể mã rối (S1-S4) đã sẵn sàng tại $OutputDir." -ForegroundColor Cyan

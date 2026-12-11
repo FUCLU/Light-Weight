@@ -293,6 +293,8 @@ def inspect_data_hygiene(
     )
     has_vm_sync = (
         os.path.isfile(os.path.join(vm_pulled_dir, "vm_sync_meta.json"))
+        or os.path.isfile(os.path.join(data_dir, "checkpoint_status.json"))
+        or os.path.isfile(os.path.join(vm_pulled_dir, "checkpoint_status.json"))
         or os.path.isfile(os.path.join(data_dir, "DATA_CARD.md"))
         or os.path.isfile(os.path.join(vm_pulled_dir, "DATA_CARD.md"))
     )
