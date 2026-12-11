@@ -984,15 +984,18 @@ def _inspect_active_pipeline_state(cfg: Optional[dict] = None) -> dict:
     )
     vm_ckpt_status = _read_json_dict(ckpt_status_path) if ckpt_status_path else {}
     vm_checkpoint_partial = False
-    if vm_ckpt_status and vm_ckpt_status.get("checkpoint_only"):
+    vm_still_running = False
+    is_full_sync = bool(sync_meta and sync_meta.get("source") in ("http_upload", "host_zip", "vmrun_pull") and has_obf_zip)
+    is_ckpt_source = bool((vm_ckpt_status and vm_ckpt_status.get("checkpoint_only")) or (sync_meta and sync_meta.get("source") == "checkpoint_partial"))
+    if is_ckpt_source and not is_full_sync:
         ta_tot = int(vm_ckpt_status.get("track_a_total") or 0)
         ta_done = int(vm_ckpt_status.get("track_a_done") or 0)
         ta_to = int(vm_ckpt_status.get("track_a_timeout") or 0)
         tb_tot = int(vm_ckpt_status.get("track_b_total") or 0)
         tb_done = int(vm_ckpt_status.get("track_b_done") or 0)
-        still_running_vm = (ta_tot > 0 and (ta_done + ta_to) < ta_tot) or (tb_tot > 0 and tb_done < tb_tot)
-        is_full_sync = bool(sync_meta and sync_meta.get("source") in ("http_upload", "host_zip", "vmrun_pull") and has_obf_zip)
-        if still_running_vm and not is_full_sync:
+        vm_still_running = bool((ta_tot > 0 and (ta_done + ta_to) < ta_tot) or (tb_tot > 0 and tb_done < tb_tot))
+        vm_checkpoint_only_no_full = bool(not has_obf_zip and obf_pairs == 0)
+        if vm_still_running or vm_checkpoint_only_no_full:
             vm_checkpoint_partial = True
 
     latest_s1_ts = max(raw_ts, clean_ts, split_ts)
@@ -1120,6 +1123,7 @@ def _inspect_active_pipeline_state(cfg: Optional[dict] = None) -> dict:
         "pack_code_stale": pack_code_stale,
         "has_stage2_data": has_stage2_data,
         "vm_ckpt_status": vm_ckpt_status,
+        "vm_still_running": vm_still_running,
         "vm_checkpoint_partial": vm_checkpoint_partial,
         "stage2_waiting_new_pack": stage2_waiting_new_pack,
         "stage2_stale": s2_stale,
@@ -1338,9 +1342,9 @@ def cmd_vmware_guide(interactive: bool = True) -> None:
         "[bold yellow]2. Quy trình 4 bước chạy Stage 1–2 trên VMware (mỗi đợt thực nghiệm):[/]\n"
         "  • [bold white]Bước 1 (Host)[/]: Mở VMware và revert/bật máy ảo [cyan]Win10-Lab[/] về snapshot [cyan]clean-tools-ready[/].\n"
         "  • [bold white]Bước 2 (Host)[/]: Chạy [bold green]4 (pack-vm)[/] để đóng gói toolkit + C# engine (và pilot nếu có) vào [italic]results/vm_bridge/vm_pilot_package.zip[/].\n"
-        "  • [bold white]Bước 3 (Host ➔ VM)[/]: Chạy [bold green]5 (serve)[/] ➔ chọn [bold green]1 (start)[/]. Trong VM mở PowerShell (Admin) và dán lệnh 1 dòng:\n"
+        "  • [bold white]Bước 3 (Host ➔ VM)[/]: Chạy [bold green]5 (serve)[/] ➔ chọn [bold green]1 (start)[/]. Trong VMware mở [bold cyan]Windows PowerShell (Admin)[/] (tại bất kỳ thư mục nào — tự vào [cyan]C:\\Light-Weight[/]) và dán:\n"
         f"       [bold green]irm http://{vm['primary_ip']}:8080/vm_run_pipeline.ps1 | iex[/]\n"
-        "       [dim](Tự kiểm tra SHA-256 trên VM: chỉ tải file code/tools/pilot mới hoặc thiếu, giữ nguyên toàn bộ data cũ đang chạy dở!)[/]\n"
+        "       [dim](Tự kiểm tra SHA-256 trên VM: chỉ tải file code/tools/pilot mới hoặc thiếu, giữ nguyên toàn bộ data cũ đang chạy dở! Nếu VM đã cài sẵn, có thể mở PowerShell tại [cyan]C:\\Light-Weight[/] rồi chạy [white]powershell -ExecutionPolicy Bypass -File vm_scripts\\vm_cli.ps1[/].)[/]\n"
         "  • [bold white]Bước 4 (VM ➔ Host)[/]: Trong [cyan]vm_cli.ps1[/], chạy [bold white][1] Thu thập -> [2] Clean & Split -> [B] Chạy theo LÔ[/] (đa luồng C#, trích feature & tự đẩy checkpoint mỗi lô về Host).\n"
         "       [dim]• Nếu VM bị ngắt giữa chừng: mở lại [cyan]vm_cli.ps1[/] chọn [bold cyan][R] Resume[/] (tự kiểm tra [V] dọn file 0-byte/cụt và chạy tiếp). Gõ [bold cyan]U / reload[/] để tự cập nhật code mới từ Host.[/]\n\n"
         "[bold yellow]3. Mẹo kiểm tra lỗi nhanh:[/]\n"
@@ -5056,7 +5060,9 @@ def cmd_pack_vm(prompt_serve: bool = True):
         f"• Chứa: {pilot_note}[bold]{len(vm_script_files)} vm_scripts[/], [bold]{len(py_ps_scripts)} scripts[/], và [bold]{len(tool_files)} binary C#[/].\n\n"
         f"[bold cyan]Các bước tiếp theo:[/]\n"
         f"1. Bật Web Server ([bold green]5 serve[/]).\n"
-        f"2. Trong VMware Win10, chạy 1 dòng: [bold yellow]irm http://{vm_ip_disp}:8080/vm_run_pipeline.ps1 | iex[/] (tự giữ data cũ & mở `vm_cli.ps1`).\n"
+        f"2. Trong VMware Win10, mở [bold cyan]Windows PowerShell (Run as Administrator)[/] ở bất kỳ thư mục nào (script tự tạo & chuyển vào [cyan]C:\\Light-Weight[/]) và dán:\n"
+        f"   [bold yellow]irm http://{vm_ip_disp}:8080/vm_run_pipeline.ps1 | iex[/]\n"
+        f"   [dim](Nếu VM đã có sẵn [cyan]C:\\Light-Weight[/], có thể mở PowerShell tại [cyan]C:\\Light-Weight[/] và chạy [white]powershell -ExecutionPolicy Bypass -File vm_scripts\\vm_cli.ps1 -HostIp {vm_ip_disp} -HostPort 8080[/].)[/]\n"
         f"3. Trong `vm_cli.ps1`, chọn [bold yellow][B] Chạy theo LÔ[/] hoặc [bold cyan][R] Resume[/], rồi nhấn [bold green]Enter[/] trên Host để đồng bộ!",
         border_style="green"
     ))
@@ -5344,8 +5350,9 @@ def cmd_serve_guide():
         "• [bold white]Ưu điểm:[/][dim] Không cần VMware Tools/clipboard; hỗ trợ giải rối đa luồng, Resume khi sụp VM và tự Reload khi sửa code trên Host.[/]\n\n"
         "[bold yellow]2. Quy trình thực hiện chuẩn 3 bước:[/]\n"
         "  [bold white]Bước 1 (Máy thật):[/] Bấm [bold green]1[/] (hoặc gõ [bold green]start[/]) để kích hoạt Web Server lắng nghe trên máy thật.\n"
-        "  [bold white]Bước 2 (Máy ảo):[/] Mở PowerShell (Run as Administrator) trong VMware Win10, dán lệnh 1 dòng:\n"
+        "  [bold white]Bước 2 (Máy ảo):[/] Mở [bold cyan]Windows PowerShell (Run as Administrator)[/] trong VMware Win10 (chạy ở [bold white]bất kỳ thư mục nào[/], script tự tạo & vào [cyan]C:\\Light-Weight[/]), dán lệnh 1 dòng:\n"
         "       [bold green]irm http://192.168.200.1:8080/vm_run_pipeline.ps1 | iex[/]\n"
+        "       [dim]• Nếu VM đã có sẵn [cyan]C:\\Light-Weight[/] và chỉ muốn mở lại nhanh để Resume/Đẩy file: mở PowerShell tại [cyan]C:\\Light-Weight[/] và chạy [white]powershell -ExecutionPolicy Bypass -File vm_scripts\\vm_cli.ps1[/].[/]\n"
         "  [bold white]Bước 3 (Chạy theo LÔ, Resume & Nhận kết quả):[/]\n"
         "       • Trong [bold cyan]vm_cli.ps1[/]: [1] Thu thập ➔ [2] Clean & Split ➔ [bold yellow][B] Chạy theo LÔ[/] (đa luồng 2–4 workers ➔ trích feature ➔ tự đẩy checkpoint về Host).\n"
         "       • Nếu VM bị sụp giữa chừng: mở lại [bold cyan]vm_cli.ps1[/] chọn [bold cyan][R] Resume[/] (tự kiểm tra file lỗi `[V]` và chạy tiếp). Nếu vừa sửa code trên Host, gõ [bold cyan]U[/] hoặc [bold cyan]reload[/] để tự đồng bộ & Reload ngay.\n"
@@ -5869,6 +5876,19 @@ powershell -ExecutionPolicy Bypass -File vm_scripts\vm_cli.ps1 -HostIp "$HostIp"
     return script_path
 
 
+def _format_vm_paste_instructions(ip: str, port: int) -> str:
+    """Format clear VMware PowerShell paste instructions including target directory and direct resume path."""
+    oneliner_cmd = f"irm http://{ip}:{port}/vm_run_pipeline.ps1 | iex"
+    direct_cmd = f"cd C:\\Light-Weight; powershell -ExecutionPolicy Bypass -File vm_scripts\\vm_cli.ps1 -HostIp {ip} -HostPort {port}"
+    return (
+        f"[bold yellow]⚡ Dán vào Windows PowerShell (Run as Administrator) trong VMware:[/]\n"
+        f"  • [bold white]Vị trí paste[/]: Mở PowerShell (Admin) ở [bold cyan]bất kỳ thư mục nào[/] (script tự tạo & vào [cyan]C:\\Light-Weight[/]):\n"
+        f"    [bold green]{oneliner_cmd}[/]\n"
+        f"  • [bold white]Hoặc mở thẳng khi VM đã có sẵn[/] (paste tại thư mục [cyan]C:\\Light-Weight[/]):\n"
+        f"    [cyan]{direct_cmd}[/]"
+    )
+
+
 def cmd_serve_copy_plain(ip: str, port: int, target_file: str = "vm_pilot_package.zip"):
     """In ra màn hình khối lệnh dạng Plain Text sạch sẽ (không khung viền) để người dùng bôi đen copy tức thì."""
     render_header()
@@ -5882,24 +5902,26 @@ def cmd_serve_copy_plain(ip: str, port: int, target_file: str = "vm_pilot_packag
 
     full_plain_text = f"""# ==============================================================================
 # CÁCH 1: LỆNH 1 DÒNG ĐỒNG BỘ THÔNG MINH & MỞ VMWARE CLI (KHUYÊN DÙNG)
-# Tự động: Đối chiếu SHA-256 (chỉ tải file mới/thiếu, giữ nguyên data cũ) -> Mở vm_cli.ps1 (Đa luồng / Chạy lô / Resume / Auto-Reload)
+# Dán vào: Windows PowerShell (Run as Administrator) trong VMware Win10
+# Thư mục: BẤT KỲ thư mục nào (script tự tạo & chuyển vào C:\\Light-Weight, giữ nguyên data cũ)
 # ==============================================================================
 {oneliner_cmd}
 
 # ==============================================================================
-# CÁCH 2: TẢI & MỞ VMWARE CLI THỦ CÔNG (NẾU MUỐN KIỂM TRA TỪNG BƯỚC)
+# CÁCH 2: MỞ THẲNG KHI VM ĐÃ CÓ SẴN C:\\Light-Weight (RESUME / ĐẨY LẠI VỀ HOST)
+# Dán vào: PowerShell (Admin) tại đường dẫn C:\\Light-Weight
+# ==============================================================================
+{step2_cmd}
+
+# ==============================================================================
+# CÁCH 3: TẢI & GIẢI NÉN THỦ CÔNG (NẾU MUỐN KIỂM TRA TỪNG BƯỚC)
+# Dán vào: PowerShell (Admin) trong VMware Win10 (sẽ giải nén vào C:\\Light-Weight)
 # ==============================================================================
 # [1/2] Tải và giải nén gói công cụ vào C:\\Light-Weight:
 {step1_cmd}
 
-# [2/2] Mở VMware Lab CLI (chạy các bước [1] -> [5] trong VM):
+# [2/2] Mở VMware Lab CLI (chạy [1] -> [5], [B] Lô, [R] Resume, [D] Xóa theo Stage):
 {step2_cmd}
-# ==============================================================================
-
-# ==============================================================================
-# LỆNH XÓA NHANH KẾT QUẢ CŨ TRONG MÁY ẢO (NẾU MUỐN RESET BẰNG TAY):
-# ==============================================================================
-Remove-Item -Path 'C:\\Light-Weight\\data\\obfuscated', 'C:\\Light-Weight\\*.zip' -Recurse -Force -ErrorAction SilentlyContinue
 # ==============================================================================
 """
     # Thử copy vào Clipboard hệ điều hành
@@ -5989,12 +6011,12 @@ def cmd_serve(port: int = 8080, directory: Optional[str] = None):
             idx_counter += 1
         file_key_map["fa"] = "all"
 
+        paste_guide = _format_vm_paste_instructions(primary_ip, cur_port)
         overview_content = (
             f" [bold white]Trạng thái[/] : {status_badge}  |  [bold white]Host:[/] [bold yellow]{primary_ip}:{cur_port}[/] [dim]({net_name})[/]\n"
             f" [bold white]Tệp chia sẻ[/]: [bold green]{target_desc}[/]\n\n"
-            f" [bold yellow]⚡ Lệnh 1 dòng chạy trong PowerShell (Admin) của VMware:[/]\n"
-            f"    [bold green]{oneliner_cmd}[/]\n"
-            f" [dim]➔ Tự đồng bộ SHA-256 (giữ nguyên data cũ trên VM) & mở vm_cli.ps1 ([B] Lô | [R] Resume | [U] Reload).[/]"
+            f" {paste_guide.replace(chr(10), chr(10) + ' ')}\n"
+            f" [dim]➔ Tự đồng bộ SHA-256 (giữ nguyên data cũ trên VM) & mở vm_cli.ps1 ([B] Lô | [R] Resume | [D] Xóa Stage | [U] Reload).[/]"
         )
         console.print(Panel(overview_content, title="[bold cyan]WEB SERVER KẾT NỐI VMWARE (HOST ↔ VM)[/]", box=box.ROUNDED, border_style="cyan"))
 
@@ -6245,17 +6267,15 @@ def cmd_serve(port: int = 8080, directory: Optional[str] = None):
     pipeline_target = selected_target if (selected_target and selected_target != "all") else "vm_pilot_package.zip"
     generate_vm_pipeline_script(primary_ip, actual_port, pipeline_target)
 
-    oneliner_cmd = f"irm http://{primary_ip}:{actual_port}/vm_run_pipeline.ps1 | iex"
+    paste_guide = _format_vm_paste_instructions(primary_ip, actual_port)
     render_header()
     target_display = selected_target if (selected_target and selected_target != "all") else "TOÀN BỘ THƯ MỤC RESULTS/"
     panel_content = (
         f"[bold green]● SERVER ĐANG CHẠY[/] • Cổng [bold yellow]{actual_port}[/] • Chia sẻ: [bold green]{target_display}[/]\n\n"
         f"[bold cyan]🌐 Địa chỉ truy cập từ VM:[/]\n"
         f"{ip_list_text}\n\n"
-        f"[bold yellow]⚡ Dán lệnh này vào PowerShell (Admin) trong VMware:[/]\n"
-        f"  [bold green]{oneliner_cmd}[/]\n"
-        f"[dim]• Nếu VM đã mở sẵn vm_cli.ps1 bản mới: gõ [bold cyan]U[/] hoặc [bold cyan]reload[/] để đồng bộ code mới.[/]\n"
-        f"[dim]• Trong vm_cli.ps1: chọn [bold yellow][B][/] Chạy theo LÔ, [bold cyan][R][/] Resume nếu chạy dở, [bold green][5][/] Đẩy full về Host.[/]\n\n"
+        f"{paste_guide}\n"
+        f"[dim]• Nếu VM đã mở sẵn vm_cli.ps1: gõ [bold cyan]U[/] / [bold cyan]reload[/] để đồng bộ code mới, [bold yellow][B][/] Chạy Lô, [bold cyan][R][/] Resume, [bold red][D][/] Xóa Stage, [bold green][5][/] Đẩy full về Host.[/]\n\n"
         f"[bold white on #331111] Sau khi VM đẩy xong (hoặc đã nhận checkpoint), nhấn [Enter] để dừng Server & tổng hợp kết quả [/]"
     )
 
@@ -6277,13 +6297,21 @@ def cmd_serve(port: int = 8080, directory: Optional[str] = None):
 
     _pull_and_prepare_host_artifacts()
 
+    has_received_any = (
+        os.path.exists(os.path.join(DATA_DIR, "obfuscated_results.zip"))
+        or os.path.exists(os.path.join(DATA_DIR, "features.csv"))
+        or os.path.exists(os.path.join(VM_PULLED_DIR, "features.csv"))
+    )
     if selected_target == "vm_pilot_package.zip" and os.path.exists(zip_path):
-        if Confirm.ask("\nBạn đã tải xong sang máy ảo chưa? Có muốn [bold red]XÓA FILE ZIP NÀY[/] để giải phóng ổ cứng không?", default=False):
-            try:
-                os.remove(zip_path)
-                console.print("[bold green]✔ Đã xóa file zip vm_pilot_package.zip thành công![/]\n")
-            except Exception as e:
-                console.print(f"[bold red]✘ Lỗi khi xóa: {e}[/]\n")
+        if has_received_any:
+            if Confirm.ask("\nBạn đã tải xong sang máy ảo chưa? Có muốn [bold red]XÓA FILE ZIP NÀY[/] để giải phóng ổ cứng không?", default=False):
+                try:
+                    os.remove(zip_path)
+                    console.print("[bold green]✔ Đã xóa file zip vm_pilot_package.zip thành công![/]\n")
+                except Exception as e:
+                    console.print(f"[bold red]✘ Lỗi khi xóa: {e}[/]\n")
+        else:
+            console.print("[dim]ℹ Giữ nguyên `vm_pilot_package.zip` để lần sau gõ [bold cyan]r (resume)[/] hoặc [bold cyan]5 (serve)[/] mở lại Server cho VMware đẩy tiếp.[/]")
     time.sleep(1)
 
 
@@ -8313,10 +8341,18 @@ def _compute_next_step_hint(cfg: Optional[dict] = None) -> Tuple[str, str, str, 
         ta_t = int(ckpt.get("track_a_total") or 0)
         tb_d = int(ckpt.get("track_b_done") or 0)
         tb_t = int(ckpt.get("track_b_total") or 0)
+        if pipe_state.get("vm_still_running"):
+            return (
+                f"Tiếp nối: VMware đang chạy dở (Track A: {ta_d}/{ta_t} | Track B: {tb_d}/{tb_t})",
+                f"Host đã nhận checkpoint tạm ({n_feat_rows:,} AST vectors), nhưng VM chưa giải rối xong hết.\n"
+                "Gõ [bold yellow]5[/] ([bold]serve[/]) hoặc [bold green]r[/] ([bold]resume[/]) để mở lại Server; trong VM (`C:\\Light-Weight\\vm_scripts\\vm_cli.ps1`) bấm [bold cyan][R] Resume[/] để chạy nốt và đẩy về Host.",
+                "serve",
+                "yellow",
+            )
         return (
-            f"Tiếp nối: VMware đang chạy dở (Track A: {ta_d}/{ta_t} | Track B: {tb_d}/{tb_t})",
-            f"Host đã nhận checkpoint tạm ({n_feat_rows:,} AST vectors), nhưng VM chưa giải rối xong hết.\n"
-            "Gõ [bold yellow]5[/] ([bold]serve[/]) hoặc [bold green]r[/] ([bold]resume[/]) để mở Server cho VM chạy tiếp [bold cyan][R] Resume[/] và đẩy bản hoàn chỉnh về Host.",
+            "Tiếp nối: Host mới nhận checkpoint nhẹ — chờ đẩy gói đầy đủ về Host",
+            f"Host đã nhận `features.csv` ({n_feat_rows:,} AST vectors) từ checkpoint, nhưng chưa có file đầy đủ `obfuscated_results.zip` (cần cho Stage 4).\n"
+            "Gõ [bold yellow]5[/] ([bold]serve[/]) hoặc [bold green]r[/] ([bold]resume[/]) để mở Server; trong VM (`C:\\Light-Weight`) bấm [bold green][5][/] để đẩy `host_artifacts.zip` có sẵn lên Host (hoặc [bold cyan][R][/] nếu cần chạy tiếp).",
             "serve",
             "yellow",
         )

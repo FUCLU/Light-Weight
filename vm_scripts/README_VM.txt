@@ -13,6 +13,7 @@
    - [U] hoặc gõ `reload`: Kiểm tra & đồng bộ code mới từ Host, tự động Reload vm_cli.ps1
    - [V] Kiểm tra toàn vẹn dữ liệu hiện có trên VM
    - [S] Cấu hình số Workers (luồng), TimeoutSec, BatchSize, AutoPush
+   - [D] Xóa / Reset dữ liệu theo từng Stage (Raw / Clean / Splits / Stage 2 / Track B) và lọc sạch lại
    - [P] Đẩy nhanh checkpoint nhẹ (features.csv + transactions.json) về Host
    - [5] Đóng gói & Đẩy đầy đủ host_artifacts.zip về Host (POST /upload)
 

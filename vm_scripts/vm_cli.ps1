@@ -378,22 +378,259 @@ function Invoke-VmCleanAndSplit {
     }
 }
 
-function Clear-VmObfAndCheckpoints {
-    $targets = @(
+function Get-VmPathSizeBytes([string]$Path) {
+    if (-not (Test-Path $Path)) { return [long]0 }
+    try {
+        $item = Get-Item -Path $Path -Force -ErrorAction Stop
+        if (-not $item.PSIsContainer) { return [long]$item.Length }
+        $sum = [long]0
+        Get-ChildItem -Path $Path -Recurse -File -Force -ErrorAction SilentlyContinue | ForEach-Object { $sum += $_.Length }
+        return $sum
+    } catch {
+        return [long]0
+    }
+}
+
+function Format-VmSize([long]$Bytes) {
+    if ($Bytes -ge 1GB) { return ("{0:N2} GB" -f ($Bytes / 1GB)) }
+    if ($Bytes -ge 1MB) { return ("{0:N2} MB" -f ($Bytes / 1MB)) }
+    if ($Bytes -ge 1KB) { return ("{0:N1} KB" -f ($Bytes / 1KB)) }
+    return ("{0} B" -f $Bytes)
+}
+
+function Remove-VmTransactionsByTrack([string]$RemoveTrack) {
+    $txPath = Join-Path $RootDir "data\transactions.json"
+    if (-not (Test-Path $txPath)) { return 0 }
+    try {
+        $raw = [System.IO.File]::ReadAllText($txPath)
+        if ([string]::IsNullOrWhiteSpace($raw)) { return 0 }
+        $parsed = $raw | ConvertFrom-Json
+        $items = @($parsed)
+        if ($items.Count -eq 0) { return 0 }
+
+        $kept = New-Object 'System.Collections.Generic.List[object]'
+        foreach ($rec in $items) {
+            $isTrackB = ($rec.track -eq "fileless_telemetry")
+            if ($RemoveTrack -eq "track_a") {
+                if ($isTrackB) { $kept.Add($rec) }
+            } else {
+                if (-not $isTrackB) { $kept.Add($rec) }
+            }
+        }
+        $removed = $items.Count - $kept.Count
+        if ($removed -le 0) { return 0 }
+
+        if ($kept.Count -eq 0) {
+            Remove-Item -Path $txPath -Force -ErrorAction SilentlyContinue
+            Write-Host "  [+] Đã xóa data\transactions.json (không còn bản ghi sau khi lọc $RemoveTrack)." -ForegroundColor Green
+        } else {
+            $jsonOut = if ($kept.Count -eq 1) {
+                "[" + ($kept[0] | ConvertTo-Json -Compress -Depth 10) + "]"
+            } else {
+                ConvertTo-Json -InputObject $kept.ToArray() -Compress -Depth 10
+            }
+            [System.IO.File]::WriteAllText($txPath, $jsonOut, [System.Text.UTF8Encoding]::new($false))
+            Write-Host ("  [+] Đã lọc bỏ {0} bản ghi '{1}' khỏi data\transactions.json (còn {2} bản ghi)." -f $removed, $RemoveTrack, $kept.Count) -ForegroundColor Green
+        }
+        return $removed
+    } catch {
+        Write-Host "  [!] Không lọc được data\transactions.json ($_)" -ForegroundColor Yellow
+        return 0
+    }
+}
+
+function Get-VmStageCleanupTargets([string]$Scope) {
+    $rawPaths = @(
+        (Join-Path $RootDir "data\benign_raw"),
+        (Join-Path $RootDir "data\malicious_raw"),
+        (Join-Path $RootDir "data\benign_raw.zip")
+    )
+    $cleanPaths = @(
+        (Join-Path $RootDir "data\benign"),
+        (Join-Path $RootDir "data\malicious"),
+        (Join-Path $RootDir "data\benign_clean"),
+        (Join-Path $RootDir "data\manifest_clean.jsonl"),
+        (Join-Path $RootDir "data\DATA_CARD.md"),
+        (Join-Path $RootDir "data\parse_index.jsonl"),
+        (Join-Path $RootDir "data\benign_raw\parse_index.jsonl"),
+        (Join-Path $RootDir "data\malicious_raw\parse_index.jsonl")
+    )
+    $splitPaths = @(
+        (Join-Path $RootDir "data\splits"),
+        (Join-Path $RootDir "data\archives"),
+        (Join-Path $RootDir "data\manifest_train.jsonl"),
+        (Join-Path $RootDir "data\manifest_val.jsonl"),
+        (Join-Path $RootDir "data\manifest_test.jsonl"),
+        (Join-Path $RootDir "data\manifest_pilot.jsonl"),
+        (Join-Path $RootDir "data\SPLIT_SUMMARY.md"),
+        (Join-Path $RootDir "data\split_ratios.json"),
+        (Join-Path $RootDir "data\.host_sync_state.json")
+    )
+    $zipPaths = @(
+        (Join-Path $RootDir "host_checkpoint.zip"),
+        (Join-Path $RootDir "host_artifacts.zip"),
+        (Join-Path $RootDir "vm_pilot_package.zip"),
+        (Join-Path $RootDir "_host_stage")
+    )
+    $stage2APaths = @(
         (Join-Path $RootDir "data\obfuscated"),
         (Join-Path $RootDir "data\deob_timings.csv"),
         (Join-Path $RootDir "data\features.csv"),
-        (Join-Path $RootDir "data\features.csv.done"),
-        (Join-Path $RootDir "data\transactions.json"),
+        (Join-Path $RootDir "data\features.csv.done")
+    ) + $zipPaths
+    $trackBDeobPaths = @(
         (Join-Path $RootDir "data\telemetry_corpus.deob.ckpt.jsonl"),
         (Join-Path $RootDir "data\deob_telemetry_timings.csv")
     )
-    foreach ($t in $targets) {
-        if (Test-Path $t) {
-            Remove-Item -Path $t -Recurse -Force -ErrorAction SilentlyContinue
+    $stage2AllPaths = $stage2APaths + $trackBDeobPaths + @(
+        (Join-Path $RootDir "data\transactions.json")
+    )
+    $trackBPaths = @(
+        (Join-Path $RootDir "data\telemetry_corpus.jsonl"),
+        (Join-Path $RootDir "data\TELEMETRY_CARD.md"),
+        (Join-Path $RootDir "data\transactions_track_b.json")
+    ) + $trackBDeobPaths
+
+    switch ($Scope) {
+        "raw"     { return @{ label = "Stage 1.1 — Dữ liệu thô (benign_raw / malicious_raw)"; paths = $rawPaths; strip_tx = "" } }
+        "clean"   { return @{ label = "Stage 1.2 — Dữ liệu sạch Track A (benign / malicious / manifest_clean)"; paths = $cleanPaths; strip_tx = "" } }
+        "splits"  { return @{ label = "Stage 1.3 — Tập chia Splits & Archives"; paths = $splitPaths; strip_tx = "" } }
+        "stage2a" { return @{ label = "Stage 2 (Chỉ Track A) — Obfuscated S1-S4, Deob Track A, features.csv & ZIP (giữ Track B)"; paths = $stage2APaths; strip_tx = "track_a" } }
+        "stage2"  { return @{ label = "Stage 2 (Cả Track A & B) — Obfuscated, Deob Checkpoints A+B, features.csv, transactions.json & ZIP"; paths = $stage2AllPaths; strip_tx = "" } }
+        "track_b" { return @{ label = "Track B — Telemetry Corpus, Card & Checkpoints"; paths = $trackBPaths; strip_tx = "fileless_telemetry" } }
+        "zips"    { return @{ label = "Gói ZIP & Thư mục đệm truyền tải Host"; paths = $zipPaths; strip_tx = "" } }
+        "track_a" { return @{ label = "Toàn bộ Track A (Raw + Clean + Splits + Stage 2A — giữ Track B)"; paths = ($rawPaths + $cleanPaths + $splitPaths + $stage2APaths); strip_tx = "track_a" } }
+        "reclean" { return @{ label = "Clean + Splits + Stage 2A (giữ dữ liệu thô Raw & Track B để lọc sạch lại)"; paths = ($cleanPaths + $splitPaths + $stage2APaths); strip_tx = "track_a" } }
+        "all"     { return @{ label = "TOÀN BỘ Data trên VM (data\* + ZIPs — giữ scripts & tools)"; paths = ($rawPaths + $cleanPaths + $splitPaths + $stage2AllPaths + $trackBPaths + @((Join-Path $RootDir "data\.vm_pipeline_cfg.json"))); strip_tx = "" } }
+        default   { return $null }
+    }
+}
+
+function Invoke-VmStageCleanupInternal {
+    param(
+        [string]$Scope,
+        [switch]$SkipConfirm
+    )
+
+    $spec = Get-VmStageCleanupTargets $Scope
+    if ($null -eq $spec) {
+        Write-Host "[!] Phạm vi xóa không hợp lệ: $Scope" -ForegroundColor Red
+        return $false
+    }
+
+    $seen = New-Object 'System.Collections.Generic.HashSet[string]' ([System.StringComparer]::OrdinalIgnoreCase)
+    $existing = New-Object 'System.Collections.Generic.List[object]'
+    $totalBytes = [long]0
+
+    foreach ($p in $spec.paths) {
+        if ([string]::IsNullOrWhiteSpace($p)) { continue }
+        $full = [System.IO.Path]::GetFullPath($p)
+        if (-not $seen.Add($full)) { continue }
+        if (Test-Path $full) {
+            # Bỏ qua thư mục container rỗng nếu không có file nào bên trong
+            $sz = Get-VmPathSizeBytes $full
+            $isDir = (Get-Item $full -Force -ErrorAction SilentlyContinue).PSIsContainer
+            if ($isDir) {
+                $childCnt = (Get-ChildItem -Path $full -Recurse -File -Force -ErrorAction SilentlyContinue | Measure-Object).Count
+                if ($childCnt -eq 0 -and $sz -eq 0) { continue }
+            }
+            $totalBytes += $sz
+            $rel = $full.Replace($RootDir, "").TrimStart('\')
+            $existing.Add([PSCustomObject]@{ path = $full; rel = $rel; is_dir = $isDir; bytes = $sz })
         }
     }
+
+    $txPath = Join-Path $RootDir "data\transactions.json"
+    $hasStripTx = (-not [string]::IsNullOrWhiteSpace($spec.strip_tx)) -and (Test-Path $txPath)
+
+    if ($existing.Count -eq 0 -and -not $hasStripTx) {
+        Write-Host "`n[i] Không có dữ liệu nào tồn tại trong phạm vi [$($spec.label)]." -ForegroundColor DarkYellow
+        return $false
+    }
+
+    Write-Host "`n=== XEM TRƯỚC DỮ LIỆU SẼ XÓA ($($spec.label)) ===" -ForegroundColor Red
+    foreach ($it in ($existing | Select-Object -First 15)) {
+        $kind = if ($it.is_dir) { "DIR " } else { "FILE" }
+        Write-Host ("  • [{0}] {1} ({2})" -f $kind, $it.rel, (Format-VmSize $it.bytes)) -ForegroundColor White
+    }
+    if ($existing.Count -gt 15) {
+        Write-Host ("  ... và {0} mục khác" -f ($existing.Count - 15)) -ForegroundColor DarkGray
+    }
+    if ($hasStripTx) {
+        Write-Host ("  • [JSON] Lọc bỏ bản ghi '{0}' khỏi data\transactions.json" -f $spec.strip_tx) -ForegroundColor Cyan
+    }
+    Write-Host ("  Tổng dung lượng giải phóng: {0}" -f (Format-VmSize $totalBytes)) -ForegroundColor Yellow
+
+    if (-not $SkipConfirm) {
+        $ans = (Read-Host "`nXác nhận XÓA dữ liệu thuộc phạm vi trên? [y/N]").Trim().ToLower()
+        if ($ans -ne "y" -and $ans -ne "yes") {
+            Write-Host "[i] Đã hủy thao tác xóa." -ForegroundColor DarkGray
+            return $false
+        }
+    }
+
+    foreach ($it in $existing) {
+        Remove-Item -Path $it.path -Recurse -Force -ErrorAction SilentlyContinue
+    }
+    if ($hasStripTx) {
+        Remove-VmTransactionsByTrack $spec.strip_tx | Out-Null
+    }
+    Initialize-VmDataLayout
+    Write-Host ("[+] Đã dọn xong [{0}] (giải phóng {1})." -f $spec.label, (Format-VmSize $totalBytes)) -ForegroundColor Green
+    return $true
+}
+
+function Clear-VmObfAndCheckpoints {
+    Invoke-VmStageCleanupInternal -Scope "stage2" -SkipConfirm | Out-Null
     Write-Host "[+] Đã dọn sạch dữ liệu obfuscated & checkpoint cũ để chạy mới từ đầu." -ForegroundColor Yellow
+}
+
+function Invoke-VmStageCleanup {
+    Initialize-VmDataLayout
+    Show-VmDataSummary
+    Write-Host "`n=== XÓA / RESET DỮ LIỆU THEO STAGE TRÊN VMWARE ===" -ForegroundColor Red
+    Write-Host ("  [1] Stage 1.1 — Dữ liệu thô (benign_raw / malicious_raw)        [{0}]" -f (Format-VmSize ((Get-VmPathSizeBytes "$RootDir\data\benign_raw") + (Get-VmPathSizeBytes "$RootDir\data\malicious_raw")))) -ForegroundColor White
+    Write-Host ("  [2] Stage 1.2 — Dữ liệu sạch Track A (benign / malicious / card)  [{0}]" -f (Format-VmSize ((Get-VmPathSizeBytes "$RootDir\data\benign") + (Get-VmPathSizeBytes "$RootDir\data\malicious")))) -ForegroundColor Green
+    Write-Host ("  [3] Stage 1.3 — Tập chia Splits & Archives                        [{0}]" -f (Format-VmSize ((Get-VmPathSizeBytes "$RootDir\data\splits") + (Get-VmPathSizeBytes "$RootDir\data\archives")))) -ForegroundColor Yellow
+    Write-Host ("  [4] Stage 2 (Chỉ Track A) — Xóa S1-S4, giải rối A, features.csv & ZIP (giữ Track B) [{0}]" -f (Format-VmSize ((Get-VmPathSizeBytes "$RootDir\data\obfuscated") + (Get-VmPathSizeBytes "$RootDir\data\features.csv")))) -ForegroundColor Magenta
+    Write-Host "  [5] Stage 2 (Cả Track A & B) — Xóa toàn bộ làm rối/giải rối A & B (giữ Stage 1 & corpus gốc)" -ForegroundColor Magenta
+    Write-Host ("  [6] Track B   — Telemetry Corpus, Card & Checkpoints              [{0}]" -f (Format-VmSize (Get-VmPathSizeBytes "$RootDir\data\telemetry_corpus.jsonl"))) -ForegroundColor Cyan
+    Write-Host ("  [7] Gói ZIP   — host_checkpoint.zip, host_artifacts.zip, pilot    [{0}]" -f (Format-VmSize ((Get-VmPathSizeBytes "$RootDir\host_artifacts.zip") + (Get-VmPathSizeBytes "$RootDir\host_checkpoint.zip") + (Get-VmPathSizeBytes "$RootDir\vm_pilot_package.zip")))) -ForegroundColor White
+    Write-Host "  [8] Track A   — Toàn bộ Track A (Raw + Clean + Splits + Stage 2A)" -ForegroundColor Yellow
+    Write-Host "  [9] Lọc lại dữ liệu sạch từ Raw (xóa Clean + Splits + Stage 2A, giữ Raw & Track B)" -ForegroundColor Green
+    Write-Host "  [A] Toàn bộ   — Xóa SẠCH 100% data\* & ZIPs trên VM (giữ scripts/tools)" -ForegroundColor Red
+    Write-Host "  [0] Quay lại" -ForegroundColor DarkGray
+
+    $pick = (Read-Host "`nChọn stage muốn xóa [1-9 / A / 0]").Trim().ToUpper()
+    $scopeMap = @{
+        "1" = "raw"
+        "2" = "clean"
+        "3" = "splits"
+        "4" = "stage2a"
+        "5" = "stage2"
+        "6" = "track_b"
+        "7" = "zips"
+        "8" = "track_a"
+        "9" = "reclean"
+        "A" = "all"
+    }
+    if (-not $scopeMap.ContainsKey($pick)) {
+        Write-Host "[i] Đã hủy." -ForegroundColor DarkGray
+        return
+    }
+    $scope = $scopeMap[$pick]
+    $didDelete = Invoke-VmStageCleanupInternal -Scope $scope
+    if (-not $didDelete) { return }
+
+    if ($scope -in @("clean", "reclean")) {
+        $rawCnt = (Get-Ps1Count "data\benign_raw") + (Get-Ps1Count "data\malicious_raw")
+        if ($rawCnt -gt 0) {
+            $runNow = (Read-Host "`nĐang có $rawCnt script thô trong data\*_raw. Chạy lọc sạch AST & chia tập (Clean + Split) ngay bây giờ không? [Y/n]").Trim().ToLower()
+            if ($runNow -eq "" -or $runNow -eq "y" -or $runNow -eq "yes") {
+                Invoke-VmCleanAndSplit
+            }
+        }
+    }
 }
 
 function Select-SplitChoice([string]$DefaultSplit = "all") {
@@ -521,42 +758,91 @@ function Invoke-VmExtractFeatures {
     powershell -ExecutionPolicy Bypass -File scripts\extract_transactions.ps1 -DataDir (Join-Path $RootDir "data") -OutJson $outTx
 }
 
+function Test-VmHostZipUpToDate([string]$ZipPath) {
+    if (-not (Test-Path $ZipPath)) { return $false }
+    try {
+        $zipItem = Get-Item -Path $ZipPath -ErrorAction Stop
+        if ($zipItem.Length -le 0) { return $false }
+        $zipUtc = $zipItem.LastWriteTimeUtc
+
+        $dataDir = Join-Path $RootDir "data"
+        $cleanItems = Get-ChildItem -Path $dataDir -Recurse -Include "features.csv","DATA_CARD.md","TELEMETRY_CARD.md","SPLIT_SUMMARY.md","split_ratios.json","manifest_*.jsonl","transactions.json","deob_timings.csv","deob_telemetry_timings.csv" -File -ErrorAction SilentlyContinue
+        foreach ($ci in $cleanItems) {
+            if ($ci.LastWriteTimeUtc -gt $zipUtc) { return $false }
+        }
+        $obfDir = Join-Path $dataDir "obfuscated"
+        if (Test-Path $obfDir) {
+            $newerObf = Get-ChildItem -Path $obfDir -Recurse -Filter "*.ps1" -File -ErrorAction SilentlyContinue | Where-Object { $_.LastWriteTimeUtc -gt $zipUtc } | Select-Object -First 1
+            if ($newerObf) { return $false }
+        }
+        $resDir = Join-Path $RootDir "results"
+        if (Test-Path $resDir) {
+            $resItems = Get-ChildItem -Path $resDir -Include "table*.csv","table*.json","lr_weights.json" -File -ErrorAction SilentlyContinue
+            foreach ($ri in $resItems) {
+                if ($ri.LastWriteTimeUtc -gt $zipUtc) { return $false }
+            }
+        }
+        return $true
+    } catch {
+        return $false
+    }
+}
+
 function Push-ArtifactsToHost {
-    param([switch]$CheckpointOnly, [string]$ProgressNote = "")
+    param([switch]$CheckpointOnly, [string]$ProgressNote = "", [switch]$ForceRepack)
 
-    $stageDir = Join-Path $RootDir "_host_stage"
-    if (Test-Path $stageDir) { Remove-Item -Path $stageDir -Recurse -Force -ErrorAction SilentlyContinue }
-    New-Item -ItemType Directory -Path (Join-Path $stageDir "data") -Force | Out-Null
-    New-Item -ItemType Directory -Path (Join-Path $stageDir "results") -Force | Out-Null
+    $outZip = Join-Path $RootDir $(if ($CheckpointOnly) { "host_checkpoint.zip" } else { "host_artifacts.zip" })
+    $reuseZip = (-not $CheckpointOnly) -and (-not $ForceRepack) -and (Test-VmHostZipUpToDate $outZip)
 
-    $cleanItems = Get-ChildItem -Path (Join-Path $RootDir "data") -Recurse -Include "features.csv","DATA_CARD.md","TELEMETRY_CARD.md","SPLIT_SUMMARY.md","split_ratios.json","manifest_*.jsonl","transactions.json","deob_timings.csv","deob_telemetry_timings.csv" -File -ErrorAction SilentlyContinue | Sort-Object LastWriteTime
-    foreach ($ci in $cleanItems) {
-        Copy-Item -Path $ci.FullName -Destination (Join-Path $stageDir ("data\" + $ci.Name)) -Force
-    }
+    if ($reuseZip) {
+        $zipMb = [Math]::Round((Get-Item $outZip).Length / 1MB, 2)
+        Write-Host "`n[i] Dùng lại gói host_artifacts.zip có sẵn ($zipMb MB — chưa có thay đổi mới) để đẩy thẳng về Host (${HostIp}:${HostPort})..." -ForegroundColor Cyan
+    } else {
+        $stageDir = Join-Path $RootDir "_host_stage"
+        if (Test-Path $stageDir) { Remove-Item -Path $stageDir -Recurse -Force -ErrorAction SilentlyContinue }
+        New-Item -ItemType Directory -Path (Join-Path $stageDir "data") -Force | Out-Null
+        New-Item -ItemType Directory -Path (Join-Path $stageDir "results") -Force | Out-Null
 
-    $ta = Get-TrackADeobStats
-    $tb = Get-TrackBDeobStats
-    $ckptStatus = [ordered]@{
-        timestamp       = (Get-Date).ToString("yyyy-MM-dd HH:mm:ss")
-        checkpoint_only = [bool]$CheckpointOnly
-        note            = $ProgressNote
-        track_a_total   = $ta.total
-        track_a_done    = $ta.done
-        track_a_timeout = $ta.timeouts
-        track_b_total   = $tb.total
-        track_b_done    = $tb.done
-    }
-    [System.IO.File]::WriteAllText((Join-Path $stageDir "data\checkpoint_status.json"), ($ckptStatus | ConvertTo-Json -Depth 3), [System.Text.UTF8Encoding]::new($false))
+        $cleanItems = Get-ChildItem -Path (Join-Path $RootDir "data") -Recurse -Include "features.csv","DATA_CARD.md","TELEMETRY_CARD.md","SPLIT_SUMMARY.md","split_ratios.json","manifest_*.jsonl","transactions.json","deob_timings.csv","deob_telemetry_timings.csv" -File -ErrorAction SilentlyContinue | Sort-Object LastWriteTime
+        foreach ($ci in $cleanItems) {
+            Copy-Item -Path $ci.FullName -Destination (Join-Path $stageDir ("data\" + $ci.Name)) -Force
+        }
 
-    if ($CheckpointOnly) {
-        $outZip = Join-Path $RootDir "host_checkpoint.zip"
+        $ta = Get-TrackADeobStats
+        $tb = Get-TrackBDeobStats
+        $ckptStatus = [ordered]@{
+            timestamp       = (Get-Date).ToString("yyyy-MM-dd HH:mm:ss")
+            checkpoint_only = [bool]$CheckpointOnly
+            note            = $ProgressNote
+            track_a_total   = $ta.total
+            track_a_done    = $ta.done
+            track_a_timeout = $ta.timeouts
+            track_b_total   = $tb.total
+            track_b_done    = $tb.done
+        }
+        [System.IO.File]::WriteAllText((Join-Path $stageDir "data\checkpoint_status.json"), ($ckptStatus | ConvertTo-Json -Depth 3), [System.Text.UTF8Encoding]::new($false))
+
+        if (-not $CheckpointOnly) {
+            Write-Host "`n>>> Đang đóng gói các file sạch + cặp AST (chỉ nén ZIP, không bung mã độc ra đĩa Host) & đẩy về Server Host (${HostIp}:${HostPort})..." -ForegroundColor Yellow
+            $obfDir = Join-Path $RootDir "data\obfuscated"
+            if ((Test-Path $obfDir) -and ((Get-ChildItem -Path $obfDir -Recurse -Filter "*.ps1" -File -ErrorAction SilentlyContinue).Count -gt 0)) {
+                Copy-Item -Path $obfDir -Destination (Join-Path $stageDir "data\obfuscated") -Recurse -Force
+            }
+            $resItems = Get-ChildItem -Path (Join-Path $RootDir "results") -Include "table*.csv","table*.json","lr_weights.json" -File -ErrorAction SilentlyContinue
+            foreach ($ri in $resItems) {
+                Copy-Item -Path $ri.FullName -Destination (Join-Path $stageDir ("results\" + $ri.Name)) -Force
+            }
+        }
+
         if (Test-Path $outZip) { Remove-Item $outZip -Force -ErrorAction SilentlyContinue }
         Compress-Archive -Path "$stageDir\*" -DestinationPath $outZip -Force
         Remove-Item -Path $stageDir -Recurse -Force -ErrorAction SilentlyContinue
+    }
 
+    if ($CheckpointOnly) {
         $uploadUrl = "http://${HostIp}:${HostPort}/upload_checkpoint"
         try {
-            Invoke-RestMethod -Uri $uploadUrl -Method Post -InFile $outZip -ContentType "application/zip" -TimeoutSec 15 | Out-Null
+            Invoke-RestMethod -Uri $uploadUrl -Method Post -InFile $outZip -ContentType "application/zip" -TimeoutSec 60 | Out-Null
             Write-Host "[+] Đã đồng bộ checkpoint nhẹ (features + transactions) về Host (${HostIp}:${HostPort})." -ForegroundColor DarkGreen
             return $true
         } catch {
@@ -565,24 +851,9 @@ function Push-ArtifactsToHost {
         }
     }
 
-    Write-Host "`n>>> Đang đóng gói các file sạch + cặp AST (chỉ nén ZIP, không bung mã độc ra đĩa Host) & đẩy về Server Host (${HostIp}:${HostPort})..." -ForegroundColor Yellow
-    $obfDir = Join-Path $RootDir "data\obfuscated"
-    if ((Test-Path $obfDir) -and ((Get-ChildItem -Path $obfDir -Recurse -Filter "*.ps1" -File -ErrorAction SilentlyContinue).Count -gt 0)) {
-        Copy-Item -Path $obfDir -Destination (Join-Path $stageDir "data\obfuscated") -Recurse -Force
-    }
-    $resItems = Get-ChildItem -Path (Join-Path $RootDir "results") -Include "table*.csv","table*.json","lr_weights.json" -File -ErrorAction SilentlyContinue
-    foreach ($ri in $resItems) {
-        Copy-Item -Path $ri.FullName -Destination (Join-Path $stageDir ("results\" + $ri.Name)) -Force
-    }
-
-    $outZip = Join-Path $RootDir "host_artifacts.zip"
-    if (Test-Path $outZip) { Remove-Item $outZip -Force -ErrorAction SilentlyContinue }
-    Compress-Archive -Path "$stageDir\*" -DestinationPath $outZip -Force
-    Remove-Item -Path $stageDir -Recurse -Force -ErrorAction SilentlyContinue
-
     $uploadUrl = "http://${HostIp}:${HostPort}/upload"
     try {
-        Invoke-RestMethod -Uri $uploadUrl -Method Post -InFile $outZip -ContentType "application/zip" | Out-Null
+        Invoke-RestMethod -Uri $uploadUrl -Method Post -InFile $outZip -ContentType "application/zip" -TimeoutSec 600 | Out-Null
         Write-Host "[+] ĐÃ ĐẨY THÀNH CÔNG host_artifacts.zip VỀ HOST! Hãy nhấn Enter trên máy Host." -ForegroundColor Green
         return $true
     } catch {
@@ -859,9 +1130,23 @@ function Invoke-VmBatchPipeline {
     if (-not $ResumeOnly) {
         $ok = Invoke-VmObfuscateOnly -SplitChoice $SplitChoice -Fresh:$Fresh
         if (-not $ok) { return }
-    } elseif (-not (Test-Path (Join-Path $RootDir "data\obfuscated"))) {
-        $ok = Invoke-VmObfuscateOnly -SplitChoice $(if ($SplitChoice) { $SplitChoice } else { $cfg.last_split })
-        if (-not $ok) { return }
+    } else {
+        $resumeSplit = if (-not [string]::IsNullOrWhiteSpace($SplitChoice)) { $SplitChoice } else { $cfg.last_split }
+        $hasSplitInputs = $false
+        $splitsToCheck = if ($resumeSplit -eq "all") { @("train", "val", "test") } else { @($resumeSplit) }
+        foreach ($sp in $splitsToCheck) {
+            if ((Get-Ps1Count "data\splits\$sp") -gt 0) { $hasSplitInputs = $true; break }
+        }
+        if (-not $hasSplitInputs -and $resumeSplit -eq "pilot" -and (Get-Ps1Count "data\pilot") -gt 0) {
+            $hasSplitInputs = $true
+        }
+        if ($hasSplitInputs) {
+            $ok = Invoke-VmObfuscateOnly -SplitChoice $resumeSplit
+            if (-not $ok) { return }
+        } elseif ((Get-Ps1Count "data\obfuscated") -le 0) {
+            Write-Host "[!] Không tìm thấy dữ liệu splits/$resumeSplit hoặc data\obfuscated để Resume." -ForegroundColor Red
+            return
+        }
     }
 
     # Trích xuất ngay features.csv (Stage 3 chỉ cần original + S1..S4, có Resume nên không mất nếu sụp giữa chừng)
@@ -978,6 +1263,7 @@ while ($true) {
     Write-Host "  [V] Kiểm tra toàn vẹn & Dọn file 0-byte/cụt (giữ nguyên dữ liệu sạch)" -ForegroundColor White
     Write-Host "  [P] Đẩy nhanh Checkpoint nhẹ (chỉ features.csv + transactions.json) về Host" -ForegroundColor Green
     Write-Host "  [S] Cấu hình Workers (luồng), Timeout, BatchSize & Auto-Push" -ForegroundColor Magenta
+    Write-Host "  [D] Xóa / Reset dữ liệu theo Stage (Raw / Clean / Splits / Stage 2 / Track B)" -ForegroundColor Red
     Write-Host "  [F] Dọn sạch & Chạy lại từ đầu (Fresh Rebuild obfuscated + checkpoints)" -ForegroundColor Red
     Write-Host "  [6] Xem trạng thái & tiến độ chi tiết trên VM (C:\Light-Weight\data)" -ForegroundColor Cyan
     Write-Host "  [C] Kiểm tra môi trường, Defender & tự động cài gói Python còn thiếu" -ForegroundColor Magenta
@@ -1001,6 +1287,7 @@ while ($true) {
         "V" { Initialize-VmDataLayout; Repair-AndAuditVmData; Show-VmDataSummary; Read-Host "`nNhấn Enter để tiếp tục" | Out-Null }
         "P" { Invoke-VmExtractFeatures; Push-ArtifactsToHost -CheckpointOnly -ProgressNote "Manual checkpoint"; Read-Host "`nNhấn Enter để tiếp tục" | Out-Null }
         "S" { Edit-VmPipelineSettings; Read-Host "`nNhấn Enter để tiếp tục" | Out-Null }
+        "D" { Invoke-VmStageCleanup; Show-VmDataSummary; Read-Host "`nNhấn Enter để tiếp tục" | Out-Null }
         "F" {
             $confirm = (Read-Host "Xác nhận XÓA toàn bộ data\obfuscated, features.csv và checkpoints cũ để chạy lại từ đầu? [y/N]").Trim().ToLower()
             if ($confirm -eq "y" -or $confirm -eq "yes") {
