@@ -78,15 +78,23 @@ function Get-TrackADeobStats {
     $remaining = 0
 
     $toSet = New-Object 'System.Collections.Generic.HashSet[string]'
+    $attemptCounts = @{}
     if (Test-Path $timingPath) {
         try {
             foreach ($r in (Import-Csv -Path $timingPath -ErrorAction SilentlyContinue)) {
+                $k = "$($r.sample)|$($r.scheme)"
                 if ($r.timed_out -eq "1") {
-                    [void]$toSet.Add("$($r.sample)|$($r.scheme)")
+                    [void]$toSet.Add($k)
+                }
+                if (-not [string]::IsNullOrWhiteSpace($r.sample) -and -not [string]::IsNullOrWhiteSpace($r.scheme)) {
+                    $attemptCounts[$k] = ([int]$attemptCounts[$k]) + 1
                 }
             }
         } catch {}
     }
+
+    $dangerRegex = '\b(Stop-Computer|Restart-Computer|Checkpoint-Computer|shutdown(?:\.exe)?|Win32Shutdown|ExitWindowsEx|SetSuspendState|LockWorkStation|Invoke-BSOD|NtRaiseHardError|ZwRaiseHardError|RtlAdjustPrivilege|RtlSetProcessIsCritical|ZwSetInformationProcess|Format-Volume|Clear-Disk)\b'
+    $dangerCache = @{}
 
     if (Test-Path $obfDir) {
         $sFiles = Get-ChildItem -Path $obfDir -Recurse -Filter "S*.ps1" -File -ErrorAction SilentlyContinue | Where-Object { $_.Name -notlike "*_deob.ps1" }
@@ -95,7 +103,27 @@ function Get-TrackADeobStats {
             $outP = Join-Path $f.DirectoryName ($f.BaseName + "_deob.ps1")
             if ((Test-Path $outP) -and ((Get-Item $outP).Length -gt 0)) {
                 $doneDeob++
-            } elseif (-not $toSet.Contains("$($f.Directory.Name)|$($f.BaseName)")) {
+                continue
+            }
+            $key = "$($f.Directory.Name)|$($f.BaseName)"
+            if ($toSet.Contains($key) -or ([int]$attemptCounts[$key] -ge 2)) {
+                continue
+            }
+            $dirPath = $f.DirectoryName
+            if (-not $dangerCache.ContainsKey($dirPath)) {
+                $isD = $f.Directory.Name -match $dangerRegex
+                if (-not $isD) {
+                    $origP = Join-Path $dirPath "original.ps1"
+                    if (Test-Path $origP) {
+                        try {
+                            $origTxt = [System.IO.File]::ReadAllText($origP)
+                            if ($origTxt -match $dangerRegex) { $isD = $true }
+                        } catch {}
+                    }
+                }
+                $dangerCache[$dirPath] = $isD
+            }
+            if (-not $dangerCache[$dirPath]) {
                 $remaining++
             }
         }
@@ -736,6 +764,191 @@ function Invoke-VmRootJunkCleanup {
     return $true
 }
 
+function Remove-DirContentsSafe([string]$DirPath) {
+    if (-not (Test-Path $DirPath)) { return [long]0 }
+    $freed = [long]0
+    $children = Get-ChildItem -Path $DirPath -Force -ErrorAction SilentlyContinue
+    foreach ($ch in $children) {
+        $sz = Get-VmPathSizeBytes $ch.FullName
+        try {
+            Remove-Item -Path $ch.FullName -Recurse -Force -ErrorAction Stop
+            $freed += $sz
+        } catch {
+            # Bỏ qua file đang bị tiến trình hệ thống giữ khóa
+        }
+    }
+    return $freed
+}
+
+function Invoke-VmSafeDiskCleanup {
+    Initialize-VmDataLayout
+
+    $cDriveBefore = [System.IO.DriveInfo]::new("C")
+    $freeBeforeStr = Format-VmSize ([long]$cDriveBefore.AvailableFreeSpace)
+
+    $tempUser = $env:TEMP
+    $tempWin = Join-Path $env:WINDIR "Temp"
+    $wuDownload = Join-Path $env:WINDIR "SoftwareDistribution\Download"
+    $werArchive = Join-Path $env:ProgramData "Microsoft\Windows\WER\ReportArchive"
+    $werQueue = Join-Path $env:ProgramData "Microsoft\Windows\WER\ReportQueue"
+    $pipCache = if ($env:LOCALAPPDATA) { Join-Path $env:LOCALAPPDATA "pip\Cache" } else { "" }
+    $hiberPath = "C:\hiberfil.sys"
+
+    $tempBytes = (Get-VmPathSizeBytes $tempUser) + (Get-VmPathSizeBytes $tempWin)
+    $wuBytes = Get-VmPathSizeBytes $wuDownload
+    $werBytes = (Get-VmPathSizeBytes $werArchive) + (Get-VmPathSizeBytes $werQueue)
+    $pipBytes = if ($pipCache) { Get-VmPathSizeBytes $pipCache } else { [long]0 }
+    $hiberBytes = if (Test-Path $hiberPath) { Get-VmPathSizeBytes $hiberPath } else { [long]0 }
+    $vmZipBytes = (Get-VmPathSizeBytes (Join-Path $RootDir "vm_pilot_package.zip")) + (Get-VmPathSizeBytes (Join-Path $RootDir "host_checkpoint.zip")) + (Get-VmPathSizeBytes (Join-Path $RootDir "_host_stage")) + (Get-VmPathSizeBytes (Join-Path $RootDir "data\_deob_sandbox"))
+
+    $hasSplitsReady = ((Get-Ps1Count "data\splits\train") -gt 0) -and ((Get-Ps1Count "data\splits\test") -gt 0)
+    $hasTelReady = Test-Path (Join-Path $RootDir "data\telemetry_corpus.jsonl")
+    $rawStageBytes = (Get-VmPathSizeBytes (Join-Path $RootDir "data\benign_raw")) + (Get-VmPathSizeBytes (Join-Path $RootDir "data\malicious_raw")) + (Get-VmPathSizeBytes (Join-Path $RootDir "data\benign_raw.zip"))
+    $cleanStageBytes = (Get-VmPathSizeBytes (Join-Path $RootDir "data\benign")) + (Get-VmPathSizeBytes (Join-Path $RootDir "data\malicious")) + (Get-VmPathSizeBytes (Join-Path $RootDir "data\benign_clean"))
+
+    Write-Host "`n=== DỌN RÁC & CACHE AN TOÀN TRONG WINDOWS 10 VM (KHÔNG ẢNH HƯỞNG KẾT QUẢ) ===" -ForegroundColor Cyan
+    Write-Host ("  • Ổ C:\ trong VM hiện trống      : {0}" -f $freeBeforeStr) -ForegroundColor White
+    Write-Host ("  • Temp (%TEMP% + Windows\Temp)  : {0}" -f (Format-VmSize $tempBytes)) -ForegroundColor DarkGray
+    Write-Host ("  • Windows Update Cache          : {0}" -f (Format-VmSize $wuBytes)) -ForegroundColor DarkGray
+    Write-Host ("  • Error Reports + pip cache     : {0}" -f (Format-VmSize ($werBytes + $pipBytes))) -ForegroundColor DarkGray
+    Write-Host ("  • Gói đệm VM (pilot/ckpt/tmp)   : {0}" -f (Format-VmSize $vmZipBytes)) -ForegroundColor DarkGray
+    if ($hiberBytes -gt 0) {
+        Write-Host ("  • C:\hiberfil.sys (Hibernate)   : {0}" -f (Format-VmSize $hiberBytes)) -ForegroundColor Yellow
+    }
+    Write-Host "`nChọn chế độ dọn:" -ForegroundColor Yellow
+    Write-Host "  [1] Dọn an toàn 100% (Recycle Bin, Temp, Windows Update cache, pip cache, __pycache__, gói đệm & rác gốc)" -ForegroundColor Green
+    if ($hasSplitsReady -and $hasTelReady -and (($rawStageBytes + $cleanStageBytes) -gt 0)) {
+        Write-Host ("  [2] Dọn [1] + xóa Stage 1 Raw/Clean đã dùng xong ({0}) — GIỮ NGUYÊN splits/obfuscated/features/transactions" -f (Format-VmSize ($rawStageBytes + $cleanStageBytes))) -ForegroundColor Cyan
+    } elseif ($rawStageBytes -gt 0 -and ((Get-Ps1Count "data\benign") + (Get-Ps1Count "data\malicious")) -gt 0) {
+        Write-Host ("  [2] Dọn [1] + xóa Raw thô Stage 1.1 ({0}) — GIỮ NGUYÊN Clean/splits/obfuscated/features" -f (Format-VmSize $rawStageBytes)) -ForegroundColor Cyan
+    }
+    if ($hiberBytes -gt 0) {
+        Write-Host ("  [3] Dọn [1] + tắt Hibernate để giải phóng C:\hiberfil.sys ({0})" -f (Format-VmSize $hiberBytes)) -ForegroundColor Yellow
+    }
+    $vmToolsExe = "C:\Program Files\VMware\VMware Tools\VMwareToolboxCmd.exe"
+    if (Test-Path $vmToolsExe) {
+        Write-Host "  [4] Dọn [1] + chạy VMware Tools Shrink đĩa C:\ (chỉ chạy được nếu VM đã xóa snapshot)" -ForegroundColor Magenta
+    }
+    Write-Host "  [0] Quay lại" -ForegroundColor DarkGray
+
+    $pick = (Read-Host "`nChọn [1-4 / 0]").Trim()
+    if ($pick -notin @("1", "2", "3", "4")) {
+        Write-Host "[i] Đã hủy." -ForegroundColor DarkGray
+        return
+    }
+
+    $freedTotal = [long]0
+    Write-Host "`n[*] Đang dọn Recycle Bin & bộ nhớ đệm Windows..." -ForegroundColor Cyan
+    try { Clear-RecycleBin -Force -ErrorAction SilentlyContinue | Out-Null } catch {}
+
+    foreach ($dirToClean in @($tempUser, $tempWin, $werArchive, $werQueue, $pipCache)) {
+        if (-not [string]::IsNullOrWhiteSpace($dirToClean)) {
+            $freedTotal += Remove-DirContentsSafe $dirToClean
+        }
+    }
+
+    if (Test-Path $wuDownload) {
+        $wuWasRunning = $false
+        try {
+            $svc = Get-Service -Name wuauserv -ErrorAction SilentlyContinue
+            if ($svc -and $svc.Status -eq "Running") {
+                $wuWasRunning = $true
+                Stop-Service -Name wuauserv -Force -ErrorAction SilentlyContinue
+            }
+        } catch {}
+        $freedTotal += Remove-DirContentsSafe $wuDownload
+        if ($wuWasRunning) {
+            try { Start-Service -Name wuauserv -ErrorAction SilentlyContinue } catch {}
+        }
+    }
+
+    # Dọn __pycache__ & các file đệm của CLI (không đụng data nghiên cứu)
+    $pycacheDirs = Get-ChildItem -Path $RootDir -Recurse -Directory -Filter "__pycache__" -ErrorAction SilentlyContinue
+    foreach ($pc in $pycacheDirs) {
+        $sz = Get-VmPathSizeBytes $pc.FullName
+        try {
+            Remove-Item -Path $pc.FullName -Recurse -Force -ErrorAction Stop
+            $freedTotal += $sz
+        } catch {}
+    }
+
+    $safeTempTargets = @(
+        (Join-Path $RootDir "host_checkpoint.zip"),
+        (Join-Path $RootDir "_host_stage"),
+        (Join-Path $RootDir "data\_deob_sandbox")
+    )
+    if ((Test-Path (Join-Path $RootDir "vm_scripts\vm_cli.ps1")) -and (Test-Path (Resolve-DeobExe))) {
+        $safeTempTargets += (Join-Path $RootDir "vm_pilot_package.zip")
+    }
+    foreach ($st in $safeTempTargets) {
+        if (Test-Path $st) {
+            $sz = Get-VmPathSizeBytes $st
+            try {
+                Remove-Item -Path $st -Recurse -Force -ErrorAction Stop
+                $freedTotal += $sz
+            } catch {}
+        }
+    }
+
+    if (-not (Test-Path (Join-Path $RootDir ".git"))) {
+        $junkCheck = @(Get-VmRootJunkItems)
+        if ($junkCheck.Count -gt 0) {
+            Invoke-VmRootJunkCleanup -SkipConfirm | Out-Null
+        }
+    }
+
+    if ($pick -eq "2") {
+        if ($hasSplitsReady -and $hasTelReady) {
+            foreach ($p in @(
+                (Join-Path $RootDir "data\benign_raw"),
+                (Join-Path $RootDir "data\malicious_raw"),
+                (Join-Path $RootDir "data\benign_raw.zip"),
+                (Join-Path $RootDir "data\benign"),
+                (Join-Path $RootDir "data\malicious"),
+                (Join-Path $RootDir "data\benign_clean")
+            )) {
+                if (Test-Path $p) {
+                    $sz = Get-VmPathSizeBytes $p
+                    Remove-Item -Path $p -Recurse -Force -ErrorAction SilentlyContinue
+                    $freedTotal += $sz
+                }
+            }
+            Write-Host "[+] Đã dọn dữ liệu trung gian Stage 1 (giữ nguyên splits, obfuscated, features.csv, transactions.json)." -ForegroundColor Green
+        } elseif ($rawStageBytes -gt 0 -and ((Get-Ps1Count "data\benign") + (Get-Ps1Count "data\malicious")) -gt 0) {
+            foreach ($p in @(
+                (Join-Path $RootDir "data\benign_raw"),
+                (Join-Path $RootDir "data\malicious_raw"),
+                (Join-Path $RootDir "data\benign_raw.zip")
+            )) {
+                if (Test-Path $p) {
+                    $sz = Get-VmPathSizeBytes $p
+                    Remove-Item -Path $p -Recurse -Force -ErrorAction SilentlyContinue
+                    $freedTotal += $sz
+                }
+            }
+            Write-Host "[+] Đã dọn Raw Stage 1.1 (giữ nguyên Clean, splits, obfuscated, features.csv)." -ForegroundColor Green
+        }
+    }
+
+    if ($pick -eq "3" -and $hiberBytes -gt 0) {
+        Write-Host "[*] Đang tắt Hibernate để xóa C:\hiberfil.sys..." -ForegroundColor Yellow
+        & powercfg.exe /hibernate off 2>$null
+        if (-not (Test-Path $hiberPath)) {
+            $freedTotal += $hiberBytes
+            Write-Host "[+] Đã tắt Hibernate & giải phóng C:\hiberfil.sys!" -ForegroundColor Green
+        }
+    }
+
+    if ($pick -eq "4" -and (Test-Path $vmToolsExe)) {
+        Write-Host "[*] Đang chạy VMware Tools Shrink cho ổ C:\ (nếu có snapshot VMware sẽ tự bỏ qua an toàn)..." -ForegroundColor Magenta
+        & $vmToolsExe disk shrink C:\
+    }
+
+    $cDriveAfter = [System.IO.DriveInfo]::new("C")
+    $freeAfterStr = Format-VmSize ([long]$cDriveAfter.AvailableFreeSpace)
+    Write-Host ("`n[+] HOÀN TẤT DỌN RÁC AN TOÀN! Đã thu hồi ~{0} (C:\ trống: {1} -> {2})." -f (Format-VmSize $freedTotal), $freeBeforeStr, $freeAfterStr) -ForegroundColor Green
+}
+
 function Invoke-VmStageCleanup {
     Initialize-VmDataLayout
     Show-VmDataSummary
@@ -1092,6 +1305,8 @@ function Push-ArtifactsToHost {
     $uploadUrl = "http://${HostIp}:${HostPort}/upload"
     try {
         Invoke-RestMethod -Uri $uploadUrl -Method Post -InFile $outZip -ContentType "application/zip" -TimeoutSec 600 | Out-Null
+        $ckptZip = Join-Path $RootDir "host_checkpoint.zip"
+        if (Test-Path $ckptZip) { Remove-Item -Path $ckptZip -Force -ErrorAction SilentlyContinue }
         Write-Host "[+] ĐÃ ĐẨY THÀNH CÔNG host_artifacts.zip VỀ HOST! Hãy nhấn Enter trên máy Host." -ForegroundColor Green
         return $true
     } catch {
@@ -1432,6 +1647,7 @@ function Invoke-VmBatchPipeline {
         while ($true) {
             $ta = Get-TrackADeobStats
             if ($ta.remaining -le 0) { break }
+            $prevRemaining = $ta.remaining
             $batchNo++
             Write-Host ("`n=== [LÔ TRACK A #{0}] Còn {1}/{2} mẫu S*.ps1 — chạy {3} mẫu/lô ({4} workers) ===" -f $batchNo, $ta.remaining, $ta.total, $cfg.batch_size, $cfg.workers) -ForegroundColor Cyan
             Invoke-VmInterruptible {
@@ -1452,6 +1668,15 @@ function Invoke-VmBatchPipeline {
             if ($script:LastChildRc -eq 130) {
                 $interruptedDeob = $true
                 $interruptedTrackName = "Giải rối Track A"
+                break
+            }
+            if ($script:LastChildRc -ne 0) {
+                Write-Host ("[!] Lô Track A #{0} dừng với mã lỗi {1} — tạm dừng để tránh lặp vô tận." -f $batchNo, $script:LastChildRc) -ForegroundColor Red
+                return
+            }
+            $afterTa = Get-TrackADeobStats
+            if ($afterTa.remaining -ge $prevRemaining) {
+                Write-Host ("[+] Track A không còn mẫu mới khả dụng (còn {0} mẫu bỏ qua/không tạo được output) — chuyển sang bước tiếp theo." -f $afterTa.remaining) -ForegroundColor Yellow
                 break
             }
         }
@@ -1491,6 +1716,10 @@ function Invoke-VmBatchPipeline {
                     $interruptedDeob = $true
                     $interruptedTrackName = "Giải rối Track B"
                     break
+                }
+                if ($script:LastChildRc -ne 0) {
+                    Write-Host ("[!] Lô Track B #{0} dừng với mã lỗi {1} — tạm dừng để tránh lặp vô tận." -f $tbBatchNo, $script:LastChildRc) -ForegroundColor Red
+                    return
                 }
             }
         }
@@ -1576,6 +1805,7 @@ while ($true) {
     Write-Host "  [P] Đẩy nhanh Checkpoint nhẹ (chỉ features.csv + transactions.json) về Host" -ForegroundColor Green
     Write-Host "  [S] Cấu hình Workers (luồng), Timeout, BatchSize & Auto-Push" -ForegroundColor Magenta
     Write-Host "  [D] Xóa / Reset dữ liệu theo Stage (Raw / Clean / Splits / Stage 2 / Track B)" -ForegroundColor Red
+    Write-Host "  [K] Dọn rác Windows & Cache an toàn (Temp, Update, pip, __pycache__ — không mất kết quả)" -ForegroundColor Green
     Write-Host "  [F] Dọn sạch & Chạy lại từ đầu (Fresh Rebuild obfuscated + checkpoints)" -ForegroundColor Red
     Write-Host "  [6] Xem trạng thái & tiến độ chi tiết trên VM (C:\Light-Weight\data)" -ForegroundColor Cyan
     Write-Host "  [C] Kiểm tra môi trường, Defender & tự động cài gói Python còn thiếu" -ForegroundColor Magenta
@@ -1600,6 +1830,7 @@ while ($true) {
         "P" { Invoke-VmExtractFeatures; Push-ArtifactsToHost -CheckpointOnly -ProgressNote "Manual checkpoint"; Read-Host "`nNhấn Enter để tiếp tục" | Out-Null }
         "S" { Edit-VmPipelineSettings; Read-Host "`nNhấn Enter để tiếp tục" | Out-Null }
         "D" { Invoke-VmStageCleanup; Show-VmDataSummary; Read-Host "`nNhấn Enter để tiếp tục" | Out-Null }
+        "K" { Invoke-VmSafeDiskCleanup; Show-VmDataSummary; Read-Host "`nNhấn Enter để tiếp tục" | Out-Null }
         "F" {
             $confirm = (Read-Host "Xác nhận XÓA toàn bộ data\obfuscated, features.csv và checkpoints cũ để chạy lại từ đầu? [y/N]").Trim().ToLower()
             if ($confirm -eq "y" -or $confirm -eq "yes") {

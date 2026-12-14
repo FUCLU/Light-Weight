@@ -113,7 +113,7 @@ function ConvertTo-S3Launcher([string]$code) {
     # S3: O1 + O3 (Script block-level, SecureString encoding có khóa - Figure 1b & Table 2)
     $key = 1..16
     $sec = ConvertTo-SecureString -String $code -AsPlainText -Force
-    $enc = ConvertFrom-SecureString -SecureString $sec -Key $key
+    $enc = ((ConvertFrom-SecureString -SecureString $sec -Key $key) -join '') -replace '\s+', ''
     $sb = @(
         "# [CCS '19 S3] O1+O3 Script Block-Level (SecureString Encoding)",
         "`$SecstringEncoding = [RuNtImE.InTeRoPsErViCeS.MaRsHaL]::PtRtOsTrInGaUtO([RuNtImE.InTeRoPsErViCeS.MaRsHaL]::SeCuReStRiNgToBsTr(('" + $enc + "' | CoNvErTtO-SeCuReStRiNg -KeY (1..16))))",

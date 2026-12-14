@@ -28,7 +28,10 @@ from typing import Dict, List, Optional, Set, Tuple
 from vm_progress import InterruptMonitor, create_progress_bar, kill_proc_tree
 
 DANGER_REGEX = re.compile(
-    r"\b(Stop-Computer|Restart-Computer|shutdown(?:\.exe)?|Win32Shutdown|ExitWindowsEx)\b",
+    r"\b(Stop-Computer|Restart-Computer|Checkpoint-Computer|shutdown(?:\.exe)?|"
+    r"Win32Shutdown|ExitWindowsEx|SetSuspendState|LockWorkStation|"
+    r"Invoke-BSOD|NtRaiseHardError|ZwRaiseHardError|RtlAdjustPrivilege|"
+    r"RtlSetProcessIsCritical|ZwSetInformationProcess|Format-Volume|Clear-Disk)\b",
     re.IGNORECASE,
 )
 
@@ -54,7 +57,11 @@ def _run_deob_file(
     monitor: Optional[InterruptMonitor] = None,
     sandbox_root: Optional[Path] = None,
 ) -> Tuple[float, int, int, bool]:
-    """Run PowershellDeobfuscation.exe <in> <out> inside an isolated cwd sandbox."""
+    """Run PowershellDeobfuscation.exe <in> <out> inside an isolated cwd sandbox.
+
+    Falls back to `--stdin` when Windows Defender blocks CreateProcess because
+    of sensitive keywords in the input path command line (WinError 5).
+    """
     if monitor and monitor.stop_event.is_set():
         return 0.0, 0, -1, True
     t0 = time.perf_counter()
@@ -66,14 +73,40 @@ def _run_deob_file(
         prefix="t_",
         dir=str(sandbox_root) if sandbox_root else None,
     )
-    proc = subprocess.Popen(
-        [str(Path(deob_exe).resolve()), str(in_path.resolve()), str(out_path.resolve())],
-        stdin=subprocess.DEVNULL,
-        stdout=subprocess.DEVNULL,
-        stderr=subprocess.DEVNULL,
-        cwd=task_cwd,
-        creationflags=creationflags,
-    )
+    proc = None
+    need_stdin_fallback = False
+    try:
+        proc = subprocess.Popen(
+            [str(Path(deob_exe).resolve()), str(in_path.resolve()), str(out_path.resolve())],
+            stdin=subprocess.DEVNULL,
+            stdout=subprocess.DEVNULL,
+            stderr=subprocess.DEVNULL,
+            cwd=task_cwd,
+            creationflags=creationflags,
+        )
+    except PermissionError:
+        need_stdin_fallback = True
+    finally:
+        if proc is None:
+            shutil.rmtree(task_cwd, ignore_errors=True)
+
+    if need_stdin_fallback:
+        if monitor and monitor.stop_event.is_set():
+            return (time.perf_counter() - t0) * 1000.0, 0, -1, True
+        script_text = in_path.read_text(encoding="utf-8-sig", errors="replace").lstrip("\ufeff")
+        out_text, stdin_ms, timed_out, cancelled = _run_deob_stdin(
+            deob_exe,
+            script_text,
+            timeout_sec,
+            monitor=monitor,
+            sandbox_root=sandbox_root,
+        )
+        if not cancelled and not timed_out and out_text:
+            out_path.parent.mkdir(parents=True, exist_ok=True)
+            out_path.write_text(out_text, encoding="utf-8")
+            rc = 0
+        return stdin_ms, timed_out, rc, cancelled
+
     if monitor:
         monitor.track_proc(proc)
     try:
@@ -123,19 +156,23 @@ def _run_deob_stdin(
         prefix="t_",
         dir=str(sandbox_root) if sandbox_root else None,
     )
-    proc = subprocess.Popen(
-        [str(Path(deob_exe).resolve()), "--stdin"],
-        stdin=subprocess.PIPE,
-        stdout=subprocess.PIPE,
-        stderr=subprocess.PIPE,
-        cwd=task_cwd,
-        creationflags=creationflags,
-    )
+    try:
+        proc = subprocess.Popen(
+            [str(Path(deob_exe).resolve()), "--stdin"],
+            stdin=subprocess.PIPE,
+            stdout=subprocess.PIPE,
+            stderr=subprocess.PIPE,
+            cwd=task_cwd,
+            creationflags=creationflags,
+        )
+    except Exception:
+        shutil.rmtree(task_cwd, ignore_errors=True)
+        raise
     if monitor:
         monitor.track_proc(proc)
     try:
         stdout_bytes, _ = proc.communicate(
-            input=(script_text or "").encode("utf-8", errors="replace"),
+            input=(script_text or "").lstrip("\ufeff").encode("utf-8", errors="replace"),
             timeout=timeout_sec,
         )
         if monitor and monitor.stop_event.is_set():
@@ -182,6 +219,31 @@ def _load_track_a_recorded(timing_path: Path) -> Set[Tuple[str, str]]:
     return recorded
 
 
+def _load_track_a_skip_set(timing_path: Path, max_attempts: int = 2) -> Set[Tuple[str, str]]:
+    """Read (sample, scheme) pairs that timed out or failed repeatedly without output."""
+    skip: Set[Tuple[str, str]] = set()
+    counts: Dict[Tuple[str, str], int] = {}
+    if not timing_path.is_file():
+        return skip
+    try:
+        with timing_path.open("r", encoding="utf-8", errors="replace", newline="") as fp:
+            reader = csv.DictReader(fp)
+            for row in reader:
+                s = (row.get("sample") or "").strip()
+                sch = (row.get("scheme") or "").strip()
+                if not s or not sch:
+                    continue
+                key = (s, sch)
+                if (row.get("timed_out") or "").strip() == "1":
+                    skip.add(key)
+                counts[key] = counts.get(key, 0) + 1
+                if counts[key] >= max_attempts:
+                    skip.add(key)
+    except Exception:
+        pass
+    return skip
+
+
 def _load_track_a_timeouts(timing_path: Path) -> Set[Tuple[str, str]]:
     """Read (sample_dir_name, scheme_base) pairs previously marked timed_out=1."""
     timeouts: Set[Tuple[str, str]] = set()
@@ -215,7 +277,7 @@ def run_track_a(args: argparse.Namespace) -> int:
     if args.fresh and timing_path.is_file():
         timing_path.unlink()
 
-    recorded_timeouts = set() if args.retry_timeouts else _load_track_a_timeouts(timing_path)
+    recorded_skips = set() if args.retry_timeouts else _load_track_a_skip_set(timing_path)
 
     all_obf = sorted(
         p for p in target_dir.rglob("S*.ps1") if p.is_file() and not p.name.endswith("_deob.ps1")
@@ -230,14 +292,14 @@ def run_track_a(args: argparse.Namespace) -> int:
         if not args.fresh and out_path.is_file() and out_path.stat().st_size > 0:
             skipped += 1
             continue
-        if not args.fresh and (f.parent.name, f.stem) in recorded_timeouts:
+        if not args.fresh and (f.parent.name, f.stem) in recorded_skips:
             skipped += 1
             continue
 
         orig_path = f.parent / "original.ps1"
         if orig_path not in danger_cache:
-            is_danger = False
-            if orig_path.is_file():
+            is_danger = bool(DANGER_REGEX.search(f.parent.name))
+            if not is_danger and orig_path.is_file():
                 try:
                     txt = orig_path.read_text(encoding="utf-8", errors="replace")
                     is_danger = bool(DANGER_REGEX.search(txt))
@@ -284,6 +346,7 @@ def run_track_a(args: argparse.Namespace) -> int:
     shutil.rmtree(sandbox_root, ignore_errors=True)
     sandbox_root.mkdir(parents=True, exist_ok=True)
 
+    fatal_err: Optional[OSError] = None
     with InterruptMonitor() as monitor:
         def _task(pair: Tuple[Path, Path]) -> Tuple[Path, Path, float, int, bool]:
             in_p, out_p = pair
@@ -293,6 +356,7 @@ def run_track_a(args: argparse.Namespace) -> int:
             return in_p, out_p, ms, is_to, was_cancelled
 
         pool = ThreadPoolExecutor(max_workers=workers)
+        futures = []
         try:
             futures = [pool.submit(_task, p) for p in pending]
             for fut in as_completed(futures):
@@ -314,6 +378,11 @@ def run_track_a(args: argparse.Namespace) -> int:
                         to_cnt += 1
                     elif out_p.is_file() and out_p.stat().st_size > 0:
                         ok_cnt += 1
+                    elif out_p.is_file() and out_p.stat().st_size == 0:
+                        try:
+                            out_p.unlink()
+                        except Exception:
+                            pass
                     timing_fp.write(
                         f"{in_p.parent.name},{in_p.stem},{size_b},{ms:.2f},{is_to}\n"
                     )
@@ -324,13 +393,28 @@ def run_track_a(args: argparse.Namespace) -> int:
         except KeyboardInterrupt:
             monitor.trigger("Ctrl+C")
             monitor.kill_all()
+        except OSError as exc:
+            fatal_err = exc
+            for f_rem in futures:
+                f_rem.cancel()
+            monitor.kill_all()
         finally:
             interrupted = monitor.stop_event.is_set()
-            pool.shutdown(wait=not interrupted, cancel_futures=True)
+            pool.shutdown(wait=not (interrupted or fatal_err is not None), cancel_futures=True)
             pbar.close()
             timing_fp.flush()
             timing_fp.close()
             shutil.rmtree(sandbox_root, ignore_errors=True)
+
+    if fatal_err is not None:
+        print(
+            f"\n[!] Lỗi hệ thống khi chạy C# deobfuscator: {fatal_err}\n"
+            f"    Đã lưu tiến độ {done_cnt}/{len(pending)} mẫu trong đợt (OK: {ok_cnt} | Timeout: {to_cnt}).\n"
+            f"    Gợi ý: Kiểm tra Windows Defender / ExclusionPath cho C:\\Light-Weight và PowershellDeobfuscation.exe.",
+            file=sys.stderr,
+            flush=True,
+        )
+        return 1
 
     if interrupted:
         print(
@@ -458,6 +542,7 @@ def run_track_b(args: argparse.Namespace) -> int:
     interrupted = False
     interrupt_reason = ""
 
+    fatal_err: Optional[OSError] = None
     if pending_csharp:
         print("    (Nhấn [Q] hoặc [Ctrl+C] để ngắt an toàn — có thể Resume/Chạy lại từ menu)", flush=True)
         pbar = create_progress_bar(total=len(pending_csharp), desc="Deob Track B", unit="rec")
@@ -473,6 +558,7 @@ def run_track_b(args: argparse.Namespace) -> int:
                 return idx, obj, dec_text, cand, ms, is_to, was_cancelled
 
             pool = ThreadPoolExecutor(max_workers=workers)
+            futures = []
             try:
                 futures = [pool.submit(_task_b, it) for it in pending_csharp]
                 for fut in as_completed(futures):
@@ -512,10 +598,15 @@ def run_track_b(args: argparse.Namespace) -> int:
             except KeyboardInterrupt:
                 monitor.trigger("Ctrl+C")
                 monitor.kill_all()
+            except OSError as exc:
+                fatal_err = exc
+                for f_rem in futures:
+                    f_rem.cancel()
+                monitor.kill_all()
             finally:
                 interrupted = monitor.stop_event.is_set()
                 interrupt_reason = monitor.reason
-                pool.shutdown(wait=not interrupted, cancel_futures=True)
+                pool.shutdown(wait=not (interrupted or fatal_err is not None), cancel_futures=True)
                 pbar.close()
                 shutil.rmtree(sandbox_root, ignore_errors=True)
 
@@ -523,6 +614,15 @@ def run_track_b(args: argparse.Namespace) -> int:
     ckpt_fp.close()
     timing_fp.flush()
     timing_fp.close()
+
+    if fatal_err is not None:
+        print(
+            f"\n[!] Lỗi hệ thống khi chạy Track B C# --stdin: {fatal_err}\n"
+            f"    Đã lưu checkpoint ({len(done_map)}/{total}) tại {ckpt_path}.",
+            file=sys.stderr,
+            flush=True,
+        )
+        return 1
 
     if interrupted:
         print(

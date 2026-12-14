@@ -5869,7 +5869,7 @@ powershell -ExecutionPolicy Bypass -File vm_scripts\vm_cli.ps1 -HostIp "$HostIp"
         .replace("__TARGET_FILE__", target_file)
     )
     try:
-        with open(script_path, "w", encoding="utf-8-sig") as f:
+        with open(script_path, "w", encoding="utf-8") as f:
             f.write(content)
     except Exception:
         pass

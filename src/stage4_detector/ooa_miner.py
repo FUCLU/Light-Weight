@@ -56,6 +56,16 @@ def mine_ooa_rules(
     return summary
 
 
+def _norm_cmds(raw) -> Set[str]:
+    """Normalize AST command collections, guarding against scalar strings or {} from PS 5.1 ConvertTo-Json."""
+    if isinstance(raw, (list, tuple, set)):
+        return {str(x) for x in raw if x}
+    if isinstance(raw, str):
+        s = raw.strip()
+        return {s} if s else set()
+    return set()
+
+
 def mine_objective_ooa_rules(
     records: List[Dict],
     min_support: Optional[float] = None,
@@ -72,12 +82,12 @@ def mine_objective_ooa_rules(
     from mlxtend.preprocessing import TransactionEncoder
     from mlxtend.frequent_patterns import fpgrowth
 
-    mal_cmds = [list(set(r.get("commands", []))) for r in records if r.get("category") == "malicious" and r.get("commands")]
+    mal_cmds = [list(_norm_cmds(r.get("commands"))) for r in records if r.get("category") == "malicious" and _norm_cmds(r.get("commands"))]
     all_idx: Dict[str, Set[int]] = defaultdict(set)
     mal_idx: Dict[str, Set[int]] = defaultdict(set)
     total_db = 0
     for r in records:
-        cmds = set(r.get("commands", []))
+        cmds = _norm_cmds(r.get("commands"))
         if not cmds:
             continue
         idx = total_db
@@ -216,7 +226,7 @@ def evaluate_ooa_detection(test_records: List[Dict], rules: List[Dict]) -> Dict:
     }
 
     for rec in test_records:
-        cmds = set(rec.get("commands", []))
+        cmds = _norm_cmds(rec.get("commands"))
         y_true = rec.get("category") == "malicious"
         y_pred = any(rs.issubset(cmds) for rs in rule_sets)
         overall_pairs.append((y_true, y_pred))

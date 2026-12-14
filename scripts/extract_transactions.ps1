@@ -45,18 +45,19 @@ function Normalize-CmdToken([string]$raw) {
 }
 
 function Get-AstCommandSetFromText([string]$codeText) {
-    if ([string]::IsNullOrWhiteSpace($codeText)) { return @() }
+    $outList = New-Object 'System.Collections.Generic.List[string]'
+    if ([string]::IsNullOrWhiteSpace($codeText)) { return ,$outList }
     $tokens = $null
     $errors = $null
     $ast = [System.Management.Automation.Language.Parser]::ParseInput($codeText, [ref]$tokens, [ref]$errors)
-    if ($null -eq $ast) { return @() }
+    if ($null -eq $ast) { return ,$outList }
 
     $cmdSet = New-Object 'System.Collections.Generic.HashSet[string]'
     $cmdNodes = $ast.FindAll({ param($n) $n -is [System.Management.Automation.Language.CommandAst] }, $true)
     foreach ($cn in $cmdNodes) {
         $name = Normalize-CmdToken ($cn.GetCommandName())
         if (-not [string]::IsNullOrWhiteSpace($name) -and $name.Length -gt 1) {
-            [void]$cmdSet.Add($name)
+            if ($cmdSet.Add($name)) { [void]$outList.Add($name) }
         }
     }
 
@@ -65,17 +66,18 @@ function Get-AstCommandSetFromText([string]$codeText) {
         if ($null -ne $in.Member) {
             $mName = Normalize-CmdToken ($in.Member.Extent.Text)
             if (-not [string]::IsNullOrWhiteSpace($mName) -and $mName.Length -gt 1) {
-                [void]$cmdSet.Add($mName)
+                if ($cmdSet.Add($mName)) { [void]$outList.Add($mName) }
             }
         }
     }
-    return @($cmdSet)
+    return ,$outList
 }
 
 function Get-AstCommandSet([string]$filePath) {
-    if (-not (Test-Path $filePath)) { return @() }
+    $emptyList = New-Object 'System.Collections.Generic.List[string]'
+    if (-not (Test-Path $filePath)) { return ,$emptyList }
     $text = [System.IO.File]::ReadAllText($filePath)
-    return Get-AstCommandSetFromText $text
+    return ,(Get-AstCommandSetFromText $text)
 }
 
 $records = New-Object 'System.Collections.Generic.List[object]'

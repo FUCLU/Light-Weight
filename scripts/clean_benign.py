@@ -29,7 +29,9 @@ OFFENSIVE_PATTERN = re.compile(
 )
 
 REDTEAM_REPO_PATTERN = re.compile(
-    r"(pentest|revshell|redteam|stealer|bypass|exploit|powershell-rat|\bc2\b|oscp|offensive|payload)",
+    r"(pentest|revshell|redteam|stealer|bypass|exploit|powershell-rat|\bc2\b|oscp|offensive|payload|"
+    r"empire|poshc2|powertools|powersploit|nishang|bloodhound|sharphound|mimikatz|covenant|rubeus|"
+    r"fuzzysecurity/powershell-suite|powerupsql|rasta-mouse/sherlock|domainpasswordspray)",
     re.IGNORECASE,
 )
 
@@ -83,14 +85,16 @@ def clean_category(
     min_bytes: int,
     max_bytes: int,
     skip_parse: bool,
-) -> tuple[Counter, Counter, list[str]]:
+    exclude_shas: set[str] | None = None,
+    exclude_asts: set[str] | None = None,
+) -> tuple[Counter, Counter, list[str], set[str], set[str]]:
     """Clean and AST-deduplicate one Track A category ('benign' or 'malicious') per Paper CCS '19."""
     stats = Counter()
     license_counts = Counter()
     clean_records: list[str] = []
 
     if not raw_dir.exists():
-        return stats, license_counts, clean_records
+        return stats, license_counts, clean_records, set(), set()
 
     manifest_path = raw_dir / "manifest.jsonl"
     parse_index_path = raw_dir / "parse_index.jsonl"
@@ -120,8 +124,10 @@ def clean_category(
         if legacy_dir.exists():
             shutil.rmtree(legacy_dir, ignore_errors=True)
 
-    seen_sha: set[str] = set()
-    seen_ast: set[str] = set()
+    seen_sha: set[str] = set(exclude_shas or ())
+    seen_ast: set[str] = set(exclude_asts or ())
+    kept_shas: set[str] = set()
+    kept_asts: set[str] = set()
 
     for rec in tqdm(raw_items, desc=f"Cleaning {category}", unit="file"):
         stats["total_raw"] += 1
@@ -183,6 +189,8 @@ def clean_category(
             stats["read_blocked"] += 1
             continue
 
+        kept_shas.add(sha_hex)
+        kept_asts.add(ast_hash)
         lic = rec.get("license") or "NONE"
         license_counts[lic] += 1
         clean_records.append(
@@ -203,7 +211,7 @@ def clean_category(
             )
         )
 
-    return stats, license_counts, clean_records
+    return stats, license_counts, clean_records, kept_shas, kept_asts
 
 
 def main() -> None:
@@ -223,15 +231,37 @@ def main() -> None:
     all_records: list[str] = []
     summary_sections: list[str] = []
 
-    categories = [
-        ("benign", Path(args.raw_dir) if args.raw_dir else data_dir / "benign_raw"),
-        ("malicious", data_dir / "malicious_raw"),
-    ]
+    mal_dir = data_dir / "malicious_raw"
+    ben_dir = Path(args.raw_dir) if args.raw_dir else data_dir / "benign_raw"
+    mal_shas: set[str] = set()
+    mal_asts: set[str] = set()
+    if mal_dir.exists():
+        m_stats, _, m_recs, mal_shas, mal_asts = clean_category(
+            "malicious", mal_dir, data_dir, args.min_bytes, args.max_bytes, args.skip_parse
+        )
+    else:
+        m_stats, m_recs = Counter(), []
 
-    for cat, rdir in categories:
+    if ben_dir.exists():
+        b_stats, _, b_recs, _, _ = clean_category(
+            "benign",
+            ben_dir,
+            data_dir,
+            args.min_bytes,
+            args.max_bytes,
+            args.skip_parse,
+            exclude_shas=mal_shas,
+            exclude_asts=mal_asts,
+        )
+    else:
+        b_stats, b_recs = Counter(), []
+
+    for cat, rdir, stats, recs in [
+        ("benign", ben_dir, b_stats, b_recs),
+        ("malicious", mal_dir, m_stats, m_recs),
+    ]:
         if not rdir.exists():
             continue
-        stats, lic_counts, recs = clean_category(cat, rdir, data_dir, args.min_bytes, args.max_bytes, args.skip_parse)
         all_records.extend(recs)
         summary_sections.append(
             f"## Category: `{cat}` (Raw: `{rdir}`)\n"

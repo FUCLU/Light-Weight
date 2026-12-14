@@ -176,6 +176,32 @@ def get_flow_detail_sections() -> List[Tuple[str, List[Tuple[str, str]], str]]:
             ],
             "bold bright_white",
         ),
+        (
+            "5. Cơ sở khoa học & Nguồn gốc từng loại ngưỡng trong Pipeline (Paper vs. Repo)",
+            [
+                (
+                    "Ngưỡng Table 4 (TPR >= 95%, FPR <= 2.0%, Cảnh báo > 10%)",
+                    "Mốc bài báo CCS '19: Lấy sát kết quả công bố của Li et al. (TPR = 100.00%, FPR = 1.80% trên 12,310 mẫu Invoke-Obfuscation).\n"
+                    "Ngưỡng kỹ thuật (> 10% FPR): Cảnh báo nội bộ khi bộ dữ liệu làm rối nhẹ hoặc thiếu đặc trưng 75–77. Lưu ý: extract_features.ps1 chỉ trích features.csv từ original.ps1 và S1..S4.ps1 (KHÔNG đọc *_deob.ps1), nên sửa bộ gỡ rối KHÔNG cần chạy lại Stage 3.",
+                ),
+                (
+                    "Ngưỡng Table 5 (Sau gỡ >= 70%, Δ% >= +25%, Parse >= 95%, < 500ms, Health Gate)",
+                    "Mốc bài báo CCS '19: Sau gỡ >= 70% tham chiếu kết quả ML.NET Table 5 (71.50%–85.20%, trung bình 79.70%); Độ trễ < 500 ms/mẫu lấy từ Figure 9.\n"
+                    "Ngưỡng kỹ thuật Repo: Parse >= 95% bảo toàn cú pháp để extract_transactions.ps1 không rụng lệnh AST; Stage 2 Health Gate (báo STAGE2_DEOB_FAILED khi nền < 50% mà Δ% < 1%) giúp chặn tình trạng đổ lỗi Stage 2 sang OOA.",
+                ),
+                (
+                    "Ngưỡng khai phá luật OOA (min_confidence 0.90/0.95, min_mal_support 0.03, max_len 3)",
+                    "Cơ sở bài báo (Section 5.1): OOA buộc hậu tố Obj='malicious' và yêu cầu confidence rất cao (0.90 Track A; siết 0.95 ở Track B kèm nền benign mở rộng) để luật mang tính chữ ký hành vi, tránh cmdlet quản trị phổ thông gây báo nhầm (FPR ~ 0%).\n"
+                    "Cơ sở toán học chống lệch lớp (Repo): Dùng min_mal_support = 0.03 (tối thiểu max(3%, 3 mẫu độc)) rồi quy đổi thành min_support toàn cục (~0.8%–1.1%) thay cho ngưỡng cố định 10% vốn làm mất hết luật ở tập Benign >> Malicious; max_len = 3 tránh overfit tập train.",
+                ),
+                (
+                    "Cách khảo sát & hiệu chỉnh ngưỡng hợp lệ (Không nhìn tập Test)",
+                    "Nguyên tắc ML chuẩn: Khai phá luật trên 'train' và quét (min_mal_support, min_confidence) trên tập 'val' để chọn điểm cân bằng Precision vs. Recall (hoặc tối đa hóa F1 val) rồi mới gộp train+val chấm 1 lần trên 'test'.\n"
+                    "Thang đọc Table 6A/6C (FPR <= 1%, Precision >= 85%, TPR >= 75%, gắn nhãn <30đ): Là thước đo thực nghiệm tách kho (GroupSplit) của Repo để đọc nhanh độ an toàn SOC, độ phủ và cảnh báo cỡ mẫu nhỏ.",
+                ),
+            ],
+            "bold bright_magenta",
+        ),
     ]
 
 
